@@ -667,6 +667,7 @@ class RiverCore implements CsrContext {
     }
 
     final hasAtomics = config.extensions.any((e) => e.name == 'A');
+    final hasDouble = config.extensions.any((e) => e.name == 'D');
 
     for (final mop in op.microcode) {
       if (mop is RiscVWriteRegister) {
@@ -1740,8 +1741,17 @@ class RiverCore implements CsrContext {
             result = fromF32(toF64(aVal));
           case RiscVFpuFunct.fcvtDS:
             result = fromF64(toF32(aVal));
+          // The move direction is not in the micro-op, so take it from the
+          // mnemonic as exec.dart does. fmv.x.w sign extends the word into the
+          // integer register, and fmv.w.x boxes it in a wider float register.
+          // The 64-bit moves pass the value through.
           case RiscVFpuFunct.fmv:
-            result = aVal;
+            result = switch (op.mnemonic) {
+              'fmv.x.w' => aVal.toSigned(32),
+              'fmv.w.x' when hasDouble =>
+                (aVal & 0xFFFFFFFF) | (0xFFFFFFFF << 32),
+              _ => aVal,
+            };
           case RiscVFpuFunct.fclass:
             final v = mop.doublePrecision ? toF64(aVal) : toF32(aVal);
             if (v.isNaN) {
