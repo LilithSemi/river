@@ -1,0 +1,22 @@
+diff --git a/common/place/placer1.cc b/common/place/placer1.cc
+index 6af17e32..37b1bacc 100644
+--- a/common/place/placer1.cc
++++ b/common/place/placer1.cc
+@@ -165,8 +165,17 @@ class SAPlacer
+                         log_error("Bel \'%s\' of type \'%s\' does not match cell "
+                                   "\'%s\' of type \'%s\'\n",
+                                   loc_name.c_str(), bel_type.c_str(ctx), cell->name.c_str(ctx), cell->type.c_str(ctx));
+                     }
+                     auto bound_cell = ctx->getBoundBelCell(bel);
++                    if (bound_cell == cell) {
++                        // Packing may already have placed a hard cell at the
++                        // same BEL requested by its user constraint.  The
++                        // constraint agrees with that placement; retain it as
++                        // locked rather than reporting a collision with self.
++                        locked_bels.insert(bel);
++                        placed_cells++;
++                        continue;
++                    }
+                     if (bound_cell) {
+                         log_error(
+                                 "Cell \'%s\' cannot be bound to bel \'%s\' since it is already bound to cell \'%s\'\n",

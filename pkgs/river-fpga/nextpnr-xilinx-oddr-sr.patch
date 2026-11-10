@@ -1,0 +1,24 @@
+diff --git a/himbaechel/uarch/xilinx/pack_io.cc b/himbaechel/uarch/xilinx/pack_io.cc
+index d5c46917..cf2ce6c0 100644
+--- a/himbaechel/uarch/xilinx/pack_io.cc
++++ b/himbaechel/uarch/xilinx/pack_io.cc
+@@ -1008,2 +1008,19 @@ void XC7Packer::pack_iologic()
+             PortRef dest_port = *q->users.begin();
+             auto is_tristate = dest_port.port == id_TRI;
++
++            // OLOGIC has one shared SR input, while the ODDR primitive exposes
++            // separate set and reset inputs.  Yosys keeps both ports even when
++            // one is tied inactive.  Drop that inactive connection before the
++            // two logical ports are transformed onto SR; otherwise xform_cell
++            // leaves the constant net's user list pointing at a live SR port.
++            NetInfo *set = ci->getPort(id_S), *reset = ci->getPort(id_R);
++            IdString gnd = ctx->id("$PACKER_GND_NET");
++            if (set != nullptr && reset != nullptr) {
++                if (set->name == gnd)
++                    ci->disconnectPort(id_S);
++                else if (reset->name == gnd)
++                    ci->disconnectPort(id_R);
++                else
++                    log_error("ODDR '%s' uses both set and reset; OLOGIC has one shared SR input\n",
++                              ctx->nameOf(ci));
++            }

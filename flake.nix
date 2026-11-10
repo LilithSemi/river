@@ -261,6 +261,7 @@
                     inherit ip;
                     placer = cfg.placer or "heap";
                     seed = cfg.seed or 2;
+                    routerSettings = cfg.routerSettings or { };
                   };
                 }
                 // lib.optionalAttrs (isFpga ip && isNixosCapable ip) {

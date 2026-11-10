@@ -148,24 +148,32 @@ in
     # retaining the hard-cell relationships established by the Xilinx packer.
     placer = "static";
     seed = 3;
+    # Bound search-box growth and hold present congestion pressure steady.
+    # This combination completed routing on the dense Delta V1 placement.
+    routerSettings = {
+      "router2/estimateWeight" = "1.0";
+      "router2/histCongWeight" = "0.300000";
+      "router2/initCurrCongWeight" = "5.000000";
+      "router2/currCongWeightMult" = "0.000000";
+      "router2/bbExpandMax" = 12;
+    };
     ip = river-hdl.mkSoC (
       delta-v1-base
       // {
-        target = "spartan7:xc7s50:csga324";
+        target = "spartan7:xc7s50:csga324:lut6cost=5";
         board = "arty-s7-50";
-        clockFreq = 33333333;
+        # Match the routed/booted 25 MHz Delta build; DDR stays at its
+        # independently generated 75 MHz controller clock.
+        clockFreq = 25000000;
         oscFreq = 100000000;
         memories = [
           "0x20000000:16M:flash:arty-s7"
           "0x08000000:64K:sram"
           "0x80000000:256M:dram:arty-s7:clockfreq=300000000,train=hw,ctrlgear=1"
         ];
-        # Native 4-bit SDIO host (4x the 1-bit SPI throughput) with an ADMA engine on
-        # the fabric. dmashared puts the ADMA on the PRIMARY channel (no separate
-        # channel + converge crossbar), which de-congests the DDR CDC and lifts the
-        # ddr_clk route from ~67 to ~80 MHz on this dense xc7s50.
+        # Native 4-bit SDIO host with an ADMA engine on the fabric.
         devices = delta-v1-base.devices ++ [
-          "sdio:0x10001000:dma=true,samplefall=true"
+          "sdio:0x10001000:dma=true,samplefall=true,cd-inverted=true"
           "debug-jtag:triggers=4"
         ];
         bootProgram = "xipboot";

@@ -32,6 +32,7 @@ lib.extendMkDerivation {
     "ip"
     "placer"
     "seed"
+    "routerSettings"
   ];
 
   extendDrvArgs =
@@ -45,6 +46,9 @@ lib.extendMkDerivation {
       # nextpnr-xilinx placer seed. creek is dense on the xc7s50, so the route
       # is seed-sensitive; bump this if a build fails to route.
       seed ? 2,
+      # Resume a placed checkpoint with these router2 settings. The import
+      # otherwise restores settings over the command-line values.
+      routerSettings ? { },
       ...
     }@args:
 
@@ -56,11 +60,21 @@ lib.extendMkDerivation {
       device = builtins.elemAt targetParts 1; # e.g. xc7s50
       package = builtins.elemAt targetParts 2; # e.g. csga324
       part = "${device}${package}";
+      routerSettingsFile = builtins.toFile "router-settings.json" (builtins.toJSON routerSettings);
 
       # Toolchain pieces are all from one openXC7 revision so the Himbächel
       # chipdb schema and router stay in lockstep.
       chipdb = "${openxc7.nextpnr-xilinx-chipdb.spartan7}/${part}.bin";
-      xrayDb = "${openxc7.nextpnr}/share/nextpnr/external/prjxray-db";
+      # Keep the packer and hard-cell placement fixes used by the validated
+      # Delta build. The ODDR fix removes an inactive set/reset net before
+      # mapping both logical ports onto the single physical SR input.
+      xilinxNextpnr = openxc7.nextpnr.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [
+          ./nextpnr-xilinx-oddr-sr.patch
+          ./nextpnr-sa-self-bound-bel.patch
+        ];
+      });
+      xrayDb = "${xilinxNextpnr}/share/nextpnr/external/prjxray-db";
       pyPkgs = openxc7Nixpkgs.python312Packages;
       # prjxray's fasm2frames is a bare python script. Reproduce the openXC7
       # devShell PYTHONPATH so its fasm/prjxray/textx imports resolve.
@@ -88,7 +102,7 @@ lib.extendMkDerivation {
       ];
       xilinxTools = [
         yosys
-        openxc7.nextpnr
+        xilinxNextpnr
         openxc7.prjxray # fasm2frames + xc7frames2bit
         openxc7Nixpkgs.python312
       ];
@@ -98,6 +112,7 @@ lib.extendMkDerivation {
       "ip"
       "placer"
       "seed"
+      "routerSettings"
     ]
     // {
       inherit name;
@@ -119,13 +134,33 @@ lib.extendMkDerivation {
           if isOpenXc7 then
             ''
               export PYTHONPATH="${fasmPythonPath}''${PYTHONPATH:+:$PYTHONPATH}"
+              # The Himbächel build has no embedded Python. Keep Harbor's
+              # generated timing margin by converting its clock hook to SDC.
+              clockFlags=""
+              if [ -f support/nextpnr/clocks.py ]; then
+                python ${./clocks-to-sdc.py} support/nextpnr/clocks.py > support/nextpnr/clocks.sdc
+                clockFlags="--sdc support/nextpnr/clocks.sdc --timing-allow-fail"
+              fi
+              ${lib.optionalString (routerSettings != { }) ''
+                make ${ip.socName}.json
+                nextpnr-himbaechel --device ${part}-1 --chipdb ${chipdb} \
+                  -o xdc=${ip.socName}.xdc --json ${ip.socName}.json \
+                  --placer ${placer} --seed ${toString seed} --threads 8 \
+                  $clockFlags --no-route --write placed.json
+                python ${./router-settings.py} placed.json ${routerSettingsFile} route-input.json
+                nextpnr-himbaechel --device ${part}-1 --chipdb ${chipdb} \
+                  --json route-input.json --no-pack --no-place \
+                  --threads 8 --seed ${toString seed} $clockFlags \
+                  --write ${ip.socName}_routed.json \
+                  --report ${ip.socName}_timing.json -o fasm=${ip.socName}.fasm
+              ''}
               make all \
                 CHIPDB=${chipdb} \
                 XRAY_DB=${xrayDb} \
                 PART=${part}-1 \
                 PLACER=${placer} \
                 SEED=${toString seed} \
-                PNRFLAGS="--chipdb ${chipdb}" \
+                PNRFLAGS="--chipdb ${chipdb} --report ${ip.socName}_timing.json $clockFlags" \
                 PREPACK= \
                 PREPLACE= \
                 PREROUTE=
@@ -155,6 +190,9 @@ lib.extendMkDerivation {
         cp *.pcf $out/ 2>/dev/null || true
         cp *.lpf $out/ 2>/dev/null || true
         cp *.xdc $out/ 2>/dev/null || true
+        if [ -f support/nextpnr/clocks.sdc ]; then
+          cp support/nextpnr/clocks.sdc $out/
+        fi
 
         runHook postInstall
       '';
