@@ -131,6 +131,22 @@ void runUserAccessTests(bool microcoded, RiscVMxlen xlen) {
       },
     );
   });
+  test('$label user CSR narrow stores preserve masked bits', () async {
+    await runCase(
+      microcoded,
+      xlen,
+      [
+        0xfff00793, // addi x15, x0, -1
+        csr(0x000, 15, 1, 0), // csrw ustatus, all ones
+        csr(0x000, 0, 2, 20), // csrr x20, ustatus
+        csr(0x004, 15, 1, 0), // csrw uie, all ones
+        csr(0x004, 0, 2, 21), // csrr x21, uie
+        csr(0x044, 15, 1, 0), // csrw uip, all ones
+        csr(0x044, 0, 2, 22), // csrr x22, uip
+      ],
+      {Register.x20: 0x11, Register.x21: 0x111, Register.x22: 0x111},
+    );
+  });
   for (final (mode, mc, sc, allowed) in [
     (0, 0, 2, false),
     (0, 2, 0, false),

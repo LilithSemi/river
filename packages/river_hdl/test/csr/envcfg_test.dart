@@ -4,6 +4,9 @@ import 'package:test/test.dart';
 
 import '../core_harness.dart';
 
+int _csr(int addr, int rs1, int funct3, int rd) =>
+    (addr << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x73;
+
 /// senvcfg (0x10A) / menvcfg (0x30A) environment-configuration CSR regression.
 ///
 /// Linux 6.x accesses senvcfg from the context-switch path (envcfg_update_bits)
@@ -51,33 +54,57 @@ void main() {
     'menvcfg (M) + senvcfg (S) are legal and WARL-0 (write all-ones -> read 0)',
     () async {
       await Simulator.reset();
-      // M-mode: write menvcfg all-ones, read back (expect 0). Then drop to S
-      // (MPP=S via mret) and do the same for senvcfg. A missing CSR would trap
-      // illegal and x7 would never reach 0x99.
+      // Exercise all three register-write forms with all ones and zero. Then
+      // drop to S (MPP=S via mret) and exercise senvcfg the same way. A missing
+      // CSR or a field-level RO policy that leaks into register access would
+      // trap illegal before x7 reaches 0x99.
       final program = <int, int>{
-        0x00: 0x30A69073, // csrw menvcfg, x13  (x13 = all ones)
-        0x04: 0x30A02373, // csrr x6, menvcfg
-        0x08: 0x34151073, // csrw mepc, x10
-        0x0c: 0x30059073, // csrw mstatus, x11  (MPP=S)
-        0x10: 0x30200073, // mret -> S-mode @ 0x40
-        0x40: 0x10A61073, // csrw senvcfg, x12  (S-mode; x12 = all ones)
-        0x44: 0x10A022f3, // csrr x5, senvcfg
-        0x48: 0x09900393, // addi x7, x0, 0x99
-        0x4c: 0x00000013, // nop
+        0x00: _csr(0x30a, 13, 1, 0), // CSRRW menvcfg, all ones
+        0x04: _csr(0x30a, 0, 2, 6), // read menvcfg -> 0
+        0x08: _csr(0x30a, 13, 2, 8), // CSRRS menvcfg, all ones
+        0x0c: _csr(0x30a, 13, 3, 9), // CSRRC menvcfg, all ones
+        0x10: _csr(0x30a, 14, 2, 22), // CSRRS menvcfg, zero
+        0x14: _csr(0x30a, 14, 3, 23), // CSRRC menvcfg, zero
+        0x18: _csr(0x30a, 14, 1, 0), // CSRRW menvcfg, zero
+        0x1c: _csr(0x30a, 0, 2, 20), // read menvcfg -> 0
+        0x20: 0x34151073, // csrw mepc, x10
+        0x24: 0x30059073, // csrw mstatus, x11  (MPP=S)
+        0x28: 0x30200073, // mret -> S-mode @ 0x40
+        0x40: _csr(0x10a, 12, 1, 0), // CSRRW senvcfg, all ones
+        0x44: _csr(0x10a, 0, 2, 5), // read senvcfg -> 0
+        0x48: _csr(0x10a, 12, 2, 8), // CSRRS senvcfg, all ones
+        0x4c: _csr(0x10a, 12, 3, 9), // CSRRC senvcfg, all ones
+        0x50: _csr(0x10a, 14, 2, 22), // CSRRS senvcfg, zero
+        0x54: _csr(0x10a, 14, 3, 23), // CSRRC senvcfg, zero
+        0x58: _csr(0x10a, 14, 1, 0), // CSRRW senvcfg, zero
+        0x5c: _csr(0x10a, 0, 2, 21), // read senvcfg -> 0
+        0x60: 0x09900393, // addi x7, x0, 0x99
+        0x64: 0x00000013, // nop
       };
       await coreTest(
         _memString(program),
         // Both read back 0 (all fields WARL-0); x7=0x99 proves neither access
         // trapped.
-        {Register.x5: 0x0, Register.x6: 0x0, Register.x7: 0x99},
+        {
+          Register.x5: 0x0,
+          Register.x6: 0x0,
+          Register.x7: 0x99,
+          Register.x8: 0x0,
+          Register.x9: 0x0,
+          Register.x20: 0x0,
+          Register.x21: 0x0,
+          Register.x22: 0x0,
+          Register.x23: 0x0,
+        },
         _rc1s(),
         initRegisters: {
           Register.x10: 0x40,
           Register.x11: 0x800,
-          Register.x12: 0xffffffff,
-          Register.x13: 0xffffffff,
+          Register.x12: -1,
+          Register.x13: -1,
+          Register.x14: 0,
         },
-        nextPc: 0x4c,
+        nextPc: 0x64,
       );
     },
     timeout: Timeout(Duration(minutes: 6)),

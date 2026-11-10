@@ -173,6 +173,25 @@ class SimpleRwCsr extends CsrConfig {
       );
 }
 
+/// A frontdoor-writable CSR whose only implemented value is reset zero.
+/// Register access stays read/write, so WARL-zero writes remain legal; the
+/// read-only field preserves the reset value instead of storing write data.
+class WarLZeroCsr extends CsrConfig {
+  WarLZeroCsr(String name, int width)
+    : super(
+        name: name,
+        access: CsrAccess.readWrite,
+        fields: [
+          CsrFieldConfig(
+            start: 0,
+            width: width,
+            name: 'value',
+            access: CsrFieldAccess.readOnly,
+          ),
+        ],
+      );
+}
+
 class CounterCsr extends CsrConfig {
   // mcycle/minstret are M-mode read/write per the privileged spec, so the
   // access MUST be readWrite. The access also gates the backdoor write path:
@@ -527,7 +546,8 @@ class RiscVCsrFile extends Module {
     output('rpipelinectl') <=
         _csrTop
             .getBackdoorPortsByAddr(0, CsrAddress.rpipelinectl.address)
-            .rdData!;
+            .rdData!
+            .zeroExtend(mxlen.size);
     output('rmicrocodeaddr') <=
         _csrTop
             .getBackdoorPortsByAddr(0, CsrAddress.rmicrocodeaddr.address)
@@ -771,10 +791,10 @@ class RiscVCsrFile extends Module {
       // write as illegal.
       if (hasUser)
         CsrInstanceConfig(
-          arch: SimpleRwCsr('mcounteren', mxlen.size),
+          arch: SimpleRwCsr('mcounteren', 3),
           addr: CsrAddress.mcounteren.address,
           resetValue: 0,
-          width: mxlen.size,
+          width: 3,
           isBackdoorWritable: false,
         ),
 
@@ -788,7 +808,7 @@ class RiscVCsrFile extends Module {
       // register would instead trap the access as illegal.
       if (hasSupervisor)
         CsrInstanceConfig(
-          arch: SimpleRwCsr('menvcfg', mxlen.size),
+          arch: WarLZeroCsr('menvcfg', mxlen.size),
           addr: CsrAddress.menvcfg.address,
           resetValue: 0,
           width: mxlen.size,
@@ -887,10 +907,10 @@ class RiscVCsrFile extends Module {
         // RISC-V head code writes it unconditionally, so an absent register
         // traps the write as illegal and stops the kernel before start_kernel.
         CsrInstanceConfig(
-          arch: SimpleRwCsr('scounteren', mxlen.size),
+          arch: SimpleRwCsr('scounteren', 3),
           addr: CsrAddress.scounteren.address,
           resetValue: 0,
-          width: mxlen.size,
+          width: 3,
           isBackdoorWritable: false,
         ),
         // senvcfg: the supervisor environment-configuration register. Required
@@ -902,7 +922,7 @@ class RiscVCsrFile extends Module {
         // correctly reports "feature absent"; an ABSENT register would trap the
         // csrw/csrr as illegal (fu_csr raises cause 2 on an unimplemented CSR).
         CsrInstanceConfig(
-          arch: SimpleRwCsr('senvcfg', mxlen.size),
+          arch: WarLZeroCsr('senvcfg', mxlen.size),
           addr: CsrAddress.senvcfg.address,
           resetValue: 0,
           width: mxlen.size,
@@ -984,24 +1004,24 @@ class RiscVCsrFile extends Module {
 
       if (hasUser) ...[
         CsrInstanceConfig(
-          arch: SimpleRwCsr('ustatus', mxlen.size),
+          arch: SimpleRwCsr('ustatus', 5),
           addr: CsrAddress.ustatus.address,
           resetValue: 0,
-          width: mxlen.size,
+          width: 5,
           isBackdoorWritable: false,
         ),
         CsrInstanceConfig(
-          arch: SimpleRwCsr('uie', mxlen.size),
+          arch: SimpleRwCsr('uie', 9),
           addr: CsrAddress.uie.address,
           resetValue: 0,
-          width: mxlen.size,
+          width: 9,
           isBackdoorWritable: false,
         ),
         CsrInstanceConfig(
-          arch: SimpleRwCsr('uip', mxlen.size),
+          arch: SimpleRwCsr('uip', 9),
           addr: CsrAddress.uip.address,
           resetValue: 0,
-          width: mxlen.size,
+          width: 9,
           isBackdoorWritable: false,
         ),
         CsrInstanceConfig(
@@ -1072,10 +1092,10 @@ class RiscVCsrFile extends Module {
       // (SSBD/BPD/SERIALIZE/DTLBFC), masked in _maskWriteData. Read back through
       // the rpipelinectl output port.
       CsrInstanceConfig(
-        arch: SimpleRwCsr('rpipelinectl', mxlen.size),
+        arch: SimpleRwCsr('rpipelinectl', 4),
         addr: CsrAddress.rpipelinectl.address,
         resetValue: 0,
-        width: mxlen.size,
+        width: 4,
         isBackdoorWritable: false,
       ),
       // Read-only pipeline feature-discovery bitmap (writes trap, RO address).
@@ -1192,7 +1212,7 @@ class RiscVCsrFile extends Module {
     if (!_hasFloat && !_hasVector) return raw;
     var v = raw;
     if (_fsDirty != null) {
-      v = mux(_fsDirty!, v.withSet(13, Const(3, width: 2)), v);
+      v = mux<Logic>(_fsDirty!, v.withSet(13, Const(3, width: 2)), v);
     }
     final fsIsDirty = _hasFloat
         ? v.slice(14, 13).eq(Const(3, width: 2))
@@ -1277,10 +1297,10 @@ class RiscVCsrFile extends Module {
     // 10=hypervisor (accessible from HS-mode or M), 11=machine. Hypervisor (2)
     // maps to supervisor-level for the mode check; its existence is gated on
     // hasHypervisor via _addrExists.
-    final req = mux(
+    final req = mux<Logic>(
       privBits.eq(Const(0, width: 2)),
       Const(PrivilegeMode.user.id, width: 3),
-      mux(
+      mux<Logic>(
         privBits.eq(Const(3, width: 2)),
         Const(PrivilegeMode.machine.id, width: 3),
         Const(PrivilegeMode.supervisor.id, width: 3), // 01 and 10
@@ -1289,8 +1309,8 @@ class RiscVCsrFile extends Module {
 
     final isUser = req.eq(Const(PrivilegeMode.user.id, width: 3));
     final isSup = req.eq(Const(PrivilegeMode.supervisor.id, width: 3));
-    final userOk = mux(isUser, Const(hasUser ? 1 : 0), Const(1));
-    final supOk = mux(isSup, Const(hasSupervisor ? 1 : 0), Const(1));
+    final userOk = mux<Logic>(isUser, Const(hasUser ? 1 : 0), Const(1));
+    final supOk = mux<Logic>(isSup, Const(hasSupervisor ? 1 : 0), Const(1));
 
     return mode.gte(req) & userOk & supOk;
   }
@@ -1341,9 +1361,9 @@ class RiscVCsrFile extends Module {
           (hasUser ? mpp.eq(0) : Const(0));
       // WARL policy: reserved or unimplemented privileges become M, never an
       // unchecked privilege encoding at the data-port permission boundary.
-      out = mux(
+      out = mux<Logic>(
         addr12.eq(CsrAddress.mstatus.address),
-        data.withSet(11, mux(legalMpp, mpp, Const(3, width: 2))),
+        data.withSet(11, mux<Logic>(legalMpp, mpp, Const(3, width: 2))),
         data,
       );
     }
@@ -1369,9 +1389,10 @@ class RiscVCsrFile extends Module {
       final hit = addr12.eq(Const(addr, width: addr12.width));
       final current = _csrTop
           .getBackdoorPortsByAddr(0, physAddr ?? addr)
-          .rdData!;
+          .rdData!
+          .zeroExtend(mxlen.size);
       final masked = (current & ~mask) | (data & mask);
-      out = mux(hit, masked, out);
+      out = mux<Logic>(hit, masked, out);
       return out;
     }
 
@@ -1500,7 +1521,7 @@ class RiscVCsrFile extends Module {
     Logic vsRedirect(Logic a, String tag) {
       if (_virtInput == null) return a;
       final isSup = a.slice(9, 8).eq(Const(1, width: 2)).named('csrIsSup_$tag');
-      return mux(
+      return mux<Logic>(
         _virtInput! & isSup,
         a + Const(0x100, width: 12),
         a,
@@ -1524,7 +1545,11 @@ class RiscVCsrFile extends Module {
       if (aliases.isEmpty) return a;
       var out = a;
       for (final e in aliases.entries) {
-        out = mux(aliasHit(a, e.key, tag), Const(e.value, width: 12), out);
+        out = mux<Logic>(
+          aliasHit(a, e.key, tag),
+          Const(e.value, width: 12),
+          out,
+        );
       }
       return out.named('csrPhysAddr_$tag');
     }
@@ -1564,14 +1589,14 @@ class RiscVCsrFile extends Module {
     // that S CSR is allowed to show. A plain `csrr mip` also has to show the
     // PLIC SEIP line, which the register itself does not hold.
     var rdData = _mipWithSei(_fdRead.data);
-    rdData = mux(
+    rdData = mux<Logic>(
       rdAddr12.eq(Const(CsrAddress.mip.address, width: 12)).named('csrIsMipRd'),
       rdData,
       _fdRead.data,
     );
     // `csrr mstatus` shows the derived FS and SD bits. The sstatus alias picks
     // them up in _aliasReadData, below the alias loop that follows.
-    rdData = mux(
+    rdData = mux<Logic>(
       rdAddr12
           .eq(Const(CsrAddress.mstatus.address, width: 12))
           .named('csrIsMstatusRd'),
@@ -1579,19 +1604,19 @@ class RiscVCsrFile extends Module {
       rdData,
     );
     for (final e in aliases.entries) {
-      rdData = mux(
+      rdData = mux<Logic>(
         aliasHit(rdAddr12, e.key, 'rdMask'),
         _aliasReadData(e.key, _fdRead.data),
         rdData,
       );
     }
     if (hasFcsr) {
-      rdData = mux(
+      rdData = mux<Logic>(
         rdFp,
-        mux(
+        mux<Logic>(
           rdAddr12.eq(1),
           _fcsr!.slice(4, 0).zeroExtend(mxlen.size),
-          mux(
+          mux<Logic>(
             rdAddr12.eq(2),
             _fcsr!.slice(7, 5).zeroExtend(mxlen.size),
             _fcsr!.zeroExtend(mxlen.size),
@@ -1600,10 +1625,10 @@ class RiscVCsrFile extends Module {
         rdData,
       );
       final softwareWrite = csrWrite.en & wrLegal & wrFp;
-      final softwareData = mux(
+      final softwareData = mux<Logic>(
         wrAddr12.eq(1),
         [_fcsr!.slice(7, 5), csrWrite.data.slice(4, 0)].swizzle(),
-        mux(
+        mux<Logic>(
           wrAddr12.eq(2),
           [csrWrite.data.slice(2, 0), _fcsr!.slice(4, 0)].swizzle(),
           csrWrite.data.slice(7, 0),
@@ -1634,7 +1659,8 @@ class RiscVCsrFile extends Module {
     // `time` (rdtime) returns the live CLINT mtime, not a stored register, so the
     // OS clocksource tracks the same counter its timer events compare against.
     if (_timeIn != null) {
-      csrRead.data <= mux(isTimeRd, _timeIn!.getRange(0, mxlen.size), rdData);
+      csrRead.data <=
+          mux<Logic>(isTimeRd, _timeIn!.getRange(0, mxlen.size), rdData);
     } else {
       csrRead.data <= rdData;
     }
@@ -1780,7 +1806,7 @@ class RiscVCsrFile extends Module {
         .withSet(7, Const(1, width: 1)) // MPIE <- 1
         .withSet(11, Const(!hasHypervisor && !hasUser ? 3 : 0, width: 2))
         // Use the OLD MPP: MRET to M preserves MPRV even as MPP is reset.
-        .withSet(17, mux(mcur.slice(12, 11).eq(3), mcur[17], Const(0)));
+        .withSet(17, mux<Logic>(mcur.slice(12, 11).eq(3), mcur[17], Const(0)));
 
     mepcBd.wrEn! <= trapToM;
     mepcBd.wrData! <= _trapPc!;
@@ -1796,7 +1822,7 @@ class RiscVCsrFile extends Module {
     if (!hasSupervisor) {
       final anyEvent = trapToM | retFromM;
       mstatusBd.wrEn! <= anyEvent;
-      mstatusBd.wrData! <= mux(trapToM, mTrap, mRet);
+      mstatusBd.wrData! <= mux<Logic>(trapToM, mTrap, mRet);
     } else {
       // A trap delegated to VS-mode (vsTrap) saves to the vs* CSRs below, not the
       // HS s* CSRs, so exclude it from trapToS.
@@ -1826,7 +1852,11 @@ class RiscVCsrFile extends Module {
       final anyEvent = trapToM | retFromM | trapToS | retFromS;
       mstatusBd.wrEn! <= anyEvent;
       mstatusBd.wrData! <=
-          mux(trapToM, mTrap, mux(retFromM, mRet, mux(trapToS, sTrap, sRet)));
+          mux<Logic>(
+            trapToM,
+            mTrap,
+            mux<Logic>(retFromM, mRet, mux<Logic>(trapToS, sTrap, sRet)),
+          );
 
       sepcBd.wrEn! <= trapToS;
       sepcBd.wrData! <= _trapPc!;
