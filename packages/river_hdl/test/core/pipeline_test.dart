@@ -87,6 +87,7 @@ Future<void> pipelineTest(
     rdWrite,
     null,
     null,
+    null,
     microcode: microcode,
     mxlen: mxlen,
     mideleg: csrs.mideleg,

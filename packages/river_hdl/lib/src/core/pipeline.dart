@@ -72,6 +72,7 @@ class RiverPipeline extends Module {
     DataPortInterface rs2Read,
     DataPortInterface rdWrite,
     DataPortInterface? microcodeDecodeRead,
+    DataPortInterface? microcodeKeyRead,
     DataPortInterface? microcodeExecRead, {
     bool useOoO = false,
     bool speculative = false,
@@ -302,6 +303,17 @@ class RiverPipeline extends Module {
     }
     if (wr1Ready != null) {
       wr1Ready = addInput('wr1Ready', wr1Ready);
+    }
+
+    if (microcodeKeyRead != null) {
+      microcodeKeyRead = microcodeKeyRead.clone()
+        ..connectIO(
+          this,
+          microcodeKeyRead,
+          outputTags: {DataPortGroup.control},
+          inputTags: {DataPortGroup.data, DataPortGroup.integrity},
+          uniquify: (og) => 'microcodeKeyRead_$og',
+        );
     }
 
     if (microcodeDecodeRead != null) {
@@ -569,6 +581,7 @@ class RiverPipeline extends Module {
             fetchDone,
             fetchOutResult,
             microcodeDecodeRead,
+            microcodeKeyRead!,
             microcode: microcode,
             mxlen: mxlen,
             staticInstructions: staticInstructions,

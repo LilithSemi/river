@@ -27,19 +27,28 @@ void main() {
         final reset = Logic()..put(1);
         final enable = Logic()..put(0);
         final instruction = Logic(width: 32)..put(0);
+        final decodeWords =
+            (rom.groupedPatterns(lanes: lanes).length + lanes - 1) ~/ lanes;
         final port = DataPortInterface(
           rom.patternWidth * lanes,
-          rom.decodeLookup.length.bitLength,
+          decodeWords.bitLength,
         );
         port.data.put(0);
         port.done.put(0);
         port.valid.put(0);
+        // This test drives the pattern word itself to check lane priority, so
+        // the key always points at word 0 and is always ready.
+        final keyPort = DataPortInterface(decodeWords.bitLength, 9);
+        keyPort.data.put(0);
+        keyPort.done.put(1);
+        keyPort.valid.put(1);
         final dut = DynamicInstructionDecoder(
           clk,
           reset,
           enable,
           instruction,
           port,
+          keyPort,
           microcode: rom,
           mxlen: mxlen,
         );

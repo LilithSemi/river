@@ -22,7 +22,7 @@ Future<void> decoderTest(
 
   final microcodeRead = DataPortInterface(
     microcode.patternWidth,
-    microcode.decodeLookup.length.bitLength,
+    microcode.groupedPatterns().length.bitLength,
   );
 
   RegisterFile<Logic>(
@@ -30,8 +30,22 @@ Future<void> decoderTest(
     reset,
     [],
     [wrapReadForRegisterFile(microcodeRead)],
-    numEntries: microcode.map.length,
-    resetValue: microcode.encodedPatterns,
+    numEntries: microcode.groupedPatterns().length,
+    resetValue: microcode.encodedGroupedPatterns(),
+  );
+
+  // The decoder reads this first to find where its instruction's bucket starts.
+  final keyRead = DataPortInterface(
+    microcode.groupedPatterns().length.bitLength,
+    9,
+  );
+  RegisterFile<Logic>(
+    clk,
+    reset,
+    [],
+    [wrapReadForRegisterFile(keyRead)],
+    numEntries: MicrocodeRom.decodeKeyCount,
+    resetValue: microcode.decodeKeyBases().map(BigInt.from).toList(),
   );
 
   final decoder = isDynamic
@@ -41,6 +55,7 @@ Future<void> decoderTest(
           enable,
           input,
           microcodeRead,
+          keyRead,
           microcode: microcode,
           mxlen: mxlen,
         )

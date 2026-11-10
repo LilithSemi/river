@@ -225,6 +225,105 @@ class MicrocodeRom {
         .toList();
   }
 
+  /// Number of decode keys. The key is the instruction class that selects a
+  /// bucket of candidate patterns.
+  static const int decodeKeyCount = 512;
+
+  /// Decode key for [instr]: the quadrant and funct3 of a compressed form, or
+  /// the opcode and funct3 of a 32-bit form. A scan of every pattern costs
+  /// ceil(patterns/lanes) cycles per instruction, so the key splits the
+  /// patterns into buckets and the scan covers one bucket.
+  static int decodeKeyOf(int instr) => (instr & 3) != 3
+      ? 256 | ((instr & 3) << 3) | ((instr >> 13) & 7)
+      : (((instr >> 2) & 0x1f) << 3) | ((instr >> 12) & 7);
+
+  // The instruction bits a key fixes.
+  static int _keyMask(bool compressed) =>
+      compressed ? (3 | (7 << 13)) : (0x7f | (7 << 12));
+
+  // An instruction that carries the key bits and nothing else.
+  static int _instrOfKey(int key) => (key & 256) != 0
+      ? ((key >> 3) & 3) | ((key & 7) << 13)
+      : 3 | (((key >> 3) & 0x1f) << 2) | ((key & 7) << 12);
+
+  final Map<int, (List<OperationDecodePattern>, List<(int, int)>)>
+  _groupedCache = {};
+
+  // Buckets the patterns by key. A pattern that leaves a key bit unconstrained
+  // can match several keys, so it is repeated in each bucket it belongs to and
+  // the grouped list is longer than [map]. Bucket order follows [map] order, so
+  // first-match priority is preserved. Each bucket is padded to a whole number
+  // of [lanes] by repeating its last pattern, which keeps a bucket addressable
+  // by packed word; the repeat never changes the result, because the earlier
+  // copy matches first by priority.
+  (List<OperationDecodePattern>, List<(int, int)>) _grouped(int lanes) {
+    final cached = _groupedCache[lanes];
+    if (cached != null) return cached;
+    final patterns = map.keys.toList();
+    final grouped = <OperationDecodePattern>[];
+    final table = List<(int, int)>.filled(decodeKeyCount, (0, 0));
+    for (var key = 0; key < decodeKeyCount; key++) {
+      final compressed = (key & 256) != 0;
+      if (compressed && ((key >> 3) & 3) == 3) continue;
+      final instr = _instrOfKey(key);
+      final keyMask = _keyMask(compressed);
+      final base = grouped.length;
+      for (final pattern in patterns) {
+        final m = pattern.mask & keyMask;
+        if ((instr & m) == (pattern.value & m)) grouped.add(pattern);
+      }
+      var count = grouped.length - base;
+      if (count == 0) continue;
+      while (count % lanes != 0) {
+        grouped.add(grouped.last);
+        count++;
+      }
+      table[key] = (base ~/ lanes, count ~/ lanes);
+    }
+    return _groupedCache[lanes] = (grouped, table);
+  }
+
+  /// Patterns ordered so each key's candidates are contiguous, padded so a
+  /// bucket starts on a packed-word boundary for [lanes] patterns per word.
+  List<OperationDecodePattern> groupedPatterns({int lanes = 1}) =>
+      _grouped(lanes).$1;
+
+  /// First packed word and word count into [groupedPatterns] for every key.
+  List<(int, int)> decodeKeyTable({int lanes = 1}) => _grouped(lanes).$2;
+
+  /// The grouped patterns encoded for the pattern ROM, in the same order as
+  /// [groupedPatterns].
+  List<BigInt> encodedGroupedPatterns({int lanes = 1}) {
+    final opIdxBits = opIndexWidth;
+    final typeBits = _formatNames.length.bitLength;
+    return groupedPatterns(
+      lanes: lanes,
+    ).map((p) => p.encode(opIdxBits, typeBits)).toList();
+  }
+
+  /// First packed word of each key's bucket, for the key ROM. A key with no
+  /// candidates keeps base 0, so its scan starts at the first bucket, matches
+  /// nothing, reaches the ROM tail and traps as illegal.
+  List<int> decodeKeyBases({int lanes = 1}) =>
+      decodeKeyTable(lanes: lanes).map((e) => e.$1).toList();
+
+  /// Decodes through [decodeKeyTable]. This must agree with [lookup] for every
+  /// instruction; see microcode_decode_index_test.dart.
+  RiscVOperation? lookupIndexed(int instr, {int lanes = 1}) {
+    final (grouped, table) = _grouped(lanes);
+    final (word, words) = table[decodeKeyOf(instr)];
+    final base = word * lanes;
+    for (var i = base; i < base + words * lanes; i++) {
+      final pattern = grouped[i];
+      final nzfMatch = pattern.nzfMask == 0 || (instr & pattern.nzfMask) != 0;
+      final zfMatch = pattern.zfMask == 0 || (instr & pattern.zfMask) == 0;
+      if ((instr & pattern.mask) == pattern.value && nzfMatch && zfMatch) {
+        return map[pattern];
+      }
+    }
+    return null;
+  }
+
   RiscVOperation? lookup(int instr) {
     for (final entry in map.entries) {
       final nzfMatch =

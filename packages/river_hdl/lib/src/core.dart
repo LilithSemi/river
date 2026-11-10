@@ -1315,13 +1315,23 @@ class RiverCore extends BridgeModule {
     final decodeLanes = config.microcodeDecodeLanes;
     final patternW = microcode.patternWidth;
     final decodeRowW = patternW * decodeLanes;
-    final decodeWords = (microcode.map.length + decodeLanes - 1) ~/ decodeLanes;
+    // The patterns are grouped by decode key so the scan starts at the key's
+    // bucket instead of row 0. A pattern that can match an instruction is
+    // always in that instruction's bucket, and a bucket keeps map order, so the
+    // first match in the bucket is the match the full scan would find. Grouping
+    // repeats a pattern that belongs to several keys, so this list is longer
+    // than the pattern count.
+    final groupedPatterns = microcode.encodedGroupedPatterns(
+      lanes: decodeLanes,
+    );
+    final decodeWords =
+        (groupedPatterns.length + decodeLanes - 1) ~/ decodeLanes;
     // Match the original count.bitLength convention (the RegisterFile/ROM index).
     final decodeIdxW = decodeWords.bitLength;
     // Pack: word w = pattern[w*lanes + l] << (l*patternW), padding the tail with
     // the last real pattern (a never-false extra: if the instruction matched it
     // the real lane matches first by priority, so no spurious hit).
-    final rawPatterns = microcode.encodedPatterns;
+    final rawPatterns = groupedPatterns;
     final packedPatterns = <BigInt>[
       for (var w = 0; w < decodeWords; w++)
         [
@@ -1335,6 +1345,9 @@ class RiverCore extends BridgeModule {
     ];
 
     final microcodeDecodeRead = DataPortInterface(decodeRowW, decodeIdxW);
+    // Key ROM: decode key -> first pattern word of that key's bucket.
+    final keyAddrW = (MicrocodeRom.decodeKeyCount - 1).bitLength;
+    final microcodeKeyRead = DataPortInterface(decodeIdxW, keyAddrW);
     final microcodeExecRead = DataPortInterface(
       microcode.mopWidth(config.mxlen),
       microcode.mopIndexWidth(config.mxlen),
@@ -1461,6 +1474,56 @@ class RiverCore extends BridgeModule {
       Sequential(clk, reset: reset, [decodeHsReg < microcodeDecodeRead.en]);
       microcodeDecodeRead.done <= microcodeDecodeRead.en & decodeHsReg;
       microcodeDecodeRead.valid <= microcodeDecodeRead.en & decodeHsReg;
+
+      // Key ROM: it holds one bucket base per decode key. It takes the same
+      // memory kind as the pattern ROM, because a flop ROM here costs 512
+      // registers and a 512-way read mux on a part where routing is the limit.
+      final keyBases = microcode
+          .decodeKeyBases(lanes: decodeLanes)
+          .map(BigInt.from)
+          .toList();
+      if (useEbrRom) {
+        final keyRom = Ecp5InitRom(
+          clk,
+          contents: keyBases,
+          width: decodeIdxW,
+          rdAddr: microcodeKeyRead.addr,
+          definitionName: 'RiverMicrocodeKeys',
+        );
+        microcodeKeyRead.data <= keyRom.rdData;
+      } else if (useXilinxRom) {
+        final keyRom = InferredInitRom(
+          clk,
+          contents: keyBases,
+          width: decodeIdxW,
+          rdAddr: microcodeKeyRead.addr,
+          definitionName: 'RiverMicrocodeKeys',
+        );
+        microcodeKeyRead.data <= keyRom.rdData;
+      } else {
+        final keyRaw = DataPortInterface(decodeIdxW, keyAddrW);
+        keyRaw.en <= microcodeKeyRead.en;
+        keyRaw.addr <= microcodeKeyRead.addr;
+        RegisterFile<Logic>(
+          clk,
+          reset,
+          [],
+          [wrapReadForRegisterFile(keyRaw)],
+          numEntries: MicrocodeRom.decodeKeyCount,
+          resetValue: keyBases,
+          definitionName: 'RiverMicrocodeKeys',
+        );
+        final keyDataReg = Logic(
+          name: 'microcodeKeyDataReg',
+          width: decodeIdxW,
+        );
+        Sequential(clk, [keyDataReg < keyRaw.data]);
+        microcodeKeyRead.data <= keyDataReg;
+      }
+      final keyHsReg = Logic(name: 'microcodeKeyHsReg');
+      Sequential(clk, reset: reset, [keyHsReg < microcodeKeyRead.en]);
+      microcodeKeyRead.done <= microcodeKeyRead.en & keyHsReg;
+      microcodeKeyRead.valid <= microcodeKeyRead.en & keyHsReg;
     }
 
     if (config.microcodeMode.onExec != MicrocodePipelineMode.none) {
@@ -1725,6 +1788,9 @@ class RiverCore extends BridgeModule {
       rdWrite,
       config.microcodeMode.onDecoder != MicrocodePipelineMode.none
           ? microcodeDecodeRead
+          : null,
+      config.microcodeMode.onDecoder != MicrocodePipelineMode.none
+          ? microcodeKeyRead
           : null,
       config.microcodeMode.onExec != MicrocodePipelineMode.none
           ? microcodeExecRead

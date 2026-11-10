@@ -5,9 +5,27 @@ import 'package:river/river.dart';
 import '../data_port.dart';
 import '../microcode_rom.dart';
 
+/// Decode key of an instruction, the hardware form of
+/// [MicrocodeRom.decodeKeyOf]: bit 8 marks a compressed instruction, and the
+/// low bits are its quadrant and funct3, or the opcode and funct3 of a full
+/// instruction.
+Logic decodeKeyOf(Logic instr) => mux(
+  instr.slice(1, 0).neq(Const(3, width: 2)),
+  [
+    Const(1, width: 1),
+    Const(0, width: 3),
+    instr.slice(1, 0),
+    instr.slice(15, 13),
+  ].swizzle(),
+  [Const(0, width: 1), instr.slice(6, 2), instr.slice(14, 12)].swizzle(),
+);
+
 abstract class InstructionDecoder extends Module {
   final RiscVMxlen mxlen;
   final MicrocodeRom microcode;
+
+  /// Address width of the packed, grouped pattern ROM, or 0 with no ROM.
+  late final int decodeRomAddrWidth;
   final List<String> staticInstructions;
 
   Logic get done => output('done');
@@ -40,6 +58,7 @@ abstract class InstructionDecoder extends Module {
     Logic input, {
     int counterWidth = 32,
     DataPortInterface? microcodeRead,
+    DataPortInterface? keyRead,
     Logic? pcIn,
     required this.microcode,
     required this.mxlen,
@@ -66,6 +85,24 @@ abstract class InstructionDecoder extends Module {
           uniquify: (og) => 'microcodeRead_$og',
         );
     }
+
+    if (keyRead != null) {
+      keyRead = keyRead.clone()
+        ..connectIO(
+          this,
+          keyRead,
+          outputTags: {DataPortGroup.control},
+          inputTags: {DataPortGroup.data, DataPortGroup.integrity},
+          uniquify: (og) => 'keyRead_$og',
+        );
+      // Combinational, so the key ROM returns the bucket base one cycle after
+      // the instruction arrives. A registered address costs a second cycle and
+      // the scan then reads the previous instruction's base.
+      keyRead.en <= Const(1);
+      keyRead.addr <= decodeKeyOf(input);
+    }
+
+    decodeRomAddrWidth = microcodeRead?.addr.width ?? 0;
 
     addOutput('done');
     addOutput('valid');
@@ -95,7 +132,9 @@ abstract class InstructionDecoder extends Module {
           index < 0,
           done < 0,
           counter < 0,
-          pcOut < 0,
+          // All ones is not a valid instruction address, so the first
+          // instruction after reset also counts as new and reads the key ROM.
+          pcOut < Const(1, width: mxlen.size, fill: true),
           instructionOut < 0,
           if (microcodeRead != null) ...[
             microcodeRead.en < 0,
@@ -114,7 +153,7 @@ abstract class InstructionDecoder extends Module {
               instructionOut < input,
               ...decode(input),
               if (microcodeRead != null)
-                ...decodeMicrocode(input, microcodeRead),
+                ...decodeMicrocode(input, microcodeRead, keyRead),
             ],
             orElse: [
               valid < 0,
@@ -263,6 +302,7 @@ abstract class InstructionDecoder extends Module {
   List<Conditional> decodeMicrocode(
     Logic instr,
     DataPortInterface microcodeRead,
+    DataPortInterface? keyRead,
   ) => [];
 
   List<Conditional> reset() => [];
@@ -333,29 +373,35 @@ class DynamicInstructionDecoder extends InstructionDecoder {
   /// call sequences). Cleared on a match and at the decode boundary (reset()).
   late final Logic _rescanned;
 
+  /// High for the cycle after a new instruction, while the key ROM returns the
+  /// first pattern word of that instruction's bucket. The pattern ROM is not
+  /// read until the base arrives.
+  late final Logic _keyWait;
+
   DynamicInstructionDecoder(
     super.clk,
     super.reset,
     super.enable,
     super.input,
-    DataPortInterface microcodeRead, {
+    DataPortInterface microcodeRead,
+    DataPortInterface keyRead, {
     required super.microcode,
     required super.mxlen,
     super.counterWidth,
     super.staticInstructions,
     super.pcIn,
     super.name = 'river_dynamic_instruction_decoder',
-  }) : super(microcodeRead: microcodeRead);
+  }) : super(microcodeRead: microcodeRead, keyRead: keyRead);
 
   @override
   void initState() {
-    _counter = Logic(
-      name: 'counter',
-      width: microcode.decodeLookup.length.bitLength,
-    );
+    // The scan index addresses the packed, grouped pattern ROM, so it is sized
+    // from that ROM's own address port.
+    _counter = Logic(name: 'counter', width: decodeRomAddrWidth);
     _held = Logic(name: 'held');
     _matchedStage = Logic(name: 'matchedStage');
     _rescanned = Logic(name: 'rescanned');
+    _keyWait = Logic(name: 'keyWait');
     _matchOpIndex = Logic(name: 'matchOpIndex', width: microcode.opIndexWidth);
     _matchType = Logic(
       name: 'matchType',
@@ -370,15 +416,20 @@ class DynamicInstructionDecoder extends InstructionDecoder {
     _held < 0,
     _matchedStage < 0,
     _rescanned < 0,
+    _keyWait < 0,
     _matchOpIndex < 0,
     _matchType < 0,
     _matchInstr < 0,
   ];
 
+  /// Decode key for the key ROM: the quadrant and funct3 of a compressed form,
+  /// or the opcode and funct3 of a 32-bit form. Must match
+  /// [MicrocodeRom.decodeKeyOf], which lays out the ROM.
   @override
   List<Conditional> decodeMicrocode(
     Logic instr,
     DataPortInterface microcodeRead,
+    DataPortInterface? keyRead,
   ) {
     final patternStruct = OperationDecodePattern.struct(
       microcode.opIndexWidth,
@@ -549,28 +600,28 @@ class DynamicInstructionDecoder extends InstructionDecoder {
               index < 0,
               ...instrTypeMap.entries.map((entry) => entry.value < 0),
               ...fields.entries.map((entry) => entry.value < 0),
-              microcodeRead.en < 1,
-              // _counter is sized for the unpacked pattern count; the packed ROM
-              // has ceil(patterns/lanes) words, so its address port is narrower.
-              // On a new instruction, force the read address to row 0 THIS cycle.
-              microcodeRead.addr <
-                  mux(
-                    newInstr,
-                    Const(0, width: microcodeRead.addr.width),
-                    _counter.getRange(0, microcodeRead.addr.width),
-                  ),
+              // The key ROM gives the first pattern word of the bucket that
+              // can match this instruction. The pattern ROM stays off until
+              // that base arrives, so the scan starts at the base and never
+              // compares a word read for a stale address.
+              microcodeRead.en < ~newInstr,
+              microcodeRead.addr < mux(_keyWait, keyRead!.data, _counter),
               If(
                 newInstr,
-                // Fresh instruction: this cycle's ROM output is still the prior
-                // address (read latency 1), so ignore it. We prefetch row 0 now
-                // (address above) and set the counter so row 1 is prefetched next
-                // cycle; the scan then proceeds 0,1,2,... from a clean start.
-                then: [
-                  _counter < Const(1, width: _counter.width),
-                  _rescanned < 0,
-                  ...clearOutputs(),
-                ],
+                // Fresh instruction: hold off the pattern ROM for one cycle
+                // while the key ROM returns the bucket base.
+                then: [_keyWait < 1, _rescanned < 0, ...clearOutputs()],
                 orElse: [
+                  // The base has arrived: the address above already points at
+                  // it, so set the counter to prefetch the next word.
+                  If(
+                    _keyWait,
+                    then: [
+                      _keyWait < 0,
+                      _counter <
+                          (keyRead.data + Const(1, width: _counter.width)),
+                    ],
+                  ),
                   If(
                     microcodeRead.done,
                     then: [
