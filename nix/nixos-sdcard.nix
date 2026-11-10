@@ -90,6 +90,9 @@ in
         # "none" (DEBUG_INFO is selected by it, so setting DEBUG_INFO=n alone
         # would be forced back on).
         DEBUG_INFO_NONE = lib.mkForce lib.kernel.yes;
+        # The NixOS kernel intermediate config also selects the toolchain
+        # default choice; disable that competing choice explicitly.
+        DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT = off;
         # River RC1 cores do NO unaligned access in hardware: every misaligned
         # load/store/AMO traps and is emulated (Weir in M-mode). The default
         # RISCV_PROBE_UNALIGNED_ACCESS benchmarks unaligned speed at boot by
@@ -173,6 +176,9 @@ in
   documentation.enable = lib.mkDefault false;
   documentation.nixos.enable = lib.mkDefault false;
   system.stateVersion = lib.mkDefault "24.11";
+  # This preconfigured ext4 image does not need installer hardware discovery.
+  # Its bcachefs tooling currently fails to cross-compile for RISC-V.
+  system.tools.nixos-generate-config.enable = lib.mkDefault false;
 
   # A root login on the serial console so we can see it came up.
   users.users.root.initialPassword = lib.mkDefault "root";
@@ -183,6 +189,7 @@ in
   # the partition type arch-neutral - "root" would tag it for the BUILD host's
   # arch when cross-compiling. Root is found by its GPT partition label.
   image.repart = {
+    enable = true;
     name = "${config.system.name}-nixos-sdcard";
     partitions = {
       "esp" = {
