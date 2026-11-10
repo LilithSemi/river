@@ -42,7 +42,13 @@ void main() {
     // Per-byte write mask expanded from sel.
     final byteMask = <Logic>[];
     for (var i = 0; i < dw ~/ 8; i++) {
-      byteMask.add(mux(wbSel[i], Const(0xff, width: 8), Const(0, width: 8)));
+      byteMask.add(
+        mux(
+          wbSel[i],
+          Logic.from(Const(0xff, width: 8)),
+          Logic.from(Const(0, width: 8)),
+        ),
+      );
     }
     final mask = byteMask.rswizzle();
     Sequential(clk, reset: reset, [

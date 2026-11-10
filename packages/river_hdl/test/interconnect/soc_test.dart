@@ -134,7 +134,7 @@ void main() {
         );
         final soc = await config.buildSoC();
         await soc.build();
-        final sv = soc.generateSynth();
+        final sv = soc.dumpSystemVerilog();
         // The flash region is the XIP SPI controller (HarborSpiFlashController),
         // which a maskrom/Weir BIOS executes in place. The SRAM region stays SRAM.
         expect(
@@ -160,7 +160,7 @@ void main() {
       );
       final soc = await config.buildSoC();
       await soc.build();
-      final sv = soc.generateSynth();
+      final sv = soc.dumpSystemVerilog();
       expect(sv, contains('dataBus_ARVALID'));
       expect(sv, contains('HarborAxi4Fabric'));
     });

@@ -1419,7 +1419,7 @@ class RiverCore extends BridgeModule {
         final decodeRaw = DataPortInterface(decodeRowW, decodeIdxW);
         decodeRaw.en <= microcodeDecodeRead.en;
         decodeRaw.addr <= microcodeDecodeRead.addr;
-        RegisterFile(
+        RegisterFile<Logic>(
           clk,
           reset,
           decodeWrite != null ? [wrapWriteForRegisterFile(decodeWrite)] : [],
@@ -1494,7 +1494,7 @@ class RiverCore extends BridgeModule {
         execRaw.en <= microcodeExecRead.en;
         execRaw.addr <= microcodeExecRead.addr;
 
-        RegisterFile(
+        RegisterFile<Logic>(
           clk,
           reset,
           execWrite != null ? [wrapWriteForRegisterFile(execWrite)] : [],

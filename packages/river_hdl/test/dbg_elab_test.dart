@@ -8,7 +8,7 @@ void main() {
   test('RiverDebugSubsystem elaborates', () async {
     final sub = RiverDebugSubsystem(cfg, xlen: 64);
     await sub.build();
-    final sv = sub.generateSynth();
+    final sv = sub.dumpSystemVerilog();
     expect(sv.contains('RiverDebugModule'), isTrue);
     expect(sv.contains('SbaWaistAdapter'), isTrue);
   });
@@ -16,7 +16,7 @@ void main() {
   test('no FPGA target defaults to the ECP5 JTAGG tap', () async {
     final sub = RiverDebugSubsystem(cfg, xlen: 64);
     await sub.build();
-    final sv = sub.generateSynth();
+    final sv = sub.dumpSystemVerilog();
     expect(sv.contains('JTAGG'), isTrue);
     expect(sv.contains('BSCANE2'), isFalse);
   });
@@ -31,7 +31,7 @@ void main() {
       ),
     );
     await sub.build();
-    final sv = sub.generateSynth();
+    final sv = sub.dumpSystemVerilog();
     expect(sv.contains('BSCANE2'), isTrue);
     // USER4 (openocd's bscan tunnel hardcodes USER4).
     expect(sv.contains('JTAG_CHAIN(4)'), isTrue);
@@ -48,7 +48,7 @@ void main() {
       ),
     );
     await sub.build();
-    final sv = sub.generateSynth();
+    final sv = sub.dumpSystemVerilog();
     expect(sv.contains('JTAGG'), isTrue);
     expect(sv.contains('BSCANE2'), isFalse);
   });
@@ -62,7 +62,7 @@ void main() {
         target: const HarborSimTarget(),
       );
       await sub.build();
-      final sv = sub.generateSynth();
+      final sv = sub.dumpSystemVerilog();
       // Verilator cannot compile either config-JTAG primitive, and with no user
       // register to ride there is nothing for the bscan tunnel to decode.
       expect(sv.contains('JTAGG'), isFalse);

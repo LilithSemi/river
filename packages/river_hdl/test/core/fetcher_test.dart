@@ -18,7 +18,7 @@ Future<void> fetcherTest(
   final memRead = DataPortInterface(32, 32);
 
   // ignore: unused_local_variable
-  final mem = MemoryModel(
+  final mem = MemoryModel<Logic>(
     clk,
     reset,
     [],

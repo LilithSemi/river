@@ -44,7 +44,7 @@ Future<void> pipelineTest(
   final rdWrite = DataPortInterface(mxlen.size, 5);
 
   // ignore: unused_local_variable
-  final mem = MemoryModel(
+  final mem = MemoryModel<Logic>(
     clk,
     reset,
     [],

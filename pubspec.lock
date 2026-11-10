@@ -125,8 +125,8 @@ packages:
     dependency: "direct overridden"
     description:
       path: "packages/harbor"
-      ref: "5354325633537a28e1d31a102321df7966e07107"
-      resolved-ref: "5354325633537a28e1d31a102321df7966e07107"
+      ref: a4ea4fa05b45e6ce444f97d53d7cd4604ee8b3fa
+      resolved-ref: a4ea4fa05b45e6ce444f97d53d7cd4604ee8b3fa
       url: "https://git.lilithsemi.com/LilithSemi/harbor"
     source: git
     version: "0.0.1"
@@ -254,34 +254,43 @@ packages:
     dependency: transitive
     description:
       name: rohd
-      sha256: edc62417aaac3aacccd4b9515f11b62b8f823595f4b661333aa554db730a4e11
+      sha256: "87030b36f34000edec092948ecf72c885c4c9dc7c91b75dc25f068a34425dcca"
       url: "https://pub.dev"
     source: hosted
-    version: "0.6.8"
+    version: "0.7.1"
   rohd_bridge:
     dependency: transitive
     description:
       name: rohd_bridge
-      sha256: "40a8a7e4166186622a83f4b486c244601f3903dca4fd8e3c2caff175919cbe7a"
+      sha256: cc5cb95e3813f340535140bc20c69dead042d5a92ef3bf538800e1ecd69eb40e
       url: "https://pub.dev"
     source: hosted
-    version: "0.2.2"
+    version: "0.3.0"
   rohd_hcl:
     dependency: transitive
     description:
-      name: rohd_hcl
-      sha256: "2f97380982453f491a1eafb5349046e7f679a937825fcee7f42bdc7c2df1b8df"
+      path: "."
+      ref: "v0.3.0"
+      resolved-ref: b02ce62b13f27efc04bee5fd0e31847d861b5e52
+      url: "https://github.com/intel/rohd-hcl"
+    source: git
+    version: "0.3.0"
+  rohd_hierarchy:
+    dependency: transitive
+    description:
+      name: rohd_hierarchy
+      sha256: "99feb5c21857b8f957c04472d343e57d5aff9061be5941a94869210a2b73605f"
       url: "https://pub.dev"
     source: hosted
-    version: "0.2.1"
+    version: "0.1.1"
   rohd_vf:
     dependency: transitive
     description:
       name: rohd_vf
-      sha256: "4034618094c7b31914952f19465680ce9424c04e419c7a9150c716fc3b9b83e4"
+      sha256: "2fdcf77936fa7c9c65b748f12cd94e32ded83f100a41a9dd260f76ba3532f642"
       url: "https://pub.dev"
     source: hosted
-    version: "0.6.0"
+    version: "0.7.0"
   shelf:
     dependency: transitive
     description:

@@ -83,7 +83,7 @@ Future<void> main() async {
 
     final wavePath = Platform.environment['RIVER_WAVE'];
     if (wavePath != null && wavePath.isNotEmpty) {
-      WaveDumper(core, outputPath: wavePath);
+      core.dumpWaves(outputPath: wavePath);
     }
 
     final wb = core.interface('dataBus').interface as WishboneInterface;

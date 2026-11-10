@@ -80,7 +80,7 @@ void main() async {
   core.input('dataBus_ACK').srcConnection! <= wbAckReg & ~seedGate;
   core.input('dataBus_DAT_MISO').srcConnection! <= memRead.data;
 
-  WaveDumper(core, outputPath: '/tmp/microcode_trace.vcd');
+  core.dumpWaves(outputPath: '/tmp/microcode_trace.vcd');
 
   // base 'add' cell: addi x1,x0,-5 ; addi x2,x0,3 ; add x3,x1,x2 ; nop.
   final prog = <int>[

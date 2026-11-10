@@ -98,7 +98,7 @@ Future<void> execTest(
     microcode.mopIndexWidth(mxlen),
   );
 
-  RegisterFile(
+  RegisterFile<Logic>(
     clk,
     reset,
     [],

@@ -347,7 +347,11 @@ class RiverDebugModule extends Module {
 
     // Fields of a DMI scan once shifted into dr.
     final scanOp = directDmi
-        ? mux(dmiWrite!, Const(2, width: 2), Const(1, width: 2))
+        ? mux(
+            dmiWrite!,
+            Logic.from(Const(2, width: 2)),
+            Logic.from(Const(1, width: 2)),
+          )
         : dr.getRange(0, 2);
     final scanData = directDmi ? dmiWriteData! : dr.getRange(2, 34);
     final scanAddr = dmiReadAddr;

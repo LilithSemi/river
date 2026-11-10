@@ -25,7 +25,7 @@ Future<void> decoderTest(
     microcode.decodeLookup.length.bitLength,
   );
 
-  RegisterFile(
+  RegisterFile<Logic>(
     clk,
     reset,
     [],

@@ -63,7 +63,7 @@ void main() {
     test('each context drives its own core interrupt line', () async {
       final soc = await _config(core: 'rc1-s').buildSoC();
       await soc.build();
-      final sv = soc.generateSynth();
+      final sv = soc.dumpSystemVerilog();
 
       // Context 0 is the hart's machine line and context 1 its supervisor line.
       // Crossing them, or leaving either dangling, is invisible in the tables.
@@ -76,7 +76,7 @@ void main() {
     test('a core without supervisor has no supervisor port', () async {
       final soc = await _config(core: 'rc1-n').buildSoC();
       await soc.build();
-      final sv = soc.generateSynth();
+      final sv = soc.dumpSystemVerilog();
 
       expect(sv, contains('.ext_irq_0(core0_ext_pending)'));
       expect(sv, isNot(contains('seiPending')));

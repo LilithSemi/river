@@ -30,7 +30,7 @@ Future<List<(int, int)>> runPrefetch(
         LogicValue.filled(dataWidth, LogicValue.zero),
   );
   // ignore: unused_local_variable
-  final mem = MemoryModel(
+  final mem = MemoryModel<Logic>(
     clk,
     reset,
     [],

@@ -1,6 +1,9 @@
 name: river_hdl
 description: A starting point for Dart libraries or applications.
 version: 1.0.0
+# rohd_hcl comes from git until 0.3.0 reaches pub.dev, and a git dependency
+# makes the package unpublishable.
+publish_to: none
 resolution: workspace
 # repository: https://github.com/my_org/my_repo
 
@@ -17,9 +20,12 @@ dependencies:
   river: ^1.0.0
   river_adl: ^1.0.0
   river_maskrom: ^1.0.0
-  rohd: ^0.6.8
-  rohd_bridge: ^0.2.2
-  rohd_hcl: ^0.2.1
+  rohd: ^0.7.1
+  rohd_bridge: ^0.3.0
+  rohd_hcl:
+    git:
+      url: https://github.com/intel/rohd-hcl
+      ref: v0.3.0
 
 dev_dependencies:
   lints: ^6.0.0

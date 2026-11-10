@@ -90,7 +90,7 @@ void main() {
               request.inject(0);
               expect(await access(0x04), 0x55);
               expect(await access(0x05), 0x66);
-              expect(dm.generateSynth(), contains('dmi_request'));
+              expect(dm.dumpSystemVerilog(), contains('dmi_request'));
             case 'idle address has no side effect':
               address.inject(0x17);
               write.inject(1);

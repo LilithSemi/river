@@ -116,18 +116,15 @@ Future<void> interconnectTest(
       // core WB -> AXI4 -> AXI4 memory slave.
       // user/sideband channels are unused by the bridge; keep them 0-width
       // (rohd_hcl caps *userWidth at 16).
-      final axiRead = Axi4ReadInterface(
+      final axiRead = Axi4ReadCluster(
         addrWidth: addrWidth,
         dataWidth: dataWidth,
-        aruserWidth: 0,
-        ruserWidth: 0,
+        userWidth: 0,
       );
-      final axiWrite = Axi4WriteInterface(
+      final axiWrite = Axi4WriteCluster(
         addrWidth: addrWidth,
         dataWidth: dataWidth,
-        awuserWidth: 0,
-        wuserWidth: 0,
-        buserWidth: 0,
+        userWidth: 0,
       );
       WishboneToAxi4Bridge(coreWb, axiRead, axiWrite, clk: clk, reset: reset);
       _axi4MemorySlave(
@@ -172,10 +169,37 @@ Future<void> interconnectTest(
   }
 }
 
+/// Convenience names for the channels of an AXI4 read cluster.
+extension on Axi4ReadCluster {
+  Logic get arValid => arIntf.valid;
+  Logic get arReady => arIntf.ready;
+  Logic get arAddr => arIntf.addr;
+  Logic get rValid => rIntf.valid;
+  Logic get rReady => rIntf.ready;
+  Logic get rData => rIntf.data;
+  Logic? get rResp => rIntf.resp;
+  Logic? get rId => rIntf.id;
+  Logic? get rLast => rIntf.last;
+}
+
+/// Convenience names for the channels of an AXI4 write cluster.
+extension on Axi4WriteCluster {
+  Logic get awValid => awIntf.valid;
+  Logic get awReady => awIntf.ready;
+  Logic get awAddr => awIntf.addr;
+  Logic get wValid => wIntf.valid;
+  Logic get wReady => wIntf.ready;
+  Logic get wData => wIntf.data;
+  Logic get bValid => bIntf.valid;
+  Logic get bReady => bIntf.ready;
+  Logic? get bResp => bIntf.resp;
+  Logic? get bId => bIntf.id;
+}
+
 /// A minimal single-beat AXI4 memory slave backed by a MemoryModel.
 void _axi4MemorySlave(
-  Axi4ReadInterface axiRead,
-  Axi4WriteInterface axiWrite,
+  Axi4ReadCluster axiRead,
+  Axi4WriteCluster axiWrite,
   Logic clk,
   Logic reset,
   SparseMemoryStorage storage,
@@ -212,9 +236,10 @@ void _axi4MemorySlave(
     ),
   ]);
   axiRead.rValid <= rValidReg;
-  axiRead.rData <= rDataReg.zeroExtend(axiRead.dataWidth);
+  axiRead.rData <= rDataReg.zeroExtend(axiRead.rIntf.dataWidth);
   if (axiRead.rResp != null) axiRead.rResp! <= Const(0, width: 2);
-  if (axiRead.rId != null) axiRead.rId! <= Const(0, width: axiRead.idWidth);
+  if (axiRead.rId != null)
+    axiRead.rId! <= Const(0, width: axiRead.rIntf.idWidth);
   if (axiRead.rLast != null) axiRead.rLast! <= Const(1);
 
   // Write channel: accept AW+W, commit, then B.
@@ -234,7 +259,8 @@ void _axi4MemorySlave(
   ]);
   axiWrite.bValid <= bValidReg;
   if (axiWrite.bResp != null) axiWrite.bResp! <= Const(0, width: 2);
-  if (axiWrite.bId != null) axiWrite.bId! <= Const(0, width: axiWrite.idWidth);
+  if (axiWrite.bId != null)
+    axiWrite.bId! <= Const(0, width: axiWrite.bIntf.idWidth);
 }
 
 void main() {

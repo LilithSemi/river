@@ -483,7 +483,7 @@ class RiscVCsrFile extends Module {
     );
 
     _implementedAddrs = [
-      ...cfg.blocks.single.registers.map((r) => r.addr),
+      ...cfg.blocks.single.registers.map((r) => r.addr.toInt()),
       // sstatus/sie/sip have no registers of their own; they are views of
       // mstatus/mie/mip. They must still exist for the legality check, which
       // uses the ARCHITECTURAL address so an S-mode access to 0x100/0x104/0x144
@@ -495,7 +495,7 @@ class RiscVCsrFile extends Module {
     _frontdoorWritableAddrs = <int>{};
     for (final r in cfg.blocks.single.registers) {
       if (r.arch.access == CsrAccess.readWrite) {
-        _frontdoorWritableAddrs.add(r.addr);
+        _frontdoorWritableAddrs.add(r.addr.toInt());
       }
     }
     if (hasSupervisor) _frontdoorWritableAddrs.addAll(_supervisorAliases.keys);
@@ -596,21 +596,26 @@ class RiscVCsrFile extends Module {
       mipBd.wrEn! <= Const(1);
       mipBd.wrData! <= mipNext;
     } else {
-      // Must still drive the backdoor write port: an undriven wrEn floats to X
-      // and the CsrBlock's ElseIf(backdoorWrEn) corrupts mip to X.
-      mipBd.wrEn! <= Const(0);
-      mipBd.wrData! <= Const(0, width: mxlen.size);
+      _tieOffBackdoorWrite(mipBd);
     }
 
-    // mscratch has no hardware writer but is backdoor-writable so tests can seed
-    // it via setData. Tie wrEn to 0 (as for mip) so it never floats to X;
-    // setData's inject overrides this during seeding.
-    final mscratchBd = _csrTop.getBackdoorPortsByAddr(
-      0,
-      CsrAddress.mscratch.address,
+    // mscratch has no hardware writer but is backdoor-writable so tests can
+    // seed it via setData.
+    _tieOffBackdoorWrite(
+      _csrTop.getBackdoorPortsByAddr(0, CsrAddress.mscratch.address),
     );
-    mscratchBd.wrEn! <= Const(0);
-    mscratchBd.wrData! <= Const(0, width: mxlen.size);
+  }
+
+  // Drives an unused backdoor write port to 0. An undriven wrEn floats to X and
+  // the CsrBlock's ElseIf(backdoorWrEn) then corrupts the register. The tie goes
+  // through a combinational block rather than a direct Const connection: a Const
+  // makes every signal it drives immutable, which would stop setData seeding the
+  // register. Both forms emit the same tie-off.
+  void _tieOffBackdoorWrite(CsrBackdoorInterface bd) {
+    Combinational([
+      bd.wrEn! < Const(0),
+      bd.wrData! < Const(0, width: mxlen.size),
+    ]);
   }
 
   // The F/D and V bits of misa. They decide if mstatus carries the FS and VS
@@ -1126,7 +1131,7 @@ class RiscVCsrFile extends Module {
 
     final top = CsrTopConfig(
       name: 'riscv_csr_top_cfg',
-      blockOffsetWidth: 12,
+      blockSize: 4096,
       blocks: [block],
     );
 

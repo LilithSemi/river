@@ -33,7 +33,7 @@ void main() {
     );
     final soc = await config.buildSoC();
     await soc.build();
-    return soc.generateSynth();
+    return soc.dumpSystemVerilog();
   }
 
   test('CONTROL: the same FPGA SoC WITHOUT the dram builds', () async {

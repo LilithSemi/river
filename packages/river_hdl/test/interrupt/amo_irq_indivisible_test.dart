@@ -110,7 +110,7 @@ Future<Map<String, int>> runAmoIrq({
 
   final wavePath = Platform.environment['RIVER_WAVE'];
   if (wavePath != null && wavePath.isNotEmpty) {
-    WaveDumper(core, outputPath: wavePath);
+    core.dumpWaves(outputPath: wavePath);
   }
 
   final storage = SparseMemoryStorage(

@@ -85,7 +85,7 @@ Future<void> coreTest(
   // Optional VCD dump for debugging (set RIVER_WAVE=/path/to.vcd).
   final wavePath = Platform.environment['RIVER_WAVE'];
   if (wavePath != null && wavePath.isNotEmpty) {
-    WaveDumper(core, outputPath: wavePath);
+    core.dumpWaves(outputPath: wavePath);
   }
 
   final storage = SparseMemoryStorage(

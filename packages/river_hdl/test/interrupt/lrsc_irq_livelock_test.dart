@@ -114,7 +114,7 @@ Future<Map<String, int>> runLrscIrq({
 
   final wavePath = Platform.environment['RIVER_WAVE'];
   if (wavePath != null && wavePath.isNotEmpty) {
-    WaveDumper(core, outputPath: wavePath);
+    core.dumpWaves(outputPath: wavePath);
   }
 
   final storage = SparseMemoryStorage(
@@ -277,18 +277,19 @@ Future<Map<String, int>> runLrscIrq({
 }
 
 void main() {
-  // Does clearing the reservation on EVERY trap livelock a cmpxchg loop?
+  // Does a frequent interrupt starve a cmpxchg loop?
   //
-  // exec.dart now drops the LR/SC reservation on any trap. That is what makes
-  // an interrupted cmpxchg fail correctly instead of destroying the handler's
-  // write. But if an interrupt lands inside the lr -> sc window MORE OFTEN than
-  // the window completes, the SC can never succeed and the loop spins forever.
-  // On delta the microcode decode is slow, so that window is long.
+  // exec.dart clears the reservation on a store from this hart and not on a
+  // trap, because a trap clear starved every SC and wedged the delta boot at
+  // kernel init_IRQ. The risk that remains is timing: an interrupt period
+  // shorter than the lr -> sc window lets no iteration finish. That window is
+  // hundreds of cycles here, because the microcode decode is slow.
   //
-  // Each case runs N successful increments through a retry loop while the timer
-  // fires every `irqGap` cycles. Small gaps are the dangerous ones. Reaching the
-  // park PC means the loop still makes progress.
-  for (final gap in [400, 200, 100, 50, 25]) {
+  // Reaching the park PC means the loop still makes progress. Gaps of 100
+  // cycles and below sit inside the window, so nothing retires between traps.
+  // No reservation policy survives that, and at 25 MHz it is a 250 kHz timer,
+  // far faster than a Linux tick. The sweep starts above the window instead.
+  for (final gap in [800, 400, 200]) {
     test(
       'cmpxchg retry loop still completes with a timer IRQ every ~$gap cycles',
       timeout: Timeout(Duration(minutes: 20)),
