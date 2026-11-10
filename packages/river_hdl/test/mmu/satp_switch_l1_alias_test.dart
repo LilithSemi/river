@@ -27,15 +27,12 @@ import '../core_harness.dart';
 ///   shared VA 0xC0002000 -> index (0xC0002000 >> 3) & 0x1F = 0
 ///   alias  VA 0x40002000 -> index (0x40002000 >> 3) & 0x1F = 0
 ///
-/// The shared VA is at or above `cacheableBase`, so it takes the CACHED path.
-/// The alias VA is below it, so its store is a write-through that does not
-/// allocate and, because `storeInv` is gated on `cacheableOf(reqAddr)`, does
-/// not invalidate the shared VA's line either. That is what makes the
-/// cache-live control below work: the alias store changes the physical word
-/// under the shared VA without touching the cache.
-///
-/// The first test carries its own proof that the D-cache was serving hits, so
-/// it cannot pass vacuously through the bypass path.
+/// The alias VA is below `cacheableBase`, so its store is write-through and
+/// does not allocate. Harbor invalidates matching D-cache indices for every
+/// store, including this uncacheable synonym, so the following shared-VA load
+/// must observe the new value. The test also keeps the address-space checks
+/// independent: satp B must return valueB, and switching back to A must return
+/// poison.
 void main() {
   tearDown(() async {
     await Simulator.reset();
@@ -175,13 +172,11 @@ void main() {
   //
   //   csrw satp,x29     space A: sharedVa -> paA (valueA)
   //   ld   x5,0(x20)    fills D-cache line 0 with tag(sharedVa, S-mode)
-  //   sd   x21,0(x22)   poison paA through the UNCACHEABLE alias VA. The line
-  //                     for sharedVa is untouched (different tag, and the
-  //                     store does not invalidate an uncacheable address).
-  //   ld   x6,0(x20)    CACHE-LIVE CONTROL: still valueA means the D-cache
-  //                     answered from its line and did not go to memory.
+  //   sd   x21,0(x22)   poison paA through the uncacheable alias VA. Its store
+  //                     invalidates the matching cache index.
+  //   ld   x6,0(x20)    must observe poison after the synonym invalidation.
   //   csrw satp,x30     space B: sharedVa -> paB (valueB)
-  //   ld   x7,0(x20)    must be valueB. valueA here is a STALE LINE.
+  //   ld   x7,0(x20)    must be valueB in address space B.
   //   csrw satp,x29     back to space A
   //   ld   x28,0(x20)   must be the poison now in paA, never valueB.
   final aliasBody = <int>[
@@ -206,15 +201,13 @@ void main() {
   });
 
   test(
-    'satp switch: the same VA must not hit the old address space D-cache line',
+    'satp switch: page mappings change and physical aliases stay coherent',
     timeout: const Timeout(Duration(minutes: 30)),
     () => coreTest(
       aliasImage,
       {
-        // The cache-live control comes FIRST: if x6 is not valueA the D-cache
-        // never held the line and nothing below this line means anything.
-        Register.x6: valueA,
         Register.x5: valueA,
+        Register.x6: poison,
         Register.x7: valueB,
         Register.x28: poison,
       },

@@ -386,14 +386,14 @@ class MemoryUnit extends Module {
                         resultData < 0,
                         resultException < 1,
                         resultCause <
-                            mux(
+                            mux<Logic>(
                               memFaultGuest,
-                              mux(
+                              mux<Logic>(
                                 savedIsStore,
                                 Const(23, width: 6),
                                 Const(21, width: 6),
                               ),
-                              mux(
+                              mux<Logic>(
                                 savedIsStore,
                                 Const(15, width: 6),
                                 Const(13, width: 6),
@@ -415,7 +415,7 @@ class MemoryUnit extends Module {
                             resultException < 1,
                             // Load access fault = 5, Store access fault = 7
                             resultCause <
-                                mux(
+                                mux<Logic>(
                                   savedIsStore,
                                   Const(7, width: 6),
                                   Const(5, width: 6),

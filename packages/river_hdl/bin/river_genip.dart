@@ -59,7 +59,8 @@ Future<void> main(List<String> arguments) async {
       'target',
       abbr: 't',
       help:
-          'Target (FPGA: ecp5:dev:pkg, ice40:dev:pkg; ASIC: sky130:hd, '
+          'Target (FPGA: ecp5:dev:pkg, ice40:dev:pkg, '
+          'spartan7:dev:pkg[:lut6cost=N]; ASIC: sky130:hd, '
           'gf180mcu:3v3; SIM: verilator, verilator:trace)',
     )
     ..addOption(

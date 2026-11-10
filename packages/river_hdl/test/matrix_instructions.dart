@@ -397,12 +397,13 @@ List<MatrixCell> csrOps(RiscVMxlen mxlen) {
       checkRegs: [Register.x3],
       nextPc: 0x28,
     ),
-    // rpipelinectl is WARL: write 0xFF, only bits [3:0] stick -> read back 0xF.
-    // Verifies the vendor pipeline-control CSR masks identically in emu + HDL.
+    // rpipelinectl reset is zero, then an XLEN-wide all-ones write stores only
+    // bits [3:0]. RiverCore consumes precisely these four low bits.
     MatrixCell(
       'rpipelinectl-warl',
       [
-        iimm(0xFF, 0, 0x0, 1), // x1 = 0xFF
+        csr(rpipelinectl, 0, 0x2, 4), // reset read -> 0
+        iimm(-1, 0, 0x0, 1), // x1 = XLEN-wide all ones
         csr(rpipelinectl, 1, 0x1, 0), // csrrw x0, rpipelinectl, x1
         csr(
           rpipelinectl,
@@ -412,8 +413,8 @@ List<MatrixCell> csrOps(RiscVMxlen mxlen) {
         ), // csrrs x3, rpipelinectl, x0 (read) -> 0xF
         ...List.filled(8, nop),
       ],
-      checkRegs: [Register.x3],
-      nextPc: 0x2C,
+      checkRegs: [Register.x3, Register.x4],
+      nextPc: 0x30,
     ),
     // rpipelinecap is the read-only feature bitmap; emu + HDL both derive it
     // from the same config, so the read must match. (csrrs rs1=x0 reads a RO CSR

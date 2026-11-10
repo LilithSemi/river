@@ -95,7 +95,9 @@ void main() {
         {Register.x6: 0x33},
         cfg(),
         nextPc: 0xC00C,
-        maxCycles: 1200,
+        // The microcoded RC1.f retires the final marker at cycle 1250 with
+        // memLatency=32; allow it to complete before checking the sentinel.
+        maxCycles: 1400,
         memLatency: lat,
       ),
     );

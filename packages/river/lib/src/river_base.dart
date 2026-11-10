@@ -299,6 +299,10 @@ class RiverCoreConfig {
   /// when the V extension is present; 128 is the RVA23 minimum.
   final int vlen;
 
+  /// Keep the noncoherent-DMA D-cache flush for ordinary FENCE while avoiding
+  /// unrelated I-cache/TLB invalidation. Enabled only by the Delta RC1.f tier.
+  final bool isolateOrdinaryFence;
+
   RiverCoreConfig({
     this.vendorId = 0,
     this.archId = riverArchId,
@@ -333,6 +337,7 @@ class RiverCoreConfig {
     this.icsVersion,
     this.threads = 1,
     this.vlen = 128,
+    this.isolateOrdinaryFence = false,
   }) : commitWidth = commitWidth ?? issueWidth {
     // VLEN must be a power of two and at least 128 (the RVA23 minimum) so that
     // configs always produce spec builds.

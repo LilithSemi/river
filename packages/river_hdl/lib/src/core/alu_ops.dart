@@ -45,7 +45,7 @@ Logic bmRotl(Logic a, Logic b, int w) {
 /// orc.b: each byte becomes 0xFF if any bit is set, else 0x00.
 Logic bmOrcb(Logic x, int w) => [
   for (var i = 0; i < w ~/ 8; i++)
-    mux(
+    mux<Logic>(
       x.slice(i * 8 + 7, i * 8).or(),
       Const(0xFF, width: 8),
       Const(0, width: 8),

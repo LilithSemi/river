@@ -29,12 +29,15 @@ This allows for a wide variety of applications and a modular design.
     - 64-bit River Core
     - Intended to run Linux
     - Scalar
+    - Fixed 4 KiB instruction and 4 KiB data caches, with 8-byte lines
 - RC1.ma - River Core v1 *macro*
     - RV64GC + Zicsr
     - Supervisor & user modes
     - 64-bit River Core
     - Intended to run Linux
     - Superscalar
+    - Speculative out-of-order execution with backward-taken/forward-not-taken branch prediction
+    - Fixed 4 KiB instruction and 4 KiB data caches, with 8-byte lines
 
 ## Execution Modes
 
@@ -48,7 +51,9 @@ FPGAs and tight area budgets.
 
 In `outOfOrder` mode (the macro profile) the same front-end feeds an out-of-order
 dual-issue backend with register renaming, an issue queue, multiple functional
-units, and a reorder buffer for in-order commit. The two modes share the fetch
+units, and a reorder buffer for in-order commit. Its fixed profile enables
+backward-taken/forward-not-taken branch prediction for speculative fetch.
+The two modes share the fetch
 and decode logic and the microcode definitions, they differ in how execution and
 retirement are scheduled.
 

@@ -3,16 +3,21 @@ import '../../river_base.dart';
 
 /// V1 core tier definitions.
 ///
-/// Each tier is a complete identity: ISA, supervisor/user, and pipeline
-/// personality (execution mode + issue width) are all set by the tier and not
+/// Each tier fixes its ISA, supervisor/user support, pipeline personality
+/// (execution mode + issue width), and cache geometry. These properties are not
 /// overridable. To experiment with a different pipeline configuration, define
 /// a new tier rather than punching a hole through an existing one.
 class RiverCoreConfigV1 extends RiverCoreConfig {
-  /// Default split L1 for the cache-bearing RC1 tiers: direct-mapped with
+  /// Fixed split L1 for the cache-bearing RC1 tiers: direct-mapped with
   /// single-word lines, so each miss is one paced memory read rather than a
-  /// burst. Boards may override via the tier's `l1cache` parameter.
+  /// burst. Cache geometry is part of the core profile, not a board override.
   static HarborL1CacheConfig _rc1L1() =>
       HarborL1CacheConfig.split(iSize: 64, dSize: 256, ways: 1, lineSize: 8);
+
+  /// Application-tier caches retain single-word fills while using block RAM
+  /// for 4 KiB of instructions and 4 KiB of data.
+  static HarborL1CacheConfig _rc1ApplicationL1() =>
+      HarborL1CacheConfig.split(iSize: 4096, dSize: 4096, ways: 1, lineSize: 8);
 
   /// RC1.n - River Core V1 nano (RV32IC), in-order single-issue, MCU tier
   /// (e.g. iCESugar up5k). Lean and FPGA-friendly.
@@ -24,7 +29,6 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.mmu,
     required super.interrupts,
     required super.clock,
-    super.l1cache,
   }) : super(
          mxlen: RiscVMxlen.rv32,
          extensions: [rvC, rv32i],
@@ -49,14 +53,12 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.mmu,
     required super.interrupts,
     required super.clock,
-    super.l1cache,
   }) : super(
          mxlen: RiscVMxlen.rv32,
          extensions: [rvC, rvZicsr, rvZifencei, rvM, rvA, rvPriv, rv32i],
          type: RiverCoreType.general,
          executionMode: ExecutionMode.inOrder,
          issueWidth: IssueWidth.single,
-         // Embedded tier: no L1 cache (l1cache stays null), area-first.
        );
 
   /// RC1.s - River Core V1 small (RV64IMAC_Zicsr_Zifencei), in-order
@@ -70,9 +72,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.interrupts,
     required super.clock,
     super.regfileReadLatency,
-    HarborL1CacheConfig? l1cache,
   }) : super(
-         l1cache: l1cache ?? _rc1L1(),
+         l1cache: _rc1L1(),
          mxlen: RiscVMxlen.rv64,
          extensions: [rvC, rvZicsr, rvZifencei, rvM, rvA, rvPriv, rv64i, rv32i],
          type: RiverCoreType.general,
@@ -101,9 +102,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.interrupts,
     required super.clock,
     super.regfileReadLatency,
-    HarborL1CacheConfig? l1cache,
   }) : super(
-         l1cache: l1cache ?? _rc1L1(),
+         l1cache: _rc1ApplicationL1(),
          mxlen: RiscVMxlen.rv64,
          extensions: [
            rvC,
@@ -123,17 +123,19 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          type: RiverCoreType.general,
          executionMode: ExecutionMode.inOrder,
          issueWidth: IssueWidth.single,
-         // Same scalar personality as [small] (+ F/D), so it carries the same
-         // L1 caches (see [_rc1L1]) and the same microcode datapath: the shared
+         // Same scalar personality as [small] (+ F/D), with larger fixed
+         // L1 caches and the same microcode datapath: the shared
          // ALU keeps area near ~12k (+ FPU) instead of the ~21k-LUT static
          // fabric, and it lets yosys synthesize (the static exec unit's giant
          // FSM does not converge). Matches [small]'s microcode settings.
          microcodeMode: MicrocodeMode.full,
          microcodeDecodeLanes: 2,
+         isolateOrdinaryFence: true,
        );
 
   /// RC1.ma - River Core V1 macro (RV64GC_Zba_Zbb_Zbs): out-of-order,
   /// dual-issue RV64GC, the big-chip superscalar tier (docs/core/design.md).
+  /// Uses backward-taken/forward-not-taken branch prediction.
   /// The CompressedFetchBuffer + InstructionAligner co-dispatch two
   /// variable-length instructions per cycle; the static decoder handles RVC.
   RiverCoreConfigV1.macro({
@@ -144,9 +146,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.mmu,
     required super.interrupts,
     required super.clock,
-    HarborL1CacheConfig? l1cache,
   }) : super(
-         l1cache: l1cache ?? _rc1L1(),
+         l1cache: _rc1ApplicationL1(),
          mxlen: RiscVMxlen.rv64,
          // Base ISA first: the OoO static decoder takes the first matching
          // pattern, and Zba/Zbb/Zbs share OP-IMM/OP opcodes with the base ALU
@@ -171,8 +172,9 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          type: RiverCoreType.general,
          executionMode: ExecutionMode.outOfOrder,
          speculativeFetch: true,
+         branchPredictor: BranchPredictor.btfn,
          issueWidth: IssueWidth.dual,
-         // OoO dual-issue: L1 caches (see [_rc1L1]) are part of the tier; the
-         // I-cache runs dual-port (both fetch lanes), wired from issueWidth.
+         // The fixed application-tier I-cache runs dual-port (both fetch
+         // lanes), wired from issueWidth.
        );
 }

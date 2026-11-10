@@ -5,6 +5,7 @@ import 'package:river/river.dart';
 import 'data_port.dart';
 
 import 'core/csr.dart';
+import 'core/fence_flush_control.dart';
 import 'core/mmu.dart';
 import 'core/misaligned_load.dart';
 import 'core/pipeline.dart';
@@ -258,23 +259,23 @@ class RiverCore extends BridgeModule {
         Logic selTdata1 = Const(0, width: 32);
         Logic selTdata2 = Const(0, width: config.mxlen.size);
         for (var i = 0; i < debugTriggers; i++) {
-          selTdata1 = mux(tselect.eq(i), tdata1[i], selTdata1);
-          selTdata2 = mux(tselect.eq(i), tdata2[i], selTdata2);
+          selTdata1 = mux<Logic>(tselect.eq(i), tdata1[i], selTdata1);
+          selTdata2 = mux<Logic>(tselect.eq(i), tdata2[i], selTdata2);
         }
-        selTdata1 = mux(selInRange, selTdata1, Const(0, width: 32));
-        selTdata2 = mux(
+        selTdata1 = mux<Logic>(selInRange, selTdata1, Const(0, width: 32));
+        selTdata2 = mux<Logic>(
           selInRange,
           selTdata2,
           Const(0, width: config.mxlen.size),
         );
         // tinfo: bit N set for supported trigger type N. Only mcontrol (2).
-        dbgTrigRdata = mux(
+        dbgTrigRdata = mux<Logic>(
           isTsel,
           tselect.zeroExtend(config.mxlen.size),
-          mux(
+          mux<Logic>(
             isTd1,
             selTdata1.zeroExtend(config.mxlen.size),
-            mux(
+            mux<Logic>(
               isTd2,
               selTdata2,
               Const(1 << 2, width: config.mxlen.size), // tinfo
@@ -448,38 +449,42 @@ class RiverCore extends BridgeModule {
       config.mxlen.size,
       config.mxlen.size + 7,
     );
-    final writeLog2Size = mux(
+    final writeLog2Size = mux<Logic>(
       writeSizePrefix[0],
       Const(0, width: 3),
-      mux(
+      mux<Logic>(
         writeSizePrefix[1],
         Const(1, width: 3),
-        mux(
+        mux<Logic>(
           writeSizePrefix[2],
           Const(2, width: 3),
-          mux(writeSizePrefix[3], Const(3, width: 3), Const(2, width: 3)),
+          mux<Logic>(
+            writeSizePrefix[3],
+            Const(3, width: 3),
+            Const(2, width: 3),
+          ),
         ),
       ),
     );
 
-    final dportEn = mux(execWriteActive, Const(1), mmuExecRead.en);
-    final dportAddr = mux(
+    final dportEn = mux<Logic>(execWriteActive, Const(1), mmuExecRead.en);
+    final dportAddr = mux<Logic>(
       execWriteActive,
       pipeExecWrite.addr,
       mmuExecRead.addr,
     );
     final dportWe = execWriteActive;
-    final dportWdata = mux(
+    final dportWdata = mux<Logic>(
       execWriteActive,
       writeValue.zeroExtend(config.mxlen.size),
       Const(0, width: config.mxlen.size),
     );
-    final dportSize = mux(
+    final dportSize = mux<Logic>(
       execWriteActive,
       writeLog2Size,
       loadUnit == null
           ? (physicalCaches ? loadSize : Const(2, width: 3))
-          : mux(
+          : mux<Logic>(
               loadUnit.restricted,
               Const((config.mxlen.size ~/ 8).bitLength - 1, width: 3),
               Const(2, width: 3),
@@ -508,15 +513,15 @@ class RiverCore extends BridgeModule {
     final onlyP1 = dualDispatch
         ? (~pipeFetchRead.en & pipeFetchRead1!.en)
         : Const(0);
-    final newGrantP1 = mux(bothReq, ~lastGrantP1, onlyP1);
+    final newGrantP1 = mux<Logic>(bothReq, ~lastGrantP1, onlyP1);
     final grantP1Now = dualDispatch
-        ? mux(fetchActive, fetchGrantP1, newGrantP1)
+        ? mux<Logic>(fetchActive, fetchGrantP1, newGrantP1)
         : Const(0);
     final ifetchEnArb = dualDispatch
-        ? mux(grantP1Now, pipeFetchRead1!.en, pipeFetchRead.en)
+        ? mux<Logic>(grantP1Now, pipeFetchRead1!.en, pipeFetchRead.en)
         : pipeFetchRead.en;
     final ifetchAddrArb = dualDispatch
-        ? mux(grantP1Now, pipeFetchRead1!.addr, pipeFetchRead.addr)
+        ? mux<Logic>(grantP1Now, pipeFetchRead1!.addr, pipeFetchRead.addr)
         : pipeFetchRead.addr;
 
     // Legacy L1 wiring (for profiles not using physical caches below).
@@ -840,6 +845,7 @@ class RiverCore extends BridgeModule {
         : null;
 
     regs = HarborRegisterFile(
+      useXilinxSdp72: true,
       numEntries: 32,
       dataWidth: config.mxlen.size,
       // Dual-dispatch (4 read ports) is a follow-on; commit drives writes.
@@ -857,17 +863,21 @@ class RiverCore extends BridgeModule {
     // While halted, the Debug Module borrows read/write port 0 to service
     // abstract register-access commands (the pipeline is frozen).
     regs.input('rd0_addr').srcConnection! <=
-        (withDebug ? mux(dbgGprRead!, dbgGprIdx!, rs1Read.addr) : rs1Read.addr);
+        (withDebug
+            ? mux<Logic>(dbgGprRead!, dbgGprIdx!, rs1Read.addr)
+            : rs1Read.addr);
     regs.input('rd1_addr').srcConnection! <= rs2Read.addr;
     regs.input(wrPort(0, 'en')).srcConnection! <=
-        (withDebug ? mux(dbgGprWrite!, Const(1), rdWrite.en) : rdWrite.en);
+        (withDebug
+            ? mux<Logic>(dbgGprWrite!, Const(1), rdWrite.en)
+            : rdWrite.en);
     regs.input(wrPort(0, 'addr')).srcConnection! <=
         (withDebug
-            ? mux(dbgGprWrite!, dbgGprIdx!, rdWrite.addr)
+            ? mux<Logic>(dbgGprWrite!, dbgGprIdx!, rdWrite.addr)
             : rdWrite.addr);
     regs.input(wrPort(0, 'data')).srcConnection! <=
         (withDebug
-            ? mux(dbgGprWrite!, dbgRegWdata!, rdWrite.data)
+            ? mux<Logic>(dbgGprWrite!, dbgRegWdata!, rdWrite.data)
             : rdWrite.data);
     Logic? wr0Ready;
     Logic? wr1Ready;
@@ -883,7 +893,11 @@ class RiverCore extends BridgeModule {
     // Preserve the rohd_hcl semantics: read data is zero when the port is
     // disabled (and x0 reads zero, handled inside HarborRegisterFile).
     rs1Read.data <=
-        mux(rs1Read.en, regs.rd0Data, Const(0, width: config.mxlen.size));
+        mux<Logic>(
+          rs1Read.en,
+          regs.rd0Data,
+          Const(0, width: config.mxlen.size),
+        );
     // Abstract-command read result: dcsr, dpc, misa, a general CSR (borrowed
     // read port), or the GPR on read port 0. dcsr/dpc/misa are special-cased so
     // they serve even when the CSR file does not implement them as readable CSRs.
@@ -892,7 +906,7 @@ class RiverCore extends BridgeModule {
       // CSR port (dbgCsrData, null when the core has no CSR file).
       final gprOrCsr = dbgCsrData == null
           ? regs.rd0Data
-          : mux(dbgIsGpr!, regs.rd0Data, dbgCsrData);
+          : mux<Logic>(dbgIsGpr!, regs.rd0Data, dbgCsrData);
       // User-mode excursion probe, reported in dcsr's reserved field [26:20].
       // It is folded into the READ path only, never stored in debugDcsr, so a
       // debugger write to dcsr cannot clobber it and the existing write mask
@@ -911,21 +925,27 @@ class RiverCore extends BridgeModule {
                     (probeUserFromSret!.zeroExtend(32) << 25) |
                     (probeUserFromTrap!.zeroExtend(32) << 26))
                 .named('dcsrRead');
-      final nonTrig = mux(
+      final nonTrig = mux<Logic>(
         dbgIsDcsr!,
         dcsrRead.zeroExtend(config.mxlen.size),
-        mux(
+        mux<Logic>(
           dbgIsMisa!,
           Const(config.isa.misaValue, width: config.mxlen.size),
-          mux(dbgIsDpc!, debugDpc!, gprOrCsr),
+          mux<Logic>(dbgIsDpc!, debugDpc!, gprOrCsr),
         ),
       );
       // Trigger CSRs (tselect/tdata1/tdata2/tinfo) win when addressed.
       output('debug_reg_rdata') <=
-          (hasTriggers ? mux(dbgIsTrigCsr!, dbgTrigRdata!, nonTrig) : nonTrig);
+          (hasTriggers
+              ? mux<Logic>(dbgIsTrigCsr!, dbgTrigRdata!, nonTrig)
+              : nonTrig);
     }
     rs2Read.data <=
-        mux(rs2Read.en, regs.rd1Data, Const(0, width: config.mxlen.size));
+        mux<Logic>(
+          rs2Read.en,
+          regs.rd1Data,
+          Const(0, width: config.mxlen.size),
+        );
     // Read data is [regs.readLatency] cycles behind the address (0 for the
     // combinational/iCE40 negedge-EBR read, 1 for the ECP5 posedge-EBR read).
     // Delay done/valid by the same latency so the operand-read handshake latches
@@ -965,6 +985,7 @@ class RiverCore extends BridgeModule {
       final fp2 = DataPortInterface(64, 5);
       final fpw = DataPortInterface(64, 5);
       final fpRegs = HarborRegisterFile(
+        useXilinxSdp72: true,
         numEntries: 32,
         dataWidth: 64,
         // RISC-V has no hardwired-zero float register: f0/ft0 is a normal
@@ -1062,8 +1083,8 @@ class RiverCore extends BridgeModule {
     final DataPortInterface csrReadCsr;
     if (dbgCsrData != null) {
       csrReadCsr = DataPortInterface(config.mxlen.size, 12);
-      csrReadCsr.addr <= mux(dbgCsrSel!, dbgRegAddr12!, csrRead.addr);
-      csrReadCsr.en <= mux(dbgCsrSel, Const(1), csrRead.en);
+      csrReadCsr.addr <= mux<Logic>(dbgCsrSel!, dbgRegAddr12!, csrRead.addr);
+      csrReadCsr.en <= mux<Logic>(dbgCsrSel, Const(1), csrRead.en);
       // Feed the CSR read result back to the pipeline and to the debugger.
       csrRead.data <= csrReadCsr.data;
       csrRead.done <= csrReadCsr.done;
@@ -1237,7 +1258,7 @@ class RiverCore extends BridgeModule {
     // In guest (virt=1) mode, data accesses translate through vsatp not HS satp.
     final effectiveSatp = guestAccessWire == null
         ? satpShadow
-        : mux(guestAccessWire, vsatpShadow, satpShadow);
+        : mux<Logic>(guestAccessWire, vsatpShadow, satpShadow);
     satpModeWire <=
         ((effectiveSatp >>
                     Const(
@@ -1269,7 +1290,7 @@ class RiverCore extends BridgeModule {
     effectiveDataPriv <=
         (csrs == null || config.hasHypervisor
             ? mode
-            : mux(
+            : mux<Logic>(
                 csrs.mstatus[17],
                 csrs.mstatus.slice(12, 11).zeroExtend(3),
                 mode,
@@ -1581,7 +1602,7 @@ class RiverCore extends BridgeModule {
               (supervisor
                   ? delegated[bit] & sGlobal
                   : ~delegated[bit] & mGlobal);
-          cause = mux(eligible, Const(bit, width: 6), cause);
+          cause = mux<Logic>(eligible, Const(bit, width: 6), cause);
           take |= eligible;
         }
       }
@@ -1642,7 +1663,7 @@ class RiverCore extends BridgeModule {
         final t =
             ((isSup ? sPend[bit] : mPend[bit]) & (isSup ? sGlobal : mGlobal))
                 .named('intTake_$bit');
-        cause = mux(t, Const(bit, width: 6), cause);
+        cause = mux<Logic>(t, Const(bit, width: 6), cause);
         take = take | t;
       }
       // Register the interrupt-take decision. The mip/mie/mstatus/mode fold above
@@ -1675,7 +1696,11 @@ class RiverCore extends BridgeModule {
       // critical path. The registered cause identifies the privilege: S-causes
       // are 1/5/9 (cause[1]=0), M-causes are 3/7/11 (cause[1]=1).
       final takeSup = (~interruptCauseReg[1]).named('intTakeSup');
-      final curGlobal = mux(takeSup, sGlobal, mGlobal).named('curIntGlobal');
+      final curGlobal = mux<Logic>(
+        takeSup,
+        sGlobal,
+        mGlobal,
+      ).named('curIntGlobal');
       interruptTake = (interruptTakeReg & curGlobal).named('interruptTake');
       interruptCause = interruptCauseReg.named('interruptCause');
     }
@@ -1746,7 +1771,7 @@ class RiverCore extends BridgeModule {
           ? null
           : (useDCache
                 ? dcache!.respFaultIsAccess
-                : mux(
+                : mux<Logic>(
                     loadMisaligned,
                     loadUnit?.accessFault ?? Const(0),
                     mmu.dportDone & ~mmu.dportValid & ~mmu.dportFault,
@@ -1782,11 +1807,10 @@ class RiverCore extends BridgeModule {
     );
 
     // Legacy L1 caches sit in FRONT of the MMU, so they are indexed and tagged by
-    // VIRTUAL address. Every event that can re-point a virtual address at
-    // different memory must drop their contents: fence.i, sfence.vma, AND a satp
-    // write. The exec unit pulses `fence` for all three (see the WriteCsr steps,
-    // which pulse it when the target CSR is satp), so this one net carries them
-    // all and the caches need no separate satp port.
+    // VIRTUAL address. FENCE.I, SFENCE.VMA and satp writes invalidate both cache
+    // tags and the relevant TLBs. On RC1.f, ordinary FENCE retains a D-cache
+    // invalidation (the Linux readl DMA-coherence workaround), but does not
+    // discard unrelated I-cache lines or TLB entries.
     //
     // The satp case is not redundant. Software is not obliged to follow a satp
     // write with an sfence.vma: River's satp is a plain read/write register, so
@@ -1799,11 +1823,17 @@ class RiverCore extends BridgeModule {
     // machine at random.
     // Physical L1s use the same flush signal conservatively. Translation and
     // permission checks still precede every physical-cache lookup.
-    icFlush <= pipeline.fence;
-    mmuTlbFlush <= pipeline.fence;
+    final flushControl = RiverFenceFlushControl(
+      allFlush: pipeline.fence,
+      dataOnlyFlush: pipeline.dataFence,
+      isolateOrdinaryFence: config.isolateOrdinaryFence,
+    );
+    addSubModule(flushControl);
+    icFlush <= flushControl.instructionFlush;
+    mmuTlbFlush <= flushControl.translationFlush;
     loadMisaligned <= pipeline.output('misalignedLoad');
     loadSize <= pipeline.output('loadSize');
-    if (useDCache) dFlush <= pipeline.fence;
+    if (useDCache) dFlush <= flushControl.dataFlush;
 
     // An access is guest-translated when the core is virtualized OR the current
     // access is an HLV/HSV (memGuest). Drives the MMU's VS/G-stage routing.
@@ -1877,20 +1907,20 @@ class RiverCore extends BridgeModule {
     // xRET PC/mode restore values (read combinationally from the CSR backdoor).
     final retPc = csrs == null
         ? pipeline.nextPc
-        : mux(
+        : mux<Logic>(
             csrReturnFromM,
             csrs.mepc,
             config.hasSupervisor ? csrs.sepc : Const(0, width: xlen),
           );
     final retMode = csrs == null
         ? pipeline.nextMode
-        : mux(
+        : mux<Logic>(
             csrReturnFromM,
             // MPP = mstatus[12:11]
             csrs.mstatus.slice(12, 11).zeroExtend(3),
             // SPP = sstatus[8] ? supervisor : user
             config.hasSupervisor
-                ? mux(
+                ? mux<Logic>(
                     csrs.sstatus![8],
                     Const(PrivilegeMode.supervisor.id, width: 3),
                     Const(PrivilegeMode.user.id, width: 3),
@@ -1903,11 +1933,11 @@ class RiverCore extends BridgeModule {
     // keeps virt=1). Trap entry clears virt.
     final retVirt = (csrs == null || !config.hasHypervisor)
         ? Const(0)
-        : mux(
+        : mux<Logic>(
             csrReturnFromM,
             retMode.neq(Const(PrivilegeMode.machine.id, width: 3)) &
                 csrs.mstatus[39],
-            mux(virt!, Const(1), csrs.hstatus![7]),
+            mux<Logic>(virt!, Const(1), csrs.hstatus![7]),
           );
 
     // VS-delegated trap vector (vstvec base, direct mode). The trap stays in
@@ -1918,12 +1948,12 @@ class RiverCore extends BridgeModule {
 
     // The PC the committing instruction advances to (xRET restores from *epc,
     // everything else takes the pipeline's next PC). Used as dpc for single-step.
-    final committedNextPc = mux(
+    final committedNextPc = mux<Logic>(
       pipeline.isReturn,
       retPc,
       (csrTrapToVS == null
           ? pipeline.nextPc
-          : mux(csrTrapToVS, vsTrapPc, pipeline.nextPc)),
+          : mux<Logic>(csrTrapToVS, vsTrapPc, pipeline.nextPc)),
     );
 
     // dcsr.prv: the privilege the hart held when it entered Debug Mode. The
@@ -1967,10 +1997,15 @@ class RiverCore extends BridgeModule {
                   pc <
                       (csrTrapToVS == null
                           ? pipeline.nextPc
-                          : mux(csrTrapToVS, vsTrapPc, pipeline.nextPc)),
+                          : mux<Logic>(csrTrapToVS, vsTrapPc, pipeline.nextPc)),
                   mode < pipeline.nextMode,
                   if (virt != null)
-                    virt < mux(pipeline.trap, csrTrapToVS ?? Const(0), virt),
+                    virt <
+                        mux<Logic>(
+                          pipeline.trap,
+                          csrTrapToVS ?? Const(0),
+                          virt,
+                        ),
                 ],
               ),
               sp < pipeline.nextSp,
@@ -1994,14 +2029,14 @@ class RiverCore extends BridgeModule {
                     debugDcsr! <
                         (debugDcsr! & Const(0xFFFFFE3C, width: 32)) |
                             ((boundaryDebug
-                                    ? mux(
+                                    ? mux<Logic>(
                                         boundaryHaltRequest!,
                                         Const(3 << 6, width: 32),
                                         Const(4 << 6, width: 32),
                                       )
                                     : Const(4 << 6, width: 32)) |
                                 (boundaryDebug
-                                    ? mux(
+                                    ? mux<Logic>(
                                         pipeline.isReturn,
                                         retMode,
                                         pipeline.nextMode,

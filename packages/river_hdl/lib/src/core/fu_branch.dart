@@ -136,7 +136,7 @@ class BranchUnit extends Module {
     // c.jalr, corrupting every function-pointer/vtable call.
     final nextPc =
         (issuePc +
-                mux(
+                mux<Logic>(
                   issueIsCompressed,
                   Const(2, width: xlen),
                   Const(4, width: xlen),

@@ -59,8 +59,16 @@ class IterativeDivider extends Module {
     // remainder is < divsr <= 2^width-1, so it fits back in width bits.
     final remCat = [rem, quot[width - 1]].swizzle();
     final divExt = divsr.zeroExtend(width + 1);
-    final ge = remCat.gte(divExt);
-    final remNext = mux(ge, remCat - divExt, remCat).slice(width - 1, 0);
+    // The extra bit exposes unsigned borrow, so the comparison and remainder
+    // update share one subtractor instead of two separate carry chains.
+    final difference =
+        remCat.zeroExtend(width + 2) - divExt.zeroExtend(width + 2);
+    final ge = ~difference[width + 1];
+    final remNext = mux(
+      ge,
+      difference.slice(width - 1, 0),
+      remCat.slice(width - 1, 0),
+    );
     final quotNext = (quot << 1) | ge.zeroExtend(width);
 
     Sequential(clk, [

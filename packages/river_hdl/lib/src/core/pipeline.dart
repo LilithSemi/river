@@ -1,5 +1,6 @@
 import 'package:rohd/rohd.dart';
 import 'package:river/river.dart';
+
 import '../data_port.dart';
 import '../microcode_rom.dart';
 
@@ -47,6 +48,7 @@ class RiverPipeline extends Module {
   Logic get returnLevel => output('returnLevel');
   Logic get memGuest => output('memGuest');
   Logic get fence => output('fence');
+  Logic get dataFence => output('dataFence');
   Logic get interruptHold => output('interruptHold');
   Logic get counter => output('counter');
 
@@ -406,6 +408,7 @@ class RiverPipeline extends Module {
     // guest-translation routing steady across the multi-cycle MMU walk.
     addOutput('memGuest');
     addOutput('fence');
+    addOutput('dataFence');
     addOutput('interruptHold');
     addOutput('counter', width: counterWidth);
 
@@ -786,6 +789,7 @@ class RiverPipeline extends Module {
             isReturn < 0,
             returnLevel < 0,
             fence < 0,
+            dataFence < 0,
             counter < 0,
           ],
           orElse: [
@@ -809,6 +813,7 @@ class RiverPipeline extends Module {
                 isReturn < 0,
                 returnLevel < 0,
                 fence < 0,
+                dataFence < 0,
                 interruptHold < 0,
                 If(enable, then: [counter < (counter + 1)]),
               ],
@@ -827,6 +832,7 @@ class RiverPipeline extends Module {
                 isReturn < exec.isReturn,
                 returnLevel < exec.returnLevel,
                 fence < exec.fence,
+                dataFence < exec.dataFence,
                 interruptHold < exec.interruptHold,
                 If(enable, then: [counter < (counter + 1)]),
               ],
@@ -979,7 +985,7 @@ class RiverPipeline extends Module {
       // the same instruction. (Using a live/latched PC here races it ahead of
       // the 1-cycle-registered decoder output and mis-routes branches.)
       decodeNode[kPC] <= fitWidth(decoder0.pcOut, 64);
-      decodeNode[kInstruction] <= fetchOutResult;
+      decodeNode[kInstruction] <= decoder0.instructionOut;
       decodeNode[kRd] <= decodedRd;
       decodeNode[kRs1] <= decodedRs1;
       decodeNode[kRs2] <= decodedRs2;
@@ -1000,19 +1006,22 @@ class RiverPipeline extends Module {
       decodeNode[kBranchCond] <= ctrlRom.branchCond;
       decodeNode[kIsJump] <= ctrlRom.isJump;
       decodeNode[kIsJalr] <= ctrlRom.isJalr;
-      // Compressed-ness rides alongside the instruction (kInstruction <=
-      // fetchOutResult = cfb.instr0), so the branch unit can form the link as
-      // PC+2. Non-compressed fetchers carry no C-ext ops, so 0 is correct there.
-      decodeNode[kIsCompressed] <= (cfb?.compressed0 ?? Const(0));
+      // The raw instruction and its PC are registered together by the decoder.
+      // Derive its length from that same registered instruction; the CFB's
+      // compressed flag is live and can advance while decoder outputs hold.
+      decodeNode[kIsCompressed] <=
+          (cfb == null
+              ? Const(0)
+              : decoder0.instructionOut.slice(1, 0).neq(Const(3, width: 2)));
       decodeNode[kUseImm] <= ctrlRom.useImm;
       decodeNode[kSignExtend] <= ~ctrlRom.memUnsigned;
       decodeNode.valid <= decodeDone & decodeValid;
 
       // Lane-1 decode payloads (dual-dispatch).
       if (dualDispatch) {
-        decodeNode[kSlot1Valid] <= fetchDone1!;
+        decodeNode[kSlot1Valid] <= decoder1!.valid;
         decodeNode[kPC1] <= fitWidth(decoder1!.pcOut, 64);
-        decodeNode[kInstruction1] <= cfb!.instr1;
+        decodeNode[kInstruction1] <= decoder1!.instructionOut;
         decodeNode[kRd1] <= decodedRd1!;
         decodeNode[kRs1_1] <= decodedRs1_1!;
         decodeNode[kRs2_1] <= decodedRs2_1!;
@@ -1031,7 +1040,8 @@ class RiverPipeline extends Module {
         decodeNode[kBranchCond1] <= ctrlRom1.branchCond;
         decodeNode[kIsJump1] <= ctrlRom1.isJump;
         decodeNode[kIsJalr1] <= ctrlRom1.isJalr;
-        decodeNode[kIsCompressed1] <= cfb.compressed1;
+        decodeNode[kIsCompressed1] <=
+            decoder1!.instructionOut.slice(1, 0).neq(Const(3, width: 2));
         decodeNode[kUseImm1] <= ctrlRom1.useImm;
         decodeNode[kSignExtend1] <= ~ctrlRom1.memUnsigned;
       }
@@ -2435,6 +2445,7 @@ class RiverPipeline extends Module {
             isReturn < 0,
             returnLevel < 0,
             fence < 0,
+            dataFence < 0,
             interruptHold < 0,
             counter < 0,
           ],
@@ -2488,6 +2499,7 @@ class RiverPipeline extends Module {
                 mux(commitReturn, commitReturnLevel3, Const(0, width: 3)),
 
             fence < Const(0),
+            dataFence < Const(0),
             interruptHold < Const(0),
 
             If(enable, then: [counter < (counter + 1)]),

@@ -113,6 +113,10 @@ class DeviceParams {
   /// absent/false = rising-edge sample (the standard host default).
   final bool? sampleFall;
 
+  /// Invert the physical SDIO card-detect input before STATUS[0]. Set for
+  /// sockets whose detect contact is low when a card is inserted.
+  final bool? cdInverted;
+
   /// Pin count of a `gpio` device. Absent uses a small default, because every
   /// pin costs three registers plus its own interrupt logic.
   final int? pins;
@@ -132,6 +136,7 @@ class DeviceParams {
     this.dma,
     this.dmaShared,
     this.sampleFall,
+    this.cdInverted,
     this.pins,
   });
 
@@ -155,6 +160,7 @@ class DeviceParams {
     'dma',
     'dmashared',
     'samplefall',
+    'cd-inverted',
     'pins',
   ];
 
@@ -193,6 +199,7 @@ class DeviceParams {
     bool? dma;
     bool? dmaShared;
     bool? sampleFall;
+    bool? cdInverted;
     for (final pair in s.split(',')) {
       final eq = pair.indexOf('=');
       if (eq < 0) {
@@ -242,6 +249,8 @@ class DeviceParams {
           dmaShared = _parseBool(val);
         case 'samplefall':
           sampleFall = _parseBool(val);
+        case 'cd-inverted':
+          cdInverted = _parseBool(val);
         default:
           throw FormatException(
             'Unknown device param "$key"; accepted: ${_keys.join(', ')}',
@@ -263,6 +272,7 @@ class DeviceParams {
       dma: dma,
       dmaShared: dmaShared,
       sampleFall: sampleFall,
+      cdInverted: cdInverted,
       pins: pins,
     );
   }
@@ -646,15 +656,32 @@ sealed class Target {
       case 'ecp5':
       case 'ice40':
       case 'spartan7':
-        if (parts.length != 3) {
+        final isSpartan7 = parts[0] == 'spartan7';
+        if (parts.length != 3 && !(isSpartan7 && parts.length == 4)) {
           throw FormatException(
-            'FPGA target format: vendor:device:package, got: $spec',
+            'FPGA target format: vendor:device:package'
+            '${isSpartan7 ? '[:lut6cost=N]' : ''}, got: $spec',
           );
+        }
+        int? lut6Cost;
+        if (parts.length == 4) {
+          const prefix = 'lut6cost=';
+          final option = parts[3];
+          if (!isSpartan7 || !option.startsWith(prefix)) {
+            throw FormatException('Unknown FPGA target option: $option');
+          }
+          lut6Cost = int.tryParse(option.substring(prefix.length));
+          if (lut6Cost == null || lut6Cost <= 0) {
+            throw FormatException(
+              'lut6cost must be a positive integer: $option',
+            );
+          }
         }
         return FpgaTarget(
           vendor: parts[0],
           device: parts[1],
           package: parts[2],
+          xilinxLut6Cost: lut6Cost,
         );
       case 'sky130':
         return AsicTarget(
@@ -686,11 +713,20 @@ class FpgaTarget extends Target {
   final String device;
   final String package;
 
+  /// Optional ABC9 LUT6 area cost for the openXC7 Xilinx synthesis flow.
+  ///
+  /// Null leaves Harbor's default Xilinx mapping unchanged. Only Spartan-7
+  /// targets accept this setting.
+  final int? xilinxLut6Cost;
+
   const FpgaTarget({
     required this.vendor,
     required this.device,
     required this.package,
-  });
+    this.xilinxLut6Cost,
+  }) : assert(
+         xilinxLut6Cost == null || (vendor == 'spartan7' && xilinxLut6Cost > 0),
+       );
 
   @override
   HarborDeviceTarget toHarborTarget({
@@ -729,6 +765,7 @@ class FpgaTarget extends Target {
           extraConstraints: extraConstraints,
           useOpenXc7: true,
           useHimbaechel: true,
+          xilinxLut6Cost: xilinxLut6Cost,
         );
       default:
         throw UnsupportedError('Unknown FPGA vendor: $vendor');
@@ -1436,11 +1473,11 @@ class RiverGenIpConfig {
   Future<HarborSoC> buildSoC() async {
     _validateDdrClockAgreement();
     // Single-oscillator Xilinx DDR3 (e.g. the Arty S7, one 100 MHz R2 osc): a
-    // second MMCM on the raw clock pin cannot share the pin's one dedicated
-    // clock-capable route on openXC7, so the core MMCM never clocks and the core
-    // never leaves reset. Fold the core clock onto a spare CLKOUT of the DDR3
-    // MMCM instead (one MMCM on the pin). A separate `ddr_osc` pin has no
-    // contention and keeps its own core MMCM. ECP5 has no such restriction
+    // second PLL on the raw clock pin cannot share the pin's one dedicated
+    // clock-capable route on openXC7. Harbor buffers the oscillator once and
+    // feeds separate core and DDR PLLs from that shared buffer. A separate
+    // `ddr_osc` pin has no contention and keeps its own core clock generation.
+    // ECP5 has no such restriction
     // (nextpnr-ecp5 lets two EHXPLLL instances share one input pad), so the
     // ECP5 DDR tree (built inline per dram device below) never shares the core
     // clock this way.
@@ -1828,11 +1865,10 @@ class RiverGenIpConfig {
         // oracle: DQS on 180-deg CK while DQ/DM ride ck90 centers the DQS edge in
         // the DQ eye and edge-frames the write off CK (tDQSS).
         const dqsPhaseDeg = 180.0;
-        // When the SoC already built the DDR3 clock tree in its clock generation
-        // (single-oscillator core-clock-off-spare-CLKOUT path), reuse it so the
-        // core and the DDR clocks share ONE MMCM. Otherwise build it here (the
-        // separate `ddr_osc` pin case has no clock-pin contention). Must match
-        // whatever the shared SoC tree was built with.
+        // Reuse the DDR3 tree already built by the SoC for the single-oscillator
+        // path. Its core and DDR PLLs share an oscillator buffer, with separate
+        // output frequencies. Otherwise build the DDR tree here (the separate
+        // `ddr_osc` pin case has no clock-pin contention).
         final ddrGear = mem.ddrParams?.ctrlGear ?? 1;
         final tree =
             soc.xilinxDdr3Clocks ??
@@ -2473,6 +2509,7 @@ class RiverGenIpConfig {
             // marginal read-capture window (a long card round-trip at speed)
             // sets samplefall=1 so the read DAT is sampled on the falling edge.
             sampleReadOnFall: dev.params?.sampleFall ?? false,
+            cardDetectActiveLow: dev.params?.cdInverted ?? false,
           ),
           // FPGA/ASIC collapse CMD/DAT to bidirectional IOBUF pads; under
           // Verilator keep the split out/oe/in ports so the C++ SD-card sim

@@ -54,9 +54,19 @@ const _kIterativeDivRem = {
   final bNaN = expB.eq(allOnes) & manB.neq(0);
   final bothZero = magA.eq(0) & magB.eq(0);
   final sameSign = sa.eq(sb);
-  final ltMag = mux(sa, magA.gt(magB), magA.lt(magB)); // negative => reversed
-  final lt = mux(sameSign, ltMag, sa & ~bothZero); // diff sign: a<b iff a<0
-  final eq = bothZero | (sameSign & magA.eq(magB));
+  // Share the magnitude relation. Building `gt` and `lt` as separate wide
+  // comparators costs two compare cones; equality is already needed for
+  // FEQ/FMIN/FMAX, so derive `gt` from less-than plus equality.
+  final magLt = magA.lt(magB);
+  final magEq = magA.eq(magB);
+  final magGt = ~(magLt | magEq);
+  final ltMag = mux<Logic>(sa, magGt, magLt); // negative => reversed
+  final lt = mux<Logic>(
+    sameSign,
+    ltMag,
+    sa & ~bothZero,
+  ); // diff sign: a<b iff a<0
+  final eq = bothZero | (sameSign & magEq);
   final ordered = ~(aNaN | bNaN);
   return (lt: lt, eq: eq, ordered: ordered);
 }
@@ -116,8 +126,11 @@ fpBitOps(Logic a, Logic b, int w) {
         (BigInt.one << (manBits - 1)),
     width: w,
   );
-  Logic minMax(Logic pickA) =>
-      mux(isNaN, mux(bNaN, quietNaN, b), mux(bNaN, a, mux(pickA, a, b)));
+  Logic minMax(Logic pickA) => mux<Logic>(
+    isNaN,
+    mux<Logic>(bNaN, quietNaN, b),
+    mux<Logic>(bNaN, a, mux<Logic>(pickA, a, b)),
+  );
   return (
     eq: cmp.ordered & cmp.eq,
     lt: ltOrdered,
@@ -171,16 +184,16 @@ Logic roundSatFpToInt({
   final rne = roundBit & (sticky | intMag[0]);
   final rdn = signBit & (roundBit | sticky);
   final rup = ~signBit & (roundBit | sticky);
-  final roundUp = mux(
+  final roundUp = mux<Logic>(
     rm.eq(Const(1, width: 3)), // RTZ
     Const(0),
-    mux(
+    mux<Logic>(
       rm.eq(Const(2, width: 3)), // RDN
       rdn,
-      mux(
+      mux<Logic>(
         rm.eq(Const(3, width: 3)), // RUP
         rup,
-        mux(rm.eq(Const(4, width: 3)), roundBit, rne),
+        mux<Logic>(rm.eq(Const(4, width: 3)), roundBit, rne),
       ),
     ),
   );
@@ -190,75 +203,87 @@ Logic roundSatFpToInt({
   final neg = (~rMag + Const(1, width: 64)).slice(63, 0);
   final special = isNaN | isInf;
   // W signed (sign-extended to xlen)
-  final wsPos = mux(
+  final wsPos = mux<Logic>(
     magOvf | rMag.gt(Const(0x7FFFFFFF, width: 64)),
     Const(0x7FFFFFFF, width: 32),
     rMag.slice(31, 0),
   );
-  final wsNeg = mux(
+  final wsNeg = mux<Logic>(
     magOvf | rMag.gt(Const(0x80000000, width: 64)),
     Const(0x80000000, width: 32),
     neg.slice(31, 0),
   );
-  final ws = mux(
+  final ws = mux<Logic>(
     special,
-    mux(
+    mux<Logic>(
       isNaN,
       Const(0x7FFFFFFF, width: 32),
-      mux(signBit, Const(0x80000000, width: 32), Const(0x7FFFFFFF, width: 32)),
+      mux<Logic>(
+        signBit,
+        Const(0x80000000, width: 32),
+        Const(0x7FFFFFFF, width: 32),
+      ),
     ),
-    mux(signBit, wsNeg, wsPos),
+    mux<Logic>(signBit, wsNeg, wsPos),
   ).signExtend(mxlen.size);
   // W unsigned (sign-extended to xlen)
-  final wuPos = mux(
+  final wuPos = mux<Logic>(
     magOvf | rMag.gt(Const(0xFFFFFFFF, width: 64)),
     Const(0xFFFFFFFF, width: 32),
     rMag.slice(31, 0),
   );
-  final wu = mux(
+  final wu = mux<Logic>(
     special,
-    mux(
+    mux<Logic>(
       isNaN | (isInf & ~signBit),
       Const(0xFFFFFFFF, width: 32),
       Const(0, width: 32),
     ),
-    mux(signBit, Const(0, width: 32), wuPos),
+    mux<Logic>(signBit, Const(0, width: 32), wuPos),
   ).signExtend(mxlen.size);
   // L signed
   final c63 = Const(BigInt.parse('7FFFFFFFFFFFFFFF', radix: 16), width: 64);
   final c63n = Const(BigInt.parse('8000000000000000', radix: 16), width: 64);
-  final lsPos = mux(magOvf | rMag.gt(c63), c63, rMag);
-  final lsNeg = mux(magOvf | rMag.gt(c63n), c63n, neg);
-  final ls = mux(
+  final lsPos = mux<Logic>(magOvf | rMag.gt(c63), c63, rMag);
+  final lsNeg = mux<Logic>(magOvf | rMag.gt(c63n), c63n, neg);
+  final ls = mux<Logic>(
     special,
-    mux(isNaN, c63, mux(signBit, c63n, c63)),
-    mux(signBit, lsNeg, lsPos),
+    mux<Logic>(isNaN, c63, mux<Logic>(signBit, c63n, c63)),
+    mux<Logic>(signBit, lsNeg, lsPos),
   );
   // L unsigned
-  final lu = mux(
+  final lu = mux<Logic>(
     special,
-    mux(isNaN | (isInf & ~signBit), ones64, Const(0, width: 64)),
-    mux(signBit, Const(0, width: 64), mux(magOvf, ones64, rMag)),
+    mux<Logic>(isNaN | (isInf & ~signBit), ones64, Const(0, width: 64)),
+    mux<Logic>(signBit, Const(0, width: 64), mux<Logic>(magOvf, ones64, rMag)),
   );
   if (flagsOut != null) {
     // Test the rounded magnitude, not merely the source sign: a negative
     // fraction rounding to unsigned zero is valid. Invalid suppresses NX.
-    final signedLimit = mux(
+    final signedLimit = mux<Logic>(
       isL,
-      mux(signBit, c63n, c63),
-      mux(signBit, Const(0x80000000, width: 64), Const(0x7fffffff, width: 64)),
+      mux<Logic>(signBit, c63n, c63),
+      mux<Logic>(
+        signBit,
+        Const(0x80000000, width: 64),
+        Const(0x7fffffff, width: 64),
+      ),
     );
     final unsignedRange =
         (signBit & rMag.or()) | (~isL & rMag.gt(Const(0xffffffff, width: 64)));
     final invalid =
-        special | magOvf | mux(uns, unsignedRange, rMag.gt(signedLimit));
+        special | magOvf | mux<Logic>(uns, unsignedRange, rMag.gt(signedLimit));
     flagsOut <=
         [invalid, Const(0, width: 3), ~invalid & (roundBit | sticky)].swizzle();
   }
   // ws/wu are mxlen-wide; ls/lu are 64 (the L=fcvt.l.* form is rv64-only, dead
   // on rv32). Coerce the L side to mxlen so the W/L mux is uniform width (a
   // no-op on rv64). #71.
-  return mux(isL, mux(uns, lu, ls).getRange(0, mxlen.size), mux(uns, wu, ws));
+  return mux<Logic>(
+    isL,
+    mux<Logic>(uns, lu, ls).getRange(0, mxlen.size),
+    mux<Logic>(uns, wu, ws),
+  );
 }
 
 /// Selects the privilege mode a trap is delivered to: supervisor when the core
@@ -280,15 +305,15 @@ Logic selectTrapTargetModeTop(
   final isMachine = mode.eq(machine);
   final delegatedInterrupt = mideleg == null ? Const(0) : mideleg[causeCode];
   final delegatedException = medeleg == null ? Const(0) : medeleg[causeCode];
-  final goesToSupervisor = mux(
+  final goesToSupervisor = mux<Logic>(
     trapInterrupt,
     delegatedInterrupt,
     delegatedException,
   );
   final notMachineAndHasSup = ~isMachine & Const(hasSupervisor ? 1 : 0);
-  return mux(
+  return mux<Logic>(
     notMachineAndHasSup,
-    mux(goesToSupervisor, supervisor, machine),
+    mux<Logic>(goesToSupervisor, supervisor, machine),
     machine,
   );
 }
@@ -310,7 +335,7 @@ Logic computeTrapVectorPcTop(
   final vecOffset = (causeCode << 2)
       .zeroExtend(mxlen.size)
       .named('tvecOffset$suffix');
-  return mux(
+  return mux<Logic>(
     isVectored & trapInterrupt,
     base + vecOffset,
     base,
@@ -538,7 +563,7 @@ abstract class ExecutionUnit extends Module {
         value.width <= 32) {
       return bits;
     }
-    return mux(
+    return mux<Logic>(
       value.getRange(32, value.width).and(),
       bits,
       Const(0x7fc00000, width: 32),
@@ -547,7 +572,7 @@ abstract class ExecutionUnit extends Module {
 
   Logic _fpBoxResult(Logic value, Logic single) {
     if (!_fpControlEnabled || !_fpHasDouble || value.width != 64) return value;
-    return mux(
+    return mux<Logic>(
       single,
       [Const(0xffffffff, width: 32), value.slice(31, 0)].swizzle(),
       value,
@@ -563,10 +588,10 @@ abstract class ExecutionUnit extends Module {
   Logic _fpMoveToIntWord = Const(0), _fpMoveFromIntWord = Const(0);
   Logic _fpMoveResult(Logic value) {
     if (!_fpControlEnabled) return value;
-    return mux(
+    return mux<Logic>(
       _fpMoveToIntWord,
       value.slice(31, 0).signExtend(value.width),
-      mux(_fpMoveFromIntWord, _fpBoxResult(value, Const(1)), value),
+      mux<Logic>(_fpMoveFromIntWord, _fpBoxResult(value, Const(1)), value),
     );
   }
 
@@ -586,6 +611,7 @@ abstract class ExecutionUnit extends Module {
   Logic get returnLevel => output('returnLevel');
   Logic get memGuest => output('memGuest');
   Logic get fence => output('fence');
+  Logic get dataFence => output('dataFence');
   Logic get interruptHold => output('interruptHold');
   Logic get counter => output('counter');
 
@@ -877,7 +903,11 @@ abstract class ExecutionUnit extends Module {
     final instructionRm = fields['funct3'] ?? Const(0, width: 3);
     _csrNoWrite =
         instructionRm[1] & (fields['rs1'] ?? Const(0, width: 5)).eq(0);
-    _fpRm = mux(instructionRm.eq(Const(7, width: 3)), frmIn, instructionRm);
+    _fpRm = mux<Logic>(
+      instructionRm.eq(Const(7, width: 3)),
+      frmIn,
+      instructionRm,
+    );
     final fpUnitRm = _fpControlEnabled ? _fpRm : Const(0, width: 3);
     Logic fpInstruction = Const(0), roundedInstruction = Const(0);
     Logic fpUnimplemented = Const(0);
@@ -1000,6 +1030,7 @@ abstract class ExecutionUnit extends Module {
     // timing), so the multi-cycle walk sees it throughout.
     addOutput('memGuest');
     addOutput('fence');
+    addOutput('dataFence');
     addOutput('interruptHold');
     addOutput('counter', width: counterWidth);
 
@@ -1019,10 +1050,10 @@ abstract class ExecutionUnit extends Module {
 
     // Trap an operation that needs more privilege than the current mode, so
     // mret, sret and the supervisor fences do not run from U-mode.
-    final requiredPriv = mux(
+    final requiredPriv = mux<Logic>(
       needsMachine,
       Const(PrivilegeMode.machine.id, width: 3),
-      mux(
+      mux<Logic>(
         needsSupervisor,
         Const(PrivilegeMode.supervisor.id, width: 3),
         Const(PrivilegeMode.user.id, width: 3),
@@ -1095,6 +1126,7 @@ abstract class ExecutionUnit extends Module {
         final fp2 = DataPortInterface(64, 5);
         final fpw = DataPortInterface(64, 5);
         final fpRegs = HarborRegisterFile(
+          useXilinxSdp72: true,
           numEntries: 32,
           dataWidth: 64,
           name: 'fp_regfile',
@@ -1182,10 +1214,10 @@ abstract class ExecutionUnit extends Module {
       // the decoder leaves them.
       final cvtIsL = fields['rs2']![1];
       final cvtUns = fields['rs2']![0];
-      final intSrc = mux(
+      final intSrc = mux<Logic>(
         cvtIsL,
-        mux(cvtUns, rs1.zeroExtend(64), rs1.signExtend(64)),
-        mux(
+        mux<Logic>(cvtUns, rs1.zeroExtend(64), rs1.signExtend(64)),
+        mux<Logic>(
           cvtUns,
           rs1.slice(31, 0).zeroExtend(64),
           rs1.slice(31, 0).signExtend(64),
@@ -1203,9 +1235,21 @@ abstract class ExecutionUnit extends Module {
       );
       _fpHasDouble = hasDouble;
       if (hasDouble) {
-        final fpA = mux(selSingle, _fpOperand(rs1, 32).zeroExtend(64), rs1);
-        final fpB = mux(selSingle, _fpOperand(rs2, 32).zeroExtend(64), rs2);
-        final fpC = mux(selSingle, _fpOperand(rs3, 32).zeroExtend(64), rs3);
+        final fpA = mux<Logic>(
+          selSingle,
+          _fpOperand(rs1, 32).zeroExtend(64),
+          rs1,
+        );
+        final fpB = mux<Logic>(
+          selSingle,
+          _fpOperand(rs2, 32).zeroExtend(64),
+          rs2,
+        );
+        final fpC = mux<Logic>(
+          selSingle,
+          _fpOperand(rs3, 32).zeroExtend(64),
+          rs3,
+        );
         // Shared arithmetic. ONE multi-cycle unit adds, multiplies, divides
         // and converts between the two precisions. FMA retains the full product
         // through addition and rounds once, so the whole family shares one
@@ -1260,7 +1304,7 @@ abstract class ExecutionUnit extends Module {
           clk,
           reset,
           _fpIntCvtStart!,
-          mux(selFpNarrow, _fpOperand(rs1, 32).zeroExtend(64), rs1),
+          mux<Logic>(selFpNarrow, _fpOperand(rs1, 32).zeroExtend(64), rs1),
           intSrc,
           ~cvtUns,
           selToInt,
@@ -1334,6 +1378,7 @@ abstract class ExecutionUnit extends Module {
       final v2 = DataPortInterface(vlen, 5);
       final vw = DataPortInterface(vlen, 5);
       final vregs = HarborRegisterFile(
+        useXilinxSdp72: true,
         numEntries: 32,
         dataWidth: vlen,
         name: 'v_regfile',
@@ -1470,6 +1515,7 @@ abstract class ExecutionUnit extends Module {
             this.csrWrite!.data < 0,
           ],
           fence < 0,
+          dataFence < 0,
           interruptHold < 0,
           nextPc < currentPc,
           nextSp < currentSp,
@@ -1615,6 +1661,7 @@ abstract class ExecutionUnit extends Module {
                 this.csrWrite!.data < 0,
               ],
               fence < 0,
+              dataFence < 0,
               if (enableMisalignedLoads) misalignedLoad < 0,
               if (enableMisalignedLoads || exactMemoryReads) loadSize < 2,
               interruptHold < 0,
@@ -1782,14 +1829,14 @@ abstract class ExecutionUnit extends Module {
     // selectTrapTargetMode below).
     final effCause = (modeCause == null)
         ? causeCode
-        : mux(
+        : mux<Logic>(
             modeCause,
-            mux(
+            mux<Logic>(
               currentMode.eq(Const(PrivilegeMode.machine.id, width: 3)),
               Const(11, width: 6),
-              mux(
+              mux<Logic>(
                 currentMode.eq(Const(PrivilegeMode.supervisor.id, width: 3)),
-                mux(
+                mux<Logic>(
                   virtIn ?? Const(0),
                   Const(10, width: 6),
                   Const(9, width: 6),
@@ -1836,7 +1883,7 @@ abstract class ExecutionUnit extends Module {
 
       tvec <
           ((stvec != null)
-              ? mux(
+              ? mux<Logic>(
                   newMode.eq(Const(PrivilegeMode.machine.id, width: 3)),
                   mtvec ?? Const(0, width: mxlen.size),
                   stvec ?? Const(0, width: mxlen.size),
@@ -1846,7 +1893,7 @@ abstract class ExecutionUnit extends Module {
       nextPc <
           computeTrapVectorPc(
             ((stvec != null)
-                ? mux(
+                ? mux<Logic>(
                     newMode.eq(Const(PrivilegeMode.machine.id, width: 3)),
                     mtvec ?? Const(0, width: mxlen.size),
                     stvec ?? Const(0, width: mxlen.size),
@@ -1877,7 +1924,7 @@ abstract class ExecutionUnit extends Module {
     };
     final causeCode = accessCause == null
         ? Const(t.causeCode, width: 6)
-        : mux(
+        : mux<Logic>(
             t == Trap.instructionPageFault
                 ? _fetchAccessFault
                 : _memAccessFault,
@@ -1888,7 +1935,7 @@ abstract class ExecutionUnit extends Module {
       tval = _fetchFaultTval;
     }
     if (t == Trap.loadPageFault && _loadFaultTval != null) {
-      tval = mux(
+      tval = mux<Logic>(
         misalignedLoad,
         _loadFaultTval,
         tval ?? Const(0, width: mxlen.size),
@@ -2127,16 +2174,16 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // mutually-exclusive funct. Mux the cheap selector by the active micro-op
     // so ONE wide readField serves them all instead of six (mux-bound).
     Logic functIs(int f) => funct.eq(Const(f, width: funct.width));
-    var opBaseSel = mux(
+    var opBaseSel = mux<Logic>(
       functIs(MemLoadMicroOp.funct),
       mop['MemLoad']!['base']!,
-      mux(
+      mux<Logic>(
         functIs(MemStoreMicroOp.funct),
         mop['MemStore']!['base']!,
-        mux(
+        mux<Logic>(
           functIs(LoadReservedMicroOp.funct),
           mop['LoadReserved']!['base']!,
-          mux(
+          mux<Logic>(
             functIs(StoreConditionalMicroOp.funct),
             mop['StoreConditional']!['base']!,
             mop['AtomicMemory']!['base']!,
@@ -2145,7 +2192,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
       ),
     );
     if (hasFpu) {
-      opBaseSel = mux(
+      opBaseSel = mux<Logic>(
         functIs(FpuMicroOp.funct),
         mop['FpuOp']!['a']!,
         opBaseSel,
@@ -2157,7 +2204,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // field (mutually-exclusive funct arms, both drive memWrite.data). Mux the
     // 3-bit selector by funct so ONE readField serves both (mux-bound).
     final opStoreSrc = readField(
-      mux(
+      mux<Logic>(
         functIs(MemStoreMicroOp.funct),
         mop['MemStore']!['src']!,
         mop['StoreConditional']!['src']!,
@@ -2170,28 +2217,28 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // them all (mux-bound). Only folds in micro-ops present in this ROM.
     Logic srcSel = mop['WriteRegister']!['source']!;
     if (mop.containsKey('ModifyLatch')) {
-      srcSel = mux(
+      srcSel = mux<Logic>(
         functIs(ModifyLatchMicroOp.funct),
         mop['ModifyLatch']!['source']!,
         srcSel,
       );
     }
     if (mop.containsKey('MoveToField')) {
-      srcSel = mux(
+      srcSel = mux<Logic>(
         functIs(SetFieldMicroOpFunct.funct),
         mop['MoveToField']!['src']!,
         srcSel,
       );
     }
     if (csrWrite != null && mop.containsKey('WriteCsr')) {
-      srcSel = mux(
+      srcSel = mux<Logic>(
         functIs(WriteCsrMicroOp.funct),
         mop['WriteCsr']!['source']!,
         srcSel,
       );
     }
     if (mop.containsKey('UpdatePC')) {
-      srcSel = mux(
+      srcSel = mux<Logic>(
         functIs(UpdatePCMicroOp.funct),
         mop['UpdatePC']!['offsetSource']!,
         srcSel,
@@ -2207,7 +2254,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     Logic? fpWriteData;
     if (fprdWrite != null) {
       final raw = sharedSourceVal + mop['WriteRegister']!['valueOffset']!;
-      fpWriteData = mux(
+      fpWriteData = mux<Logic>(
         mop['WriteRegister']!['nanBox']!,
         [
           Const(BigInt.parse('FFFFFFFF', radix: 16), width: 32),
@@ -2223,7 +2270,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     Logic? sharedFieldVal;
     if (mop.containsKey('UpdatePC') && mop.containsKey('CopyField')) {
       sharedFieldVal = readField(
-        mux(
+        mux<Logic>(
           functIs(UpdatePCMicroOp.funct),
           mop['UpdatePC']!['offsetField']!,
           mop['CopyField']!['src']!,
@@ -2239,7 +2286,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     if (csrRead != null || csrWrite != null) {
       var csrAddrSel = mop['ReadCsr']!['source']!;
       if (csrWrite != null) {
-        csrAddrSel = mux(
+        csrAddrSel = mux<Logic>(
           functIs(WriteCsrMicroOp.funct),
           mop['WriteCsr']!['field']!,
           csrAddrSel,
@@ -2256,33 +2303,33 @@ class DynamicExecutionUnit extends ExecutionUnit {
     Logic amoNewVal(Logic afunct, Logic old, Logic src, int bits) {
       Logic sel(int v) =>
           afunct.eq(Const(v, width: AtomicMemoryMicroOp.functWidth));
-      return mux(
+      return mux<Logic>(
         sel(0),
         old + src, // add
-        mux(
+        mux<Logic>(
           sel(1),
           src, // swap
-          mux(
+          mux<Logic>(
             sel(2),
             old ^ src, // xor
-            mux(
+            mux<Logic>(
               sel(3),
               old & src, // and
-              mux(
+              mux<Logic>(
                 sel(4),
                 old | src, // or
-                mux(
+                mux<Logic>(
                   sel(5),
-                  mux(bmSignedLt(old, src, bits), old, src), // min
-                  mux(
+                  mux<Logic>(bmSignedLt(old, src, bits), old, src), // min
+                  mux<Logic>(
                     sel(6),
-                    mux(bmSignedLt(old, src, bits), src, old), // max
-                    mux(
+                    mux<Logic>(bmSignedLt(old, src, bits), src, old), // max
+                    mux<Logic>(
                       sel(7),
-                      mux(old.lt(src), old, src), // minu
-                      mux(
+                      mux<Logic>(old.lt(src), old, src), // minu
+                      mux<Logic>(
                         sel(8),
-                        mux(old.lt(src), src, old), // maxu
+                        mux<Logic>(old.lt(src), src, old), // maxu
                         src, // cas fallthrough (static path only)
                       ),
                     ),
@@ -2305,7 +2352,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
       final sizes = MicroOpMemSize.values.where(atomicSize).toList();
       var acc = f(sizes.first);
       for (final s in sizes.skip(1)) {
-        acc = mux(
+        acc = mux<Logic>(
           mop['AtomicMemory']!['size']!.eq(
             Const(s.value, width: MicroOpMemSize.width),
           ),
@@ -2345,14 +2392,14 @@ class DynamicExecutionUnit extends ExecutionUnit {
       final sizes = MicroOpMemSize.values
           .where((s) => s.bytes <= mxlen.width)
           .toList();
-      Logic ext(RiscVMemSize s) => mux(
+      Logic ext(RiscVMemSize s) => mux<Logic>(
         unsignedField,
         memRead.data.slice(s.bits - 1, 0).zeroExtend(mxlen.size),
         memRead.data.slice(s.bits - 1, 0).signExtend(mxlen.size),
       );
       var acc = ext(sizes.first);
       for (final s in sizes.skip(1)) {
-        acc = mux(
+        acc = mux<Logic>(
           sizeField.eq(Const(s.value, width: MicroOpMemSize.width)),
           ext(s),
           acc,
@@ -2368,19 +2415,19 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // readField(dest) cone (mux-bound). Every micro-op type is in the mop table
     // (filtered only by CSR presence), so no key guards needed.
     var commitDest = mop['LoadReserved']!['dest']! as Logic;
-    commitDest = mux(
+    commitDest = mux<Logic>(
       funct.eq(Const(StoreConditionalMicroOp.funct, width: funct.width)),
       mop['StoreConditional']!['dest']!,
       commitDest,
     );
-    commitDest = mux(
+    commitDest = mux<Logic>(
       funct.eq(Const(AtomicMemoryMicroOp.funct, width: funct.width)),
       mop['AtomicMemory']!['dest']!,
       commitDest,
     );
     // AMO writes the old memory value, SC writes zero (LR uses the loaded value,
     // handled at its own site since the width/extension differs).
-    final scAmoVal = mux(
+    final scAmoVal = mux<Logic>(
       funct.eq(Const(AtomicMemoryMicroOp.funct, width: funct.width)),
       amoOld,
       Const(0, width: mxlen.size),
@@ -2431,9 +2478,10 @@ class DynamicExecutionUnit extends ExecutionUnit {
       // Select the single or the double form by the ROM's precision bit. Both
       // forms are already computed, so this is one mux, not a second datapath.
       Logic byPrec(Logic? dbl, Logic single) =>
-          (hasDp && dbl != null) ? mux(dp, dbl, single) : single;
-      Logic byPrecFit(Logic? dbl, Logic single) =>
-          (hasDp && dbl != null) ? mux(dp, fit(dbl), fit(single)) : fit(single);
+          (hasDp && dbl != null) ? mux<Logic>(dp, dbl, single) : single;
+      Logic byPrecFit(Logic? dbl, Logic single) => (hasDp && dbl != null)
+          ? mux<Logic>(dp, fit(dbl), fit(single))
+          : fit(single);
 
       // Bit-level results at both precisions (compares, sign injection,
       // min/max, classify). Each is a narrow value, so one precision mux per
@@ -2527,47 +2575,47 @@ class DynamicExecutionUnit extends ExecutionUnit {
       // ride on the W functs through rs2) land there too, exactly as they do on
       // the static path.
       var res = opBase;
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.fclass),
         byPrec(dBits?.fclass, sBits.fclass).zeroExtend(mxlen.size),
         res,
       );
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.fmax),
         byPrecFit(dBits?.fmax, sBits.fmax),
         res,
       );
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.fmin),
         byPrecFit(dBits?.fmin, sBits.fmin),
         res,
       );
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.fsgnjx),
         byPrecFit(dBits?.fsgnjx, sBits.fsgnjx),
         res,
       );
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.fsgnjn),
         byPrecFit(dBits?.fsgnjn, sBits.fsgnjn),
         res,
       );
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.fsgnj),
         byPrecFit(dBits?.fsgnj, sBits.fsgnj),
         res,
       );
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.fle),
         byPrec(dBits?.le, sBits.le).zeroExtend(mxlen.size),
         res,
       );
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.flt),
         byPrec(dBits?.lt, sBits.lt).zeroExtend(mxlen.size),
         res,
       );
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.feq),
         byPrec(dBits?.eq, sBits.eq).zeroExtend(mxlen.size),
         res,
@@ -2587,14 +2635,14 @@ class DynamicExecutionUnit extends ExecutionUnit {
                   isFn(MicroOpFpuFunct.fadd))
               .named('fpIsArith');
       final arithD = hasDp
-          ? mux(isSqrtRes, _fpSqrtD!, _fpArithD!).named('fpArithSel')
+          ? mux<Logic>(isSqrtRes, _fpSqrtD!, _fpArithD!).named('fpArithSel')
           : null;
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.fcvtDW) | isFn(MicroOpFpuFunct.fcvtSW),
         intToFp,
         res,
       );
-      res = mux(
+      res = mux<Logic>(
         isFn(MicroOpFpuFunct.fcvtWD) | isFn(MicroOpFpuFunct.fcvtWS),
         fit(fpToInt),
         res,
@@ -2604,10 +2652,10 @@ class DynamicExecutionUnit extends ExecutionUnit {
       // the destination format, so this is ONE result arm with no precision
       // mux and no converter behind it.
       if (hasDp) {
-        res = mux(isSqrtRes | fpIsArith, fit(arithD!), res);
+        res = mux<Logic>(isSqrtRes | fpIsArith, fit(arithD!), res);
       } else {
-        res = mux(isSqrtRes, fit(_fpSqrtS!), res);
-        res = mux(fpIsArith, fit(_fpArithS!), res);
+        res = mux<Logic>(isSqrtRes, fit(_fpSqrtS!), res);
+        res = mux<Logic>(fpIsArith, fit(_fpArithS!), res);
       }
       final writesFloat =
           fpIsArith |
@@ -2622,35 +2670,35 @@ class DynamicExecutionUnit extends ExecutionUnit {
         _fpBoxResult(
           res,
           writesFloat &
-              mux(
+              mux<Logic>(
                 isCvtFn,
                 isFn(MicroOpFpuFunct.fcvtSD),
-                mux(fpIsIntCvt, isFn(MicroOpFpuFunct.fcvtSW), ~dp),
+                mux<Logic>(fpIsIntCvt, isFn(MicroOpFpuFunct.fcvtSW), ~dp),
               ),
         ),
       ).named('fpResult');
-      final bitFlags = mux(
+      final bitFlags = mux<Logic>(
         isFn(MicroOpFpuFunct.feq),
         byPrec(dBits?.eqFlags, sBits.eqFlags),
-        mux(
+        mux<Logic>(
           isFn(MicroOpFpuFunct.flt) | isFn(MicroOpFpuFunct.fle),
           byPrec(dBits?.orderedCompareFlags, sBits.orderedCompareFlags),
-          mux(
+          mux<Logic>(
             isFn(MicroOpFpuFunct.fmin) | isFn(MicroOpFpuFunct.fmax),
             byPrec(dBits?.minMaxFlags, sBits.minMaxFlags),
             Const(0, width: 5),
           ),
         ),
       );
-      fpResultFlags = mux(
+      fpResultFlags = mux<Logic>(
         fpIsArith,
         _fpArith!.flags,
-        mux(
+        mux<Logic>(
           fpIsSqrt,
           _fsqrt!.flags,
-          mux(
+          mux<Logic>(
             fpIsIntCvt,
-            mux(isToIntFn, fpToIntFlags, _fpIntCvt!.fpFlags),
+            mux<Logic>(isToIntFn, fpToIntFlags, _fpIntCvt!.fpFlags),
             bitFlags,
           ),
         ),
@@ -2717,8 +2765,8 @@ class DynamicExecutionUnit extends ExecutionUnit {
       // Signed-high corrections: MULHSU treats a as signed, b as unsigned; if a
       // is negative subtract b from the high word. MULH treats both signed; the
       // extra correction for b negative subtracts a.
-      mulhSUR = mulhUUR - mux(mulA[w - 1], mulB, z);
-      mulhSSR = mulhSUR - mux(mulB[w - 1], mulA, z);
+      mulhSUR = mulhUUR - mux<Logic>(mulA[w - 1], mulB, z);
+      mulhSSR = mulhSUR - mux<Logic>(mulB[w - 1], mulA, z);
     }
 
     // One mul-family arm: route to the shared IterativeMultiplier exactly like
@@ -2760,11 +2808,76 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // result and advance. Reproduces the static unit's semantics. When the ISA
     // has no M extension the divider is absent and these arms are unreachable
     // stubs (still elaborated as part of the full funct Case).
-    List<Conditional> idivArm({
-      required bool isW,
-      required bool isRem,
-      required bool isSigned,
-    }) {
+    Logic? sharedDividend, sharedDivisor, sharedDivResult;
+    if (_idiv != null) {
+      final aluFunct = mop['Alu']!['alu']!;
+      Logic isFn(int f) => aluFunct.eq(Const(f, width: aluFunct.width));
+      final isWord =
+          isFn(MicroOpAluFunct.divw) |
+          isFn(MicroOpAluFunct.divuw) |
+          isFn(MicroOpAluFunct.remw) |
+          isFn(MicroOpAluFunct.remuw);
+      final isRem =
+          isFn(MicroOpAluFunct.rem) |
+          isFn(MicroOpAluFunct.remu) |
+          isFn(MicroOpAluFunct.remw) |
+          isFn(MicroOpAluFunct.remuw);
+      final isSigned =
+          isFn(MicroOpAluFunct.div) |
+          isFn(MicroOpAluFunct.divw) |
+          isFn(MicroOpAluFunct.rem) |
+          isFn(MicroOpAluFunct.remw);
+      final aLow = mulA.slice(31, 0);
+      final bLow = mulB.slice(31, 0);
+      // W unsigned operations zero-extend their operands; W signed operations
+      // sign-extend them. Every W result is sign-extended architecturally.
+      final aWord = mux<Logic>(
+        isSigned,
+        aLow.signExtend(mxlen.size),
+        aLow.zeroExtend(mxlen.size),
+      );
+      final bWord = mux<Logic>(
+        isSigned,
+        bLow.signExtend(mxlen.size),
+        bLow.zeroExtend(mxlen.size),
+      );
+      final aOp = mux<Logic>(isWord, aWord, mulA);
+      final bOp = mux<Logic>(isWord, bWord, mulB);
+      final aMag = mux<Logic>(isSigned, bmAbs(aOp, mxlen.size), aOp);
+      final bMag = mux<Logic>(isSigned, bmAbs(bOp, mxlen.size), bOp);
+      sharedDividend = aMag;
+      sharedDivisor = mux<Logic>(bMag.eq(0), Const(1, width: mxlen.size), bMag);
+      final magnitudeResult = mux<Logic>(
+        isRem,
+        _idiv!.remainder,
+        _idiv!.quotient,
+      );
+      final negateResult = mux<Logic>(
+        isRem,
+        aOp[mxlen.size - 1],
+        aOp[mxlen.size - 1] ^ bOp[mxlen.size - 1],
+      );
+      final signedResult = mux<Logic>(
+        isSigned & negateResult,
+        ~magnitudeResult + Const(1, width: mxlen.size),
+        magnitudeResult,
+      );
+      // INT_MIN/-1 needs no separate comparator: the unsigned magnitude
+      // quotient is 2^(W-1), and modular sign correction already leaves the
+      // required INT_MIN bit pattern (the remainder magnitude is zero).
+      final fixedResult = mux<Logic>(
+        bOp.eq(0),
+        mux<Logic>(isRem, aOp, ~Const(0, width: mxlen.size)),
+        signedResult,
+      );
+      sharedDivResult = mux<Logic>(
+        isWord,
+        fixedResult.slice(31, 0).signExtend(mxlen.size),
+        fixedResult,
+      );
+    }
+
+    List<Conditional> idivArm() {
       if (_idiv == null) {
         return [
           alu < Const(0, width: mxlen.size),
@@ -2772,32 +2885,14 @@ class DynamicExecutionUnit extends ExecutionUnit {
           microcodeRead.en < 0,
         ];
       }
-      final w = isW ? 32 : mxlen.size;
-      final aOp = isW ? mulA.slice(31, 0) : mulA;
-      final bOp = isW ? mulB.slice(31, 0) : mulB;
-      final aMag = isSigned ? bmAbs(aOp, w) : aOp;
-      final bMag = isSigned ? bmAbs(bOp, w) : bOp;
-      final zw = Const(0, width: w);
-      final dividend = aMag.zeroExtend(mxlen.size);
-      final divisor = mux(
-        bMag.eq(zw),
-        Const(1, width: w),
-        bMag,
-      ).zeroExtend(mxlen.size);
-      final q = _idiv!.quotient.slice(w - 1, 0);
-      final r = _idiv!.remainder.slice(w - 1, 0);
-      final resW = isRem
-          ? (isSigned ? remFixupS(aOp, bOp, r, w) : remFixupU(aOp, bOp, r, w))
-          : (isSigned ? divFixupS(aOp, bOp, q, w) : divFixupU(aOp, bOp, q, w));
-      final result = isW ? resW.signExtend(mxlen.size) : resW;
       return [
         _idivStart! < 1,
-        _idivDividend! < dividend,
-        _idivDivisor! < divisor,
+        _idivDividend! < sharedDividend!,
+        _idivDivisor! < sharedDivisor!,
         If(
           _idiv!.done,
           then: [
-            alu < result,
+            alu < sharedDivResult!,
             _idivStart! < 0,
             mopStep < mopStep + 1,
             microcodeRead.en < 0,
@@ -2821,6 +2916,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
               mopCount < microcodeRead.data.slice(mopCount.width - 1, 0),
               alu < 0,
               fence < 0,
+              dataFence < 0,
               rs1 < fields['rs1']!.zeroExtend(mxlen.size),
               rs2 < fields['rs2']!.zeroExtend(mxlen.size),
               rd < fields['rd']!.zeroExtend(mxlen.size),
@@ -3395,56 +3491,56 @@ class DynamicExecutionUnit extends ExecutionUnit {
                             MicroOpAluFunct.div,
                             width: MicroOpAluFunct.width,
                           ),
-                          idivArm(isW: false, isRem: false, isSigned: true),
+                          idivArm(),
                         ),
                         CaseItem(
                           Const(
                             MicroOpAluFunct.divu,
                             width: MicroOpAluFunct.width,
                           ),
-                          idivArm(isW: false, isRem: false, isSigned: false),
+                          idivArm(),
                         ),
                         CaseItem(
                           Const(
                             MicroOpAluFunct.divuw,
                             width: MicroOpAluFunct.width,
                           ),
-                          idivArm(isW: true, isRem: false, isSigned: false),
+                          idivArm(),
                         ),
                         CaseItem(
                           Const(
                             MicroOpAluFunct.divw,
                             width: MicroOpAluFunct.width,
                           ),
-                          idivArm(isW: true, isRem: false, isSigned: true),
+                          idivArm(),
                         ),
                         CaseItem(
                           Const(
                             MicroOpAluFunct.rem,
                             width: MicroOpAluFunct.width,
                           ),
-                          idivArm(isW: false, isRem: true, isSigned: true),
+                          idivArm(),
                         ),
                         CaseItem(
                           Const(
                             MicroOpAluFunct.remu,
                             width: MicroOpAluFunct.width,
                           ),
-                          idivArm(isW: false, isRem: true, isSigned: false),
+                          idivArm(),
                         ),
                         CaseItem(
                           Const(
                             MicroOpAluFunct.remuw,
                             width: MicroOpAluFunct.width,
                           ),
-                          idivArm(isW: true, isRem: true, isSigned: false),
+                          idivArm(),
                         ),
                         CaseItem(
                           Const(
                             MicroOpAluFunct.remw,
                             width: MicroOpAluFunct.width,
                           ),
-                          idivArm(isW: true, isRem: true, isSigned: true),
+                          idivArm(),
                         ),
                       ],
                       defaultItem: [
@@ -3460,21 +3556,21 @@ class DynamicExecutionUnit extends ExecutionUnit {
                   ]),
                   CaseItem(Const(UpdatePCMicroOp.funct, width: funct.width), [
                     nextPc <
-                        (mux(
+                        (mux<Logic>(
                                   mop['UpdatePC']!['absolute']!,
                                   Const(0, width: mxlen.size),
                                   currentPc,
                                 ) +
-                                mux(
+                                mux<Logic>(
                                   mop['UpdatePC']!['hasField']!,
                                   sharedFieldVal!,
-                                  mux(
+                                  mux<Logic>(
                                     mop['UpdatePC']!['hasSource']!,
                                     sharedSourceVal,
                                     mop['UpdatePC']!['offset']!,
                                   ),
                                 )) &
-                            ~mux(
+                            ~mux<Logic>(
                               mop['UpdatePC']!['align']!,
                               Const(1, width: mxlen.size),
                               Const(0, width: mxlen.size),
@@ -3824,7 +3920,11 @@ class DynamicExecutionUnit extends ExecutionUnit {
                     memRead.en < 0,
                     memWrite.en < 0,
                     rdWrite.en < 0,
-                    fence < 1,
+                    If(
+                      fields['funct3']!.eq(Const(0, width: 3)),
+                      then: [dataFence < 1],
+                      orElse: [fence < 1],
+                    ),
                     mopStep < mopStep + 1,
                     microcodeRead.en < 0,
                   ]),
@@ -4486,7 +4586,7 @@ class StaticExecutionUnit extends ExecutionUnit {
             final vlmaxInt = base << vlmul.zeroExtend(mxlen.size);
             final vlmaxFrac =
                 base >> (Const(8, width: 6) - vlmul.zeroExtend(6));
-            final vlmax = mux(vlmul[2], vlmaxFrac, vlmaxInt);
+            final vlmax = mux<Logic>(vlmul[2], vlmaxFrac, vlmaxInt);
             // vsetivli's rs1 field is the AVL itself, so the x0 rules that
             // reinterpret a register operand do not apply to it.
             final avlVal = isVsetivli
@@ -4496,9 +4596,13 @@ class StaticExecutionUnit extends ExecutionUnit {
                 ? Const(0)
                 : avlIdx.eq(Const(0, width: 5));
             final rdIsX0 = rdIdx.eq(Const(0, width: 5));
-            final minAvl = mux(avlVal.lt(vlmax), avlVal, vlmax);
+            final minAvl = mux<Logic>(avlVal.lt(vlmax), avlVal, vlmax);
             // rs1!=x0: min(x[rs1], VLMAX). rs1=x0: VLMAX, or keep vl if rd=x0.
-            final vl = mux(rs1IsX0, mux(rdIsX0, _vl!, vlmax), minAvl);
+            final vl = mux<Logic>(
+              rs1IsX0,
+              mux<Logic>(rdIsX0, _vl!, vlmax),
+              minAvl,
+            );
             // Only the low 8 bits of vtype are architectural state here.
             final vtypeCommit = vtypeSrc
                 .getRange(0, 8)
@@ -4550,7 +4654,7 @@ class StaticExecutionUnit extends ExecutionUnit {
             // register k lives at base + k*regStride and writes vd+k. (vl<VLMAX
             // tail handling is still the separate vl/tail polish; the whole
             // group is loaded.)
-            final lmaxL = mux(
+            final lmaxL = mux<Logic>(
               _vtype!.slice(2, 0).gte(Const(4, width: 3)),
               Const(1, width: 5),
               (Const(1, width: 5) << _vtype!.slice(2, 0).zeroExtend(5)),
@@ -4655,7 +4759,7 @@ class StaticExecutionUnit extends ExecutionUnit {
             // memory. `_vregIdx` (k) walks the group; register vs3+k stores to
             // base + k*regStride. The vreg read is re-issued per register (it
             // has 1-cycle latency, so step 3 reads, step 4 consumes).
-            final lmaxS = mux(
+            final lmaxS = mux<Logic>(
               _vtype!.slice(2, 0).gte(Const(4, width: 3)),
               Const(1, width: 5),
               (Const(1, width: 5) << _vtype!.slice(2, 0).zeroExtend(5)),
@@ -4770,7 +4874,7 @@ class StaticExecutionUnit extends ExecutionUnit {
             // are (baseField + k) wrapped to 5 bits. The 3-step read-compute-
             // write FSM loops once per register.
             final vlmulF = _vtype!.slice(2, 0);
-            final lmax = mux(
+            final lmax = mux<Logic>(
               vlmulF.gte(Const(4, width: 3)),
               Const(1, width: 5),
               (Const(1, width: 5) << vlmulF.zeroExtend(5)),
@@ -4803,13 +4907,13 @@ class StaticExecutionUnit extends ExecutionUnit {
 
             // Select lane width from the live vsew (default 32).
             Logic segSew(Logic a, Logic b, Logic Function(Logic, Logic) f) =>
-                mux(
+                mux<Logic>(
                   vsew.eq(Const(0, width: 3)),
                   seg(8, a, b, f),
-                  mux(
+                  mux<Logic>(
                     vsew.eq(Const(1, width: 3)),
                     seg(16, a, b, f),
-                    mux(
+                    mux<Logic>(
                       vsew.eq(Const(3, width: 3)),
                       seg(64, a, b, f),
                       seg(32, a, b, f),
@@ -4828,42 +4932,51 @@ class StaticExecutionUnit extends ExecutionUnit {
                 x << y.slice(x.width.bitLength - 2, 0);
             Logic srl(Logic x, Logic y) =>
                 x >>> y.slice(x.width.bitLength - 2, 0);
-            Logic arith(Logic a, Logic b) => mux(
+            Logic arith(Logic a, Logic b) => mux<Logic>(
               f6eq(0x02),
               segSew(a, b, (x, y) => x - y), // vsub
-              mux(
+              mux<Logic>(
                 f6eq(0x09),
                 a & b, // vand (SEW-independent)
-                mux(
+                mux<Logic>(
                   f6eq(0x0A),
                   a | b, // vor
-                  mux(
+                  mux<Logic>(
                     f6eq(0x0B),
                     a ^ b, // vxor
-                    mux(
+                    mux<Logic>(
                       f6eq(0x04),
-                      segSew(a, b, (x, y) => mux(x.lt(y), x, y)), // vminu
-                      mux(
+                      segSew(
+                        a,
+                        b,
+                        (x, y) => mux<Logic>(x.lt(y), x, y),
+                      ), // vminu
+                      mux<Logic>(
                         f6eq(0x05),
                         segSew(
                           a,
                           b,
-                          (x, y) => mux(bmSignedLt(x, y, x.width), x, y),
+                          (x, y) => mux<Logic>(bmSignedLt(x, y, x.width), x, y),
                         ),
-                        mux(
+                        mux<Logic>(
                           f6eq(0x06),
-                          segSew(a, b, (x, y) => mux(x.lt(y), y, x)), // vmaxu
-                          mux(
+                          segSew(
+                            a,
+                            b,
+                            (x, y) => mux<Logic>(x.lt(y), y, x),
+                          ), // vmaxu
+                          mux<Logic>(
                             f6eq(0x07),
                             segSew(
                               a,
                               b,
-                              (x, y) => mux(bmSignedLt(x, y, x.width), y, x),
+                              (x, y) =>
+                                  mux<Logic>(bmSignedLt(x, y, x.width), y, x),
                             ),
-                            mux(
+                            mux<Logic>(
                               f6eq(0x25),
                               segSew(a, b, sll), // vsll
-                              mux(
+                              mux<Logic>(
                                 f6eq(0x28),
                                 segSew(a, b, srl), // vsrl
                                 segSew(a, b, (x, y) => x + y), // 0x00 = vadd
@@ -4929,12 +5042,12 @@ class StaticExecutionUnit extends ExecutionUnit {
               _vl!.width - 1,
               0,
             );
-            final remVl = mux(
+            final remVl = mux<Logic>(
               _vl!.gt(kEpr),
               _vl! - kEpr,
               Const(0, width: _vl!.width),
             );
-            final localVl = mux(remVl.gt(epr), epr, remVl);
+            final localVl = mux<Logic>(remVl.gt(epr), epr, remVl);
             final shiftAmt =
                 localVl << (Const(3, width: 4) + vsew.zeroExtend(4));
             final ones = Const(1, width: vlen + 1);
@@ -4976,7 +5089,7 @@ class StaticExecutionUnit extends ExecutionUnit {
             // L=1<<vlmul consecutive vregs; `_vregIdx` (k) walks the group
             // and per-register addresses are (baseField + k)[4:0].
             final vlmulF = _vtype!.slice(2, 0);
-            final lmax = mux(
+            final lmax = mux<Logic>(
               vlmulF.gte(Const(4, width: 3)),
               Const(1, width: 5),
               (Const(1, width: 5) << vlmulF.zeroExtend(5)),
@@ -5020,7 +5133,7 @@ class StaticExecutionUnit extends ExecutionUnit {
             final vsewF = _vtype!.slice(5, 3);
             Logic fpLanes(Logic a, Logic b, bool mul) {
               // SEW=32 (single) / SEW=64 (double) are always built.
-              final base = mux(
+              final base = mux<Logic>(
                 vsewF.eq(Const(3, width: 3)), // SEW=64 (double)
                 fpLanesW(a, b, mul, 64),
                 fpLanesW(a, b, mul, 32), // default SEW=32 (single)
@@ -5030,7 +5143,7 @@ class StaticExecutionUnit extends ExecutionUnit {
               // units. Without Zvfh a SEW=16 vfadd falls through to `base`
               // (the SEW=32 datapath), which the spec never reaches anyway.
               if (!hasZvfh) return base;
-              return mux(
+              return mux<Logic>(
                 vsewF.eq(Const(1, width: 3)), // SEW=16 (Zvfh half-precision)
                 fpLanesW(a, b, mul, 16),
                 base,
@@ -5059,7 +5172,11 @@ class StaticExecutionUnit extends ExecutionUnit {
                       vrs2Read!.valid,
                   then: [
                     _vtmp! <
-                        mux(f6.eq(Const(0x24, width: f6.width)), fmul, fadd),
+                        mux<Logic>(
+                          f6.eq(Const(0x24, width: f6.width)),
+                          fmul,
+                          fadd,
+                        ),
                     vrs2Read!.addr < vdReg, // old vd (1-cycle latency)
                     vrs2Read!.en < 1,
                     mopStep < mopStep + 1,
@@ -5073,12 +5190,12 @@ class StaticExecutionUnit extends ExecutionUnit {
               _vl!.width - 1,
               0,
             );
-            final fpRemVl = mux(
+            final fpRemVl = mux<Logic>(
               _vl!.gt(fpKEpr),
               _vl! - fpKEpr,
               Const(0, width: _vl!.width),
             );
-            final fpLocalVl = mux(fpRemVl.gt(epr), epr, fpRemVl);
+            final fpLocalVl = mux<Logic>(fpRemVl.gt(epr), epr, fpRemVl);
             final fpShift =
                 fpLocalVl << (Const(3, width: 4) + fpVsew.zeroExtend(4));
             final fpOnes = Const(1, width: vlen + 1);
@@ -5246,7 +5363,7 @@ class StaticExecutionUnit extends ExecutionUnit {
               final bMag = isSigned ? bmAbs(bOp, w) : bOp;
               final zw = Const(0, width: w);
               final dividend = aMag.zeroExtend(mxlen.size);
-              final divisor = mux(
+              final divisor = mux<Logic>(
                 bMag.eq(zw),
                 Const(1, width: w),
                 bMag,
@@ -5430,7 +5547,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                         RiscVAluFunct.sh3add =>
                           (readField(mop.a) << 3) + readField(mop.b),
                         // min/max (signed and unsigned)
-                        RiscVAluFunct.minOp => mux(
+                        RiscVAluFunct.minOp => mux<Logic>(
                           bmSignedLt(
                             readField(mop.a),
                             readField(mop.b),
@@ -5439,7 +5556,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                           readField(mop.a),
                           readField(mop.b),
                         ),
-                        RiscVAluFunct.maxOp => mux(
+                        RiscVAluFunct.maxOp => mux<Logic>(
                           bmSignedLt(
                             readField(mop.a),
                             readField(mop.b),
@@ -5448,12 +5565,12 @@ class StaticExecutionUnit extends ExecutionUnit {
                           readField(mop.b),
                           readField(mop.a),
                         ),
-                        RiscVAluFunct.minuOp => mux(
+                        RiscVAluFunct.minuOp => mux<Logic>(
                           readField(mop.a).lt(readField(mop.b)),
                           readField(mop.a),
                           readField(mop.b),
                         ),
-                        RiscVAluFunct.maxuOp => mux(
+                        RiscVAluFunct.maxuOp => mux<Logic>(
                           readField(mop.a).lt(readField(mop.b)),
                           readField(mop.b),
                           readField(mop.a),
@@ -5569,12 +5686,12 @@ class StaticExecutionUnit extends ExecutionUnit {
                                       ))) &
                               Const(1, width: mxlen.size),
                         // Zicond
-                        RiscVAluFunct.czeroEqz => mux(
+                        RiscVAluFunct.czeroEqz => mux<Logic>(
                           readField(mop.b).eq(Const(0, width: mxlen.size)),
                           Const(0, width: mxlen.size),
                           readField(mop.a),
                         ),
-                        RiscVAluFunct.czeroNez => mux(
+                        RiscVAluFunct.czeroNez => mux<Logic>(
                           readField(mop.b).eq(Const(0, width: mxlen.size)),
                           readField(mop.a),
                           Const(0, width: mxlen.size),
@@ -5620,7 +5737,7 @@ class StaticExecutionUnit extends ExecutionUnit {
               final raw =
                   (exactMemoryReads
                           ? memRead.data
-                          : mux(
+                          : mux<Logic>(
                               unaligned & _misalignedLoadAllowed,
                               memRead.data,
                               shifted,
@@ -5641,7 +5758,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                       memRead.addr <
                           (exactMemoryReads
                               ? addr
-                              : mux(
+                              : mux<Logic>(
                                   unaligned & _misalignedLoadAllowed,
                                   addr,
                                   alignedAddr,
@@ -5874,18 +5991,18 @@ class StaticExecutionUnit extends ExecutionUnit {
                 RiscVAtomicFunct.xor_ => raw ^ src,
                 RiscVAtomicFunct.and_ => raw & src,
                 RiscVAtomicFunct.or_ => raw | src,
-                RiscVAtomicFunct.min => mux(
+                RiscVAtomicFunct.min => mux<Logic>(
                   bmSignedLt(raw, src, bits),
                   raw,
                   src,
                 ),
-                RiscVAtomicFunct.max => mux(
+                RiscVAtomicFunct.max => mux<Logic>(
                   bmSignedLt(raw, src, bits),
                   src,
                   raw,
                 ),
-                RiscVAtomicFunct.minu => mux(raw.lt(src), raw, src),
-                RiscVAtomicFunct.maxu => mux(raw.lt(src), src, raw),
+                RiscVAtomicFunct.minu => mux<Logic>(raw.lt(src), raw, src),
+                RiscVAtomicFunct.maxu => mux<Logic>(raw.lt(src), src, raw),
                 // Zacas amocas: store src (rs2) iff the loaded value equals
                 // rd's current value; otherwise leave memory unchanged (store
                 // the loaded value back). rd still receives the loaded value.
@@ -5895,7 +6012,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                 // so source the value over the otherwise-idle rs1 read port
                 // (its address is the latched rs1, not the port), driven for
                 // cas below.
-                RiscVAtomicFunct.cas => mux(
+                RiscVAtomicFunct.cas => mux<Logic>(
                   raw.eq(rs1Read.data.slice(bits - 1, 0)),
                   src,
                   raw,
@@ -6461,7 +6578,11 @@ class StaticExecutionUnit extends ExecutionUnit {
                   memRead.en < 0,
                   memWrite.en < 0,
                   rdWrite.en < 0,
-                  fence < 1,
+                  If(
+                    fields['funct3']!.eq(Const(0, width: 3)),
+                    then: [dataFence < 1],
+                    orElse: [fence < 1],
+                  ),
                   mopStep < mopStep + 1,
                 ]),
               );
@@ -6572,7 +6693,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                           csrWrite.data < readSource(mop.source),
                           mopStep <
                               mopStep +
-                                  mux(
+                                  mux<Logic>(
                                     csrNoWrite,
                                     Const(2, width: mopStep.width),
                                     Const(1, width: mopStep.width),
@@ -6659,6 +6780,7 @@ class StaticExecutionUnit extends ExecutionUnit {
               CaseItem(Const(0, width: maxLen.bitLength), [
                 alu < 0,
                 fence < 0,
+                dataFence < 0,
                 rs1 < fields['rs1']!.zeroExtend(mxlen.size),
                 rs2 < fields['rs2']!.zeroExtend(mxlen.size),
                 rd < fields['rd']!.zeroExtend(mxlen.size),

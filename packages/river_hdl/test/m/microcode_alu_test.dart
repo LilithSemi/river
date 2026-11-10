@@ -9,6 +9,59 @@ import 'package:test/test.dart';
 /// proven bit-for-bit before the exec is rewritten to use it. See
 /// project_microcode_exec_rewrite.
 void main() {
+  for (final mxlen in [RiscVMxlen.rv32, RiscVMxlen.rv64]) {
+    test(
+      '${mxlen.name} shifts mask amounts and preserve word semantics',
+      () async {
+        final width = mxlen.size;
+        final a = Logic(width: width);
+        final b = Logic(width: width);
+        final funct = Logic(width: MicroOpAluFunct.width);
+        final dut = MicrocodeAlu(a, b, funct, mxlen: mxlen);
+        await dut.build();
+        final values = [
+          BigInt.zero,
+          BigInt.one,
+          -BigInt.one,
+          BigInt.one << (width - 1),
+          (BigInt.one << (width - 1)) - BigInt.one,
+          BigInt.one << 31,
+          (BigInt.one << 32) - BigInt.one,
+          BigInt.parse('fedcba9876543210', radix: 16),
+          BigInt.parse('1234567880000001', radix: 16),
+        ];
+        for (final value in values) {
+          final unsigned = value.toUnsigned(width);
+          a.put(unsigned);
+          for (var amount = 0; amount <= 2 * width; amount++) {
+            b.put(amount);
+            final fullAmount = amount & (width - 1);
+            final wordAmount = amount & 31;
+            final expected = {
+              MicroOpAluFunct.sll: unsigned << fullAmount,
+              MicroOpAluFunct.srl: unsigned >> fullAmount,
+              MicroOpAluFunct.sra: unsigned.toSigned(width) >> fullAmount,
+              MicroOpAluFunct.sllw: (unsigned.toUnsigned(32) << wordAmount)
+                  .toSigned(32),
+              MicroOpAluFunct.srlw: (unsigned.toUnsigned(32) >> wordAmount)
+                  .toSigned(32),
+              MicroOpAluFunct.sraw: unsigned.toSigned(32) >> wordAmount,
+            };
+            for (final entry in expected.entries) {
+              funct.put(entry.key);
+              expect(
+                dut.result.value.toBigInt(),
+                entry.value.toUnsigned(width),
+                reason:
+                    'width=$width a=$unsigned shamt=$amount funct=${entry.key}',
+              );
+            }
+          }
+        }
+      },
+    );
+  }
+
   const m = 0xFFFFFFFFFFFFFFFF; // 64-bit mask
 
   // 64-bit golden for each MicroOpAluFunct, computed with Dart's native 64-bit

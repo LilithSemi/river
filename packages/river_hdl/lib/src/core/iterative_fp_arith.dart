@@ -214,12 +214,12 @@ class IterativeFpArith extends Module {
     final cvt = dual ? selCvt : Const(0);
     final narrowA = dual ? selSingle : Const(0);
     final narrowB = dual ? selSingle : Const(0);
-    final narrowOut = dual ? mux(cvt, ~selSingle, selSingle) : Const(0);
+    final narrowOut = dual ? mux<Logic>(cvt, ~selSingle, selSingle) : Const(0);
 
-    final opNew = mux(
+    final opNew = mux<Logic>(
       selDiv,
       oc(opDiv),
-      mux(selMul | selFma, oc(opMul), oc(opAdd)),
+      mux<Logic>(selMul | selFma, oc(opMul), oc(opAdd)),
     );
     final newIsAdd = opNew.eq(oc(opAdd));
     final newIsMul = opNew.eq(oc(opMul));
@@ -241,7 +241,7 @@ class IterativeFpArith extends Module {
         return (
           sign: raw[w - 1] ^ neg,
           sig: [~wExp0, wMan].swizzle(),
-          exp: mux(wExp0, Const(1, width: expW), wExp.zeroExtend(expW)),
+          exp: mux<Logic>(wExp0, Const(1, width: expW), wExp.zeroExtend(expW)),
           isNaN: wMax & ~wMan0,
           isInf: wMax & wMan0,
           isZero: wExp0 & wMan0,
@@ -252,24 +252,24 @@ class IterativeFpArith extends Module {
       final sExp0 = ~sExp.or();
       final sMan0 = ~sMan.or();
       final sMax = sExp.eq(Const((1 << eS) - 1, width: eS));
-      final exp0 = mux(narrow, sExp0, wExp0);
-      final man0 = mux(narrow, sMan0, wMan0);
-      final expMax = mux(narrow, sMax, wMax);
+      final exp0 = mux<Logic>(narrow, sExp0, wExp0);
+      final man0 = mux<Logic>(narrow, sMan0, wMan0);
+      final expMax = mux<Logic>(narrow, sMax, wMax);
       return (
-        sign: mux(narrow, raw[wS - 1], raw[w - 1]) ^ neg,
-        sig: mux(
+        sign: mux<Logic>(narrow, raw[wS - 1], raw[w - 1]) ^ neg,
+        sig: mux<Logic>(
           narrow,
           [~exp0, sMan, Const(0, width: m - mS)].swizzle(),
           [~exp0, wMan].swizzle(),
         ),
-        exp: mux(
+        exp: mux<Logic>(
           narrow,
-          mux(
+          mux<Logic>(
             sExp0,
             Const(1 + expOffset, width: expW),
             sExp.zeroExtend(expW) + Const(expOffset, width: expW),
           ),
-          mux(wExp0, Const(1, width: expW), wExp.zeroExtend(expW)),
+          mux<Logic>(wExp0, Const(1, width: expW), wExp.zeroExtend(expW)),
         ),
         isNaN: expMax & ~man0,
         isInf: expMax & man0,
@@ -284,14 +284,14 @@ class IterativeFpArith extends Module {
     // A convert reads one operand only. It runs as an add of that operand and
     // a zero, so the right side is silenced here: same exponent, so nothing
     // shifts, and a zero significand, so the sum is the operand itself.
-    final bSig = mux(cvt, Const(0, width: n), ub.sig);
-    final bExp = mux(cvt, ua.exp, ub.exp);
-    final bSign = mux(cvt, ua.sign, ub.sign);
+    final bSig = mux<Logic>(cvt, Const(0, width: n), ub.sig);
+    final bExp = mux<Logic>(cvt, ua.exp, ub.exp);
+    final bSign = mux<Logic>(cvt, ua.sign, ub.sign);
     final bNaN = ~cvt & ub.isNaN;
     final bInf = ~cvt & ub.isInf;
     // A convert of a zero must still give a signed zero, so the b side reports
     // the a side's zero and the both-zero rule below returns it.
-    final bZeroRaw = mux(cvt, ua.isZero, ub.isZero);
+    final bZeroRaw = mux<Logic>(cvt, ua.isZero, ub.isZero);
 
     // An add wants the larger magnitude first, so the alignment only ever
     // shifts the right operand and the subtract never borrows. The compare is
@@ -300,18 +300,18 @@ class IterativeFpArith extends Module {
     final aBigger = ua.exp.gt(bExp) | (ua.exp.eq(bExp) & ua.sig.gte(bSig));
     final swapAB = newIsAdd & ~aBigger;
 
-    final signA = mux(swapAB, bSign, ua.sign);
-    final signB = mux(swapAB, ua.sign, bSign);
-    final sigAload = mux(swapAB, bSig, ua.sig);
-    final sigBload = mux(swapAB, ua.sig, bSig);
-    final expAload = mux(swapAB, bExp, ua.exp);
-    final expBload = mux(swapAB, ua.exp, bExp);
-    final aNaN = mux(swapAB, bNaN, ua.isNaN);
-    final bNaNs = mux(swapAB, ua.isNaN, bNaN);
-    final aInf = mux(swapAB, bInf, ua.isInf);
-    final bInfs = mux(swapAB, ua.isInf, bInf);
-    final aZero = mux(swapAB, bZeroRaw, ua.isZero);
-    final bZero = mux(swapAB, ua.isZero, bZeroRaw);
+    final signA = mux<Logic>(swapAB, bSign, ua.sign);
+    final signB = mux<Logic>(swapAB, ua.sign, bSign);
+    final sigAload = mux<Logic>(swapAB, bSig, ua.sig);
+    final sigBload = mux<Logic>(swapAB, ua.sig, bSig);
+    final expAload = mux<Logic>(swapAB, bExp, ua.exp);
+    final expBload = mux<Logic>(swapAB, ua.exp, bExp);
+    final aNaN = mux<Logic>(swapAB, bNaN, ua.isNaN);
+    final bNaNs = mux<Logic>(swapAB, ua.isNaN, bNaN);
+    final aInf = mux<Logic>(swapAB, bInf, ua.isInf);
+    final bInfs = mux<Logic>(swapAB, ua.isInf, bInf);
+    final aZero = mux<Logic>(swapAB, bZeroRaw, ua.isZero);
+    final bZero = mux<Logic>(swapAB, ua.isZero, bZeroRaw);
 
     // Special operands. Every special answer is a constant, so the whole
     // family costs one narrow mux and no wide one. An add with ONE zero
@@ -323,20 +323,29 @@ class IterativeFpArith extends Module {
     final mulBad = (aInf & bZero) | (bInfs & aZero);
     final divBad = (aInf & bInfs) | (aZero & bZero);
     final addBad = aInf & bInfs & (signA ^ signB);
-    final opBad = mux(newIsAdd, addBad, mux(newIsMul, mulBad, divBad));
+    final opBad = mux<Logic>(
+      newIsAdd,
+      addBad,
+      mux<Logic>(newIsMul, mulBad, divBad),
+    );
     final isNaNres = anyNaN | opBad;
     // An add gives an infinity when the larger operand is infinite, and the
     // swap put that one first. Divide by zero gives an infinity too.
     final isInfRes =
         ~isNaNres &
-        mux(newIsAdd, aInf, mux(newIsMul, aInf | bInfs, aInf | bZero));
+        mux<Logic>(
+          newIsAdd,
+          aInf,
+          mux<Logic>(newIsMul, aInf | bInfs, aInf | bZero),
+        );
     // Opposite-sign zeros give -0 only for RDN; like-sign zeros keep their sign.
     // Initial special cases use the incoming mode, before it is latched.
     final roundDown = roundingInput.eq(Const(2, width: 3));
     final addZeroSign = (signA & signB) | (roundDown & (signA | signB));
     final constSign =
-        ~isNaNres & mux(newIsAdd, mux(aInf, signA, addZeroSign), xorSign);
-    final specHit = mux(
+        ~isNaNres &
+        mux<Logic>(newIsAdd, mux<Logic>(aInf, signA, addZeroSign), xorSign);
+    final specHit = mux<Logic>(
       newIsAdd,
       anyNaN | aInf | bInfs | (aZero & bZero),
       anyNaN | opBad | aInf | bInfs | aZero | bZero,
@@ -346,14 +355,14 @@ class IterativeFpArith extends Module {
     // infinity, top mantissa bit for a NaN, zero for everything else.
     Logic constWide() => [
       constSign,
-      mux(isNaNres | isInfRes, allOne, Const(0, width: e)),
+      mux<Logic>(isNaNres | isInfRes, allOne, Const(0, width: e)),
       isNaNres,
       Const(0, width: m - 1),
     ].swizzle();
     Logic constNarrow() => [
       Const(0, width: w - wS),
       constSign,
-      mux(
+      mux<Logic>(
         isNaNres | isInfRes,
         Const((1 << eS) - 1, width: eS),
         Const(0, width: eS),
@@ -362,7 +371,7 @@ class IterativeFpArith extends Module {
       Const(0, width: mS - 1),
     ].swizzle();
     final specVal = dual
-        ? mux(narrowOut, constNarrow(), constWide())
+        ? mux<Logic>(narrowOut, constNarrow(), constWide())
         : constWide();
 
     // Three-operand FMA special cases must be resolved before rounding. A
@@ -375,10 +384,10 @@ class IterativeFpArith extends Module {
     final fmaZero = (ua.isZero | ub.isZero) & uc.isZero;
     final fmaSign =
         ~fmaNaN &
-        mux(
+        mux<Logic>(
           fmaProductInf,
           fmaProductSign,
-          mux(
+          mux<Logic>(
             uc.isInf,
             uc.sign,
             (fmaProductSign & uc.sign) |
@@ -391,7 +400,7 @@ class IterativeFpArith extends Module {
       return [
         if (narrow && w > wS) Const(0, width: w - wS),
         fmaSign,
-        mux(
+        mux<Logic>(
           fmaNaN | fmaInf,
           Const((1 << eb) - 1, width: eb),
           Const(0, width: eb),
@@ -402,15 +411,20 @@ class IterativeFpArith extends Module {
     }
 
     final fmaSpecialValue = dual
-        ? mux(narrowOut, fmaConstant(true), fmaConstant(false))
+        ? mux<Logic>(narrowOut, fmaConstant(true), fmaConstant(false))
         : fmaConstant(false);
-    final initialSpecial = mux(selFma, fmaNaN | fmaInf | fmaZero, specHit);
-    Logic quietBit(Logic operand) =>
-        dual ? mux(selSingle, operand[mS - 1], operand[m - 1]) : operand[m - 1];
+    final initialSpecial = mux<Logic>(
+      selFma,
+      fmaNaN | fmaInf | fmaZero,
+      specHit,
+    );
+    Logic quietBit(Logic operand) => dual
+        ? mux<Logic>(selSingle, operand[mS - 1], operand[m - 1])
+        : operand[m - 1];
     final signalingA = ua.isNaN & ~quietBit(opA);
     final signalingB = ub.isNaN & ~quietBit(opB);
     final signalingC = uc.isNaN & ~quietBit(opC);
-    final invalid = mux(
+    final invalid = mux<Logic>(
       selFma,
       signalingA | signalingB | signalingC | mulBad | fmaInvalidSum,
       signalingA | (~cvt & signalingB) | opBad,
@@ -431,7 +445,7 @@ class IterativeFpArith extends Module {
 
     // Setup taken when both significands are normalised.
     final dDiff = expA - expB;
-    final dCap = mux(
+    final dCap = mux<Logic>(
       dDiff.gt(Const(ww, width: expW)),
       Const(ww, width: expW),
       dDiff,
@@ -444,14 +458,19 @@ class IterativeFpArith extends Module {
     final divisor = [Const(0), sigB, Const(0)].swizzle();
     final rem2 = [acc.slice(n, 0), Const(0)].swizzle();
     final divGe = rem2.gte(divisor);
-    final accDiv = mux(divGe, rem2 - divisor, rem2);
+    final accDiv = mux<Logic>(divGe, rem2 - divisor, rem2);
     final rwDiv = [rw.slice(ww - 2, 0), divGe].swizzle();
 
     // Add: the left operand sits at the significand position with the guard,
     // round and sticky bits below it. The magnitude order was fixed at load,
     // so a subtract never borrows.
+    // Select subtraction at the adder inputs so both operations share a carry
+    // chain, including the wider FMA path. Selecting between completed sums
+    // and differences builds two wide carry chains and an output mux.
+    Logic addSub(Logic a, Logic b) =>
+        a + (b ^ effSub.signExtend(b.width)) + effSub.zeroExtend(a.width);
     final aWide = [Const(0), sigA, Const(0, width: 3)].swizzle();
-    final addRes = mux(effSub, aWide - rw, aWide + rw);
+    final addRes = addSub(aWide, rw);
 
     // Load the multiply or divide answer into the working register. The
     // product of two normalised significands has its top bit in one of two
@@ -463,10 +482,14 @@ class IterativeFpArith extends Module {
     final prodHi = prod[2 * n - 1];
     final mulR = [
       Const(0),
-      mux(prodHi, prod.slice(2 * n - 1, n), prod.slice(2 * n - 2, n - 1)),
-      mux(prodHi, prod[n - 1], prod[n - 2]),
+      mux<Logic>(
+        prodHi,
+        prod.slice(2 * n - 1, n),
+        prod.slice(2 * n - 2, n - 1),
+      ),
+      mux<Logic>(prodHi, prod[n - 1], prod[n - 2]),
       Const(0),
-      mux(prodHi, prod.slice(n - 2, 0).or(), prod.slice(n - 3, 0).or()),
+      mux<Logic>(prodHi, prod.slice(n - 2, 0).or(), prod.slice(n - 3, 0).or()),
     ].swizzle();
     final mulExp =
         expA + expB - Const(bias, width: expW) + prodHi.zeroExtend(expW);
@@ -474,7 +497,7 @@ class IterativeFpArith extends Module {
     final quotHi = rw[n + 1];
     final remNz = acc.or();
     final divR =
-        mux(
+        mux<Logic>(
           quotHi,
           [rw.slice(ww - 2, 0), Const(0)].swizzle(),
           [rw.slice(ww - 3, 0), Const(0, width: 2)].swizzle(),
@@ -487,7 +510,7 @@ class IterativeFpArith extends Module {
 
     final fmaPWide = [Const(0), fmaProduct, Const(0, width: 3)].swizzle();
     final fmaCWide = [Const(0), fmaC, Const(0, width: n + 3)].swizzle();
-    final productExpGreater = mux(
+    final productExpGreater = mux<Logic>(
       fmaExponent[expW - 1] ^ fmaCExponent[expW - 1],
       ~fmaExponent[expW - 1],
       fmaExponent.gt(fmaCExponent),
@@ -497,15 +520,19 @@ class IterativeFpArith extends Module {
         (fmaProduct.or() &
             (productExpGreater |
                 (fmaExponent.eq(fmaCExponent) & fmaPWide.gte(fmaCWide))));
-    final fmaBigExponent = mux(productBigger, fmaExponent, fmaCExponent);
-    final fmaSmallExponent = mux(productBigger, fmaCExponent, fmaExponent);
-    final fmaSmall = mux(productBigger, fmaCWide, fmaPWide);
-    final fmaDistance = mux(
+    final fmaBigExponent = mux<Logic>(productBigger, fmaExponent, fmaCExponent);
+    final fmaSmallExponent = mux<Logic>(
+      productBigger,
+      fmaCExponent,
+      fmaExponent,
+    );
+    final fmaSmall = mux<Logic>(productBigger, fmaCWide, fmaPWide);
+    final fmaDistance = mux<Logic>(
       fmaSmall.or(),
       fmaBigExponent - fmaSmallExponent,
       Const(0, width: expW),
     );
-    final fmaCap = mux(
+    final fmaCap = mux<Logic>(
       fmaDistance.gt(Const(fw, width: expW)),
       Const(fw, width: expW),
       fmaDistance,
@@ -521,7 +548,7 @@ class IterativeFpArith extends Module {
     // Where the answer stops being normal. The wide format runs out at 1; the
     // narrow one runs out that many wide exponents higher.
     final expThresh = dual
-        ? mux(
+        ? mux<Logic>(
             dstNarrow,
             Const(1 + expOffset, width: expW),
             Const(1, width: expW),
@@ -531,7 +558,7 @@ class IterativeFpArith extends Module {
     // positive exactly when the answer underflows.
     final downAmt = expThresh - expR;
     final underflow = ~downAmt[expW - 1] & downAmt.or();
-    final downCap = mux(
+    final downCap = mux<Logic>(
       downAmt.gt(Const(ww, width: expW)),
       Const(ww, width: expW),
       downAmt,
@@ -541,13 +568,13 @@ class IterativeFpArith extends Module {
     // where the significand stops and where guard and sticky begin.
     final sigOutW = rw.slice(ww - 2, 3);
     final sigOut = dual
-        ? mux(dstNarrow, rw.slice(ww - 2, loS).zeroExtend(n), sigOutW)
+        ? mux<Logic>(dstNarrow, rw.slice(ww - 2, loS).zeroExtend(n), sigOutW)
         : sigOutW;
-    final gBit = dual ? mux(dstNarrow, rw[loS - 1], rw[2]) : rw[2];
+    final gBit = dual ? mux<Logic>(dstNarrow, rw[loS - 1], rw[2]) : rw[2];
     final sBit = dual
-        ? mux(dstNarrow, rw.slice(loS - 2, 0).or(), rw[1] | rw[0])
+        ? mux<Logic>(dstNarrow, rw.slice(loS - 2, 0).or(), rw[1] | rw[0])
         : rw[1] | rw[0];
-    final lBit = dual ? mux(dstNarrow, rw[loS], rw[3]) : rw[3];
+    final lBit = dual ? mux<Logic>(dstNarrow, rw[loS], rw[3]) : rw[3];
     final roundUp = fpRoundUp(
       rm: roundingMode,
       sign: sgn,
@@ -557,23 +584,23 @@ class IterativeFpArith extends Module {
     );
     final rounded = sigOut.zeroExtend(n + 1) + roundUp.zeroExtend(n + 1);
     final roundCarry = dual
-        ? mux(dstNarrow, rounded[nS], rounded[n])
+        ? mux<Logic>(dstNarrow, rounded[nS], rounded[n])
         : rounded[n];
     final hidden =
         roundCarry |
         (dual
-            ? mux(dstNarrow, rounded[nS - 1], rounded[n - 1])
+            ? mux<Logic>(dstNarrow, rounded[nS - 1], rounded[n - 1])
             : rounded[n - 1]);
     // The answer exponent, brought back to the destination bias.
     final expFin = expR + roundCarry.zeroExtend(expW);
     final expDst = dual
-        ? mux(dstNarrow, expFin - Const(expOffset, width: expW), expFin)
+        ? mux<Logic>(dstNarrow, expFin - Const(expOffset, width: expW), expFin)
         : expFin;
     final overflow =
         ~expDst[expW - 1] &
         expDst.gte(
           dual
-              ? mux(
+              ? mux<Logic>(
                   dstNarrow,
                   Const((1 << eS) - 1, width: expW),
                   Const((1 << e) - 1, width: expW),
@@ -583,20 +610,20 @@ class IterativeFpArith extends Module {
 
     Logic packWide() => [
       sgn,
-      mux(hidden, expDst.slice(e - 1, 0), Const(0, width: e)),
-      mux(roundCarry, Const(0, width: m), rounded.slice(m - 1, 0)),
+      mux<Logic>(hidden, expDst.slice(e - 1, 0), Const(0, width: e)),
+      mux<Logic>(roundCarry, Const(0, width: m), rounded.slice(m - 1, 0)),
     ].swizzle();
     Logic packNarrow() => [
       Const(0, width: w - wS),
       sgn,
-      mux(hidden, expDst.slice(eS - 1, 0), Const(0, width: eS)),
-      mux(roundCarry, Const(0, width: mS), rounded.slice(mS - 1, 0)),
+      mux<Logic>(hidden, expDst.slice(eS - 1, 0), Const(0, width: eS)),
+      mux<Logic>(roundCarry, Const(0, width: mS), rounded.slice(mS - 1, 0)),
     ].swizzle();
     final overflowInfinity = fpOverflowToInfinity(roundingMode, sgn);
     Logic infWide() => [
       sgn,
-      mux(overflowInfinity, allOne, Const((1 << e) - 2, width: e)),
-      mux(
+      mux<Logic>(overflowInfinity, allOne, Const((1 << e) - 2, width: e)),
+      mux<Logic>(
         overflowInfinity,
         Const(0, width: m),
         Const((BigInt.one << m) - BigInt.one, width: m),
@@ -605,24 +632,24 @@ class IterativeFpArith extends Module {
     Logic infNarrow() => [
       Const(0, width: w - wS),
       sgn,
-      mux(
+      mux<Logic>(
         overflowInfinity,
         Const((1 << eS) - 1, width: eS),
         Const((1 << eS) - 2, width: eS),
       ),
-      mux(
+      mux<Logic>(
         overflowInfinity,
         Const(0, width: mS),
         Const((BigInt.one << mS) - BigInt.one, width: mS),
       ),
     ].swizzle();
     final packed = dual
-        ? mux(
+        ? mux<Logic>(
             overflow,
-            mux(dstNarrow, infNarrow(), infWide()),
-            mux(dstNarrow, packNarrow(), packWide()),
+            mux<Logic>(dstNarrow, infNarrow(), infWide()),
+            mux<Logic>(dstNarrow, packNarrow(), packWide()),
           )
-        : mux(overflow, infWide(), packWide());
+        : mux<Logic>(overflow, infWide(), packWide());
 
     busy <= state.neq(st(sIdle));
     done <= state.eq(st(sDone));
@@ -636,7 +663,7 @@ class IterativeFpArith extends Module {
     );
     final cancelledSign = roundingMode.eq(Const(2, width: 3));
     final cancelledZero = dual
-        ? mux(
+        ? mux<Logic>(
             dstNarrow,
             [
               Const(0, width: w - wS),
@@ -685,7 +712,7 @@ class IterativeFpArith extends Module {
                 start,
                 then: [
                   curOp < opNew,
-                  sgn < mux(newIsAdd, signA, xorSign),
+                  sgn < mux<Logic>(newIsAdd, signA, xorSign),
                   effSub < (newIsAdd & (signA ^ signB)),
                   sigA < sigAload,
                   sigB < sigBload,
@@ -699,7 +726,7 @@ class IterativeFpArith extends Module {
                   fmaC < uc.sig,
                   fmaCExponent < uc.exp,
                   special < initialSpecial,
-                  specialHold < mux(selFma, fmaSpecialValue, specVal),
+                  specialHold < mux<Logic>(selFma, fmaSpecialValue, specVal),
                   If(
                     initialSpecial,
                     then: [state < sRound],
@@ -773,7 +800,7 @@ class IterativeFpArith extends Module {
                 selFma,
                 then: [
                   fmaProduct <
-                      mux(
+                      mux<Logic>(
                         prodHi,
                         prod,
                         [prod.slice(2 * n - 2, 0), Const(0)].swizzle(),
@@ -782,8 +809,8 @@ class IterativeFpArith extends Module {
                   state < sFmaNormC,
                 ],
                 orElse: [
-                  rw < mux(loadIsMul, mulR, divR),
-                  expR < mux(loadIsMul, mulExp, divExp),
+                  rw < mux<Logic>(loadIsMul, mulR, divR),
+                  expR < mux<Logic>(loadIsMul, mulExp, divExp),
                   state < sNorm,
                 ],
               ),
@@ -799,10 +826,10 @@ class IterativeFpArith extends Module {
               ),
             ]),
             CaseItem(st(sFmaSetup), [
-              fmaLarge < mux(productBigger, fmaPWide, fmaCWide),
+              fmaLarge < mux<Logic>(productBigger, fmaPWide, fmaCWide),
               fmaWork < fmaSmall,
               expR < fmaBigExponent,
-              sgn < mux(productBigger, fmaProductSign, uc.sign),
+              sgn < mux<Logic>(productBigger, fmaProductSign, uc.sign),
               effSub < (fmaProductSign ^ uc.sign),
               cnt < fmaCap.getRange(0, cntW),
               state < sFmaAlign,
@@ -815,7 +842,7 @@ class IterativeFpArith extends Module {
               ),
             ]),
             CaseItem(st(sFmaAdd), [
-              fmaWork < mux(effSub, fmaLarge - fmaWork, fmaLarge + fmaWork),
+              fmaWork < addSub(fmaLarge, fmaWork),
               state < sFmaNorm,
             ]),
             CaseItem(st(sFmaNorm), [
@@ -852,7 +879,7 @@ class IterativeFpArith extends Module {
                     normHit,
                     then: [
                       cnt <
-                          mux(
+                          mux<Logic>(
                             underflow,
                             downCap.getRange(0, cntW),
                             Const(0, width: cntW),
@@ -861,7 +888,7 @@ class IterativeFpArith extends Module {
                       // subnormal rounding can subsequently reach minNormal.
                       tinyAfterRounding <
                           underflow & ~(downAmt.eq(1) & roundCarry),
-                      expR < mux(underflow, expThresh, expR),
+                      expR < mux<Logic>(underflow, expThresh, expR),
                       state < sDenorm,
                     ],
                     orElse: [
@@ -891,8 +918,8 @@ class IterativeFpArith extends Module {
               ),
             ]),
             CaseItem(st(sRound), [
-              resReg < mux(special, specialHold, packed),
-              flagsReg < mux(special, specialFlags, roundedFlags),
+              resReg < mux<Logic>(special, specialHold, packed),
+              flagsReg < mux<Logic>(special, specialFlags, roundedFlags),
               state < sDone,
             ]),
             CaseItem(st(sDone), [

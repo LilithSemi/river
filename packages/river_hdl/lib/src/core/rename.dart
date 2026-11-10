@@ -152,13 +152,13 @@ class RegisterRenameTable extends Module {
     final slot1Renames = (c1 & readyW).named('slot1_renames');
     // Free registers consumed by speculative rename this cycle (0/1/2),
     // suppressed on flush. Matches the original slot-0-first priority.
-    final consumes = mux(
+    final consumes = mux<Logic>(
       flush,
       Const(0, width: 2),
       mux(
         slot0Renames,
-        mux(c1, Const(2, width: 2), Const(1, width: 2)),
-        mux(slot1Renames, Const(1, width: 2), Const(0, width: 2)),
+        mux<Logic>(c1, Const(2, width: 2), Const(1, width: 2)),
+        mux<Logic>(slot1Renames, Const(1, width: 2), Const(0, width: 2)),
       ),
     ).named('rename_consumes');
     // Committed reg-writers / freed registers this cycle (architectural, the

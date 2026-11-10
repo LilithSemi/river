@@ -83,7 +83,11 @@ class InstructionAligner extends Module {
       hw[0].zeroExtend(32),
       [hw[1], hw[0]].swizzle(),
     ).named('i0');
-    final s0 = mux(comp0, Const(1, width: 2), Const(2, width: 2)).named('s0');
+    final s0 = mux<Logic>(
+      comp0,
+      Const(1, width: 2),
+      Const(2, width: 2),
+    ).named('s0');
     // Fully present iff the first halfword is valid AND the window holds >= s0.
     final v0 = (hasHw0 & s0.zeroExtend(cntW).lte(validHalves)).named('v0');
 
@@ -95,7 +99,11 @@ class InstructionAligner extends Module {
     final hi1 = hwAt((base1 + 1).named('base1p1')).named('hi1');
     final comp1 = isComp(lo1).named('comp1');
     final i1 = mux(comp1, lo1.zeroExtend(32), [hi1, lo1].swizzle()).named('i1');
-    final s1 = mux(comp1, Const(1, width: 2), Const(2, width: 2)).named('s1');
+    final s1 = mux<Logic>(
+      comp1,
+      Const(1, width: 2),
+      Const(2, width: 2),
+    ).named('s1');
     // hasLo1 gates lane-1 decode the same way: comp1/s1 are only meaningful when
     // instr1's first halfword is inside the valid window (base1 < validHalves).
     // With lane 0 present and that guard, v1 stays a clean 0 when short.

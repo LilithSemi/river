@@ -56,17 +56,42 @@ class MicrocodeAlu extends Module {
     final xorR = a ^ b;
     final masked = a & ~b; // MicroOpAluFunct.masked (andn-style)
 
-    // 64-bit shifts (shamt masked to log2(XLEN)).
-    final shamt = b & Const(xlen - 1, width: xlen);
-    final sll = a << shamt;
-    final srl = a >>> shamt;
-    final sra = a >> shamt; // arithmetic
-
-    // 32-bit (W) shifts, sign-extended to XLEN.
-    final shamtW = b.slice(4, 0);
-    final sllw = (a << shamtW).slice(31, 0).signExtend(xlen);
-    final srlw = (a.slice(31, 0) >>> shamtW).signExtend(xlen);
-    final sraw = (a.slice(31, 0) >> shamtW).signExtend(xlen);
+    // One right barrel shifter handles both directions by reversing the bits
+    // for left shifts. Its extra top bit selects sign or zero fill. Word
+    // operations first discard the upper operand bits and mask shamt to five
+    // bits, then sign-extend the low word of the result.
+    final shiftLeft = f(MicroOpAluFunct.sll) | f(MicroOpAluFunct.sllw);
+    final shiftArithmetic = f(MicroOpAluFunct.sra) | f(MicroOpAluFunct.sraw);
+    final shiftWord =
+        f(MicroOpAluFunct.sllw) |
+        f(MicroOpAluFunct.srlw) |
+        f(MicroOpAluFunct.sraw);
+    final wordOperand = mux(
+      shiftArithmetic,
+      a.slice(31, 0).signExtend(xlen),
+      a.slice(31, 0).zeroExtend(xlen),
+    );
+    final shiftOperand = mux(shiftWord, wordOperand, a);
+    Logic reverseBits(Logic value) =>
+        [for (var i = 0; i < value.width; i++) value[i]].swizzle();
+    final shiftInput = mux(shiftLeft, reverseBits(shiftOperand), shiftOperand);
+    final shiftFill = shiftArithmetic & shiftOperand[xlen - 1];
+    final shamtWidth = (xlen - 1).bitLength;
+    final shamt = mux(
+      shiftWord,
+      b.slice(4, 0).zeroExtend(shamtWidth),
+      b.slice(shamtWidth - 1, 0),
+    );
+    final shifted = ([shiftFill, shiftInput].swizzle() >> shamt).slice(
+      xlen - 1,
+      0,
+    );
+    final directional = mux(shiftLeft, reverseBits(shifted), shifted);
+    final shiftResult = mux(
+      shiftWord,
+      directional.slice(31, 0).signExtend(xlen),
+      directional,
+    );
 
     // Compares (the raw bits are reused by min/max below).
     final sLtBit = bmSignedLt(a, b, xlen);
@@ -102,12 +127,12 @@ class MicrocodeAlu extends Module {
           item(MicroOpAluFunct.or, orR),
           item(MicroOpAluFunct.xor, xorR),
           item(MicroOpAluFunct.masked, masked),
-          item(MicroOpAluFunct.sll, sll),
-          item(MicroOpAluFunct.srl, srl),
-          item(MicroOpAluFunct.sra, sra),
-          item(MicroOpAluFunct.sllw, sllw),
-          item(MicroOpAluFunct.srlw, srlw),
-          item(MicroOpAluFunct.sraw, sraw),
+          item(MicroOpAluFunct.sll, shiftResult),
+          item(MicroOpAluFunct.srl, shiftResult),
+          item(MicroOpAluFunct.sra, shiftResult),
+          item(MicroOpAluFunct.sllw, shiftResult),
+          item(MicroOpAluFunct.srlw, shiftResult),
+          item(MicroOpAluFunct.sraw, shiftResult),
           item(MicroOpAluFunct.slt, slt),
           item(MicroOpAluFunct.sltu, sltu),
           item(MicroOpAluFunct.minOp, minR),

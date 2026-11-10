@@ -44,6 +44,8 @@ Future<void> coreTest(
   int? timerIrqPeriod,
   int timerIrqHigh = 6,
   int timerIrqStart = 40,
+  // Observe committed control pulses without changing the core interface.
+  void Function(RiverCore core, int cycle)? onCycle,
   // Memory behaviour. Null takes RIVER_MEM_* from the environment, and with no
   // RIVER_MEM_* set the harness keeps the instantaneous MemoryModel it always
   // had. See adversarial_memory.dart.
@@ -228,6 +230,7 @@ Future<void> coreTest(
       if (i == raiseTimerIrqAt) timerIrq!.inject(1);
       if (i == lowerTimerIrqAt) timerIrq!.inject(0);
     }
+    onCycle?.call(core, i);
     final pc = core.pipeline.nextPc.value;
     if (trace && pc.isValid) {
       final v = pc.toInt();

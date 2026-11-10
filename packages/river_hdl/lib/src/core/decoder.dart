@@ -1,6 +1,7 @@
 import 'package:rohd/rohd.dart';
 import 'package:harbor/harbor.dart' hide PrivilegeMode;
 import 'package:river/river.dart';
+
 import '../data_port.dart';
 import '../microcode_rom.dart';
 
@@ -19,6 +20,9 @@ abstract class InstructionDecoder extends Module {
   /// instruction, and decoded fields all describe the same instruction (fixes
   /// the PC/decode skew that mis-routes branches).
   Logic get pcOut => output('pc_out');
+
+  /// The raw instruction corresponding to [pcOut] and the decoded fields.
+  Logic get instructionOut => output('instr_out');
 
   Map<String, Logic> get fields => Map.fromEntries(
     fieldWidths.entries.map(
@@ -69,6 +73,7 @@ abstract class InstructionDecoder extends Module {
     addOutput('imm', width: mxlen.size);
     addOutput('counter', width: counterWidth);
     addOutput('pc_out', width: mxlen.size);
+    addOutput('instr_out', width: 32);
 
     for (final entry in fieldWidths.entries) {
       if (entry.key == 'imm') continue;
@@ -91,6 +96,7 @@ abstract class InstructionDecoder extends Module {
           done < 0,
           counter < 0,
           pcOut < 0,
+          instructionOut < 0,
           if (microcodeRead != null) ...[
             microcodeRead.en < 0,
             microcodeRead.addr < 0,
@@ -105,6 +111,7 @@ abstract class InstructionDecoder extends Module {
             then: [
               counter < (counter + 1),
               pcOut < pcIn,
+              instructionOut < input,
               ...decode(input),
               if (microcodeRead != null)
                 ...decodeMicrocode(input, microcodeRead),

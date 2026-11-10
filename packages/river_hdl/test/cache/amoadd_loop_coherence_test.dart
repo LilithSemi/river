@@ -20,7 +20,9 @@ import '../core_harness.dart';
 void main() {
   test(
     'amoadd.w.aqrl loop through the real D-cache never loses an increment',
-    timeout: Timeout(Duration(minutes: 6)),
+    // The 4 KiB cache model is expensive to simulate; bound architectural
+    // progress separately below while allowing the full 40-iteration run.
+    timeout: Timeout(Duration(minutes: 20)),
     () async {
       const n = 40;
       // amoadd.w.aqrl x6,x7,(x5): opcode 0x2f, f3=2, funct7=0x03 (amoadd aq=rl=1),
@@ -70,6 +72,7 @@ void main() {
         // final memory at 0x80001000 must be exactly N (no lost increments)
         memStates: {0x80001000: n},
         nextPc: 0x14,
+        maxCycles: 20000,
       );
     },
   );

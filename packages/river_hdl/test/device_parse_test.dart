@@ -1,7 +1,97 @@
+import 'package:harbor/harbor.dart';
 import 'package:river_hdl/river_hdl.dart';
 import 'package:test/test.dart';
 
 void main() {
+  group('Target.parse - optional Spartan-7 mapping cost', () {
+    test('parses an explicit positive LUT6 cost', () {
+      final target = Target.parse('spartan7:xc7s50:csga324:lut6cost=5');
+      expect(target, isA<FpgaTarget>());
+      expect((target as FpgaTarget).xilinxLut6Cost, 5);
+    });
+
+    test('keeps the three-component Spartan-7 default', () {
+      final target = Target.parse('spartan7:xc7s50:csga324') as FpgaTarget;
+      expect(target.xilinxLut6Cost, isNull);
+    });
+
+    test('rejects unknown, zero, negative, and nonnumeric options', () {
+      for (final spec in [
+        'spartan7:xc7s50:csga324:other=5',
+        'spartan7:xc7s50:csga324:lut6cost=0',
+        'spartan7:xc7s50:csga324:lut6cost=-1',
+        'spartan7:xc7s50:csga324:lut6cost=many',
+      ]) {
+        expect(() => Target.parse(spec), throwsA(isA<FormatException>()));
+      }
+    });
+
+    test('other FPGA vendors retain the three-component grammar', () {
+      for (final spec in [
+        'ecp5:lfe5u-25f:CSFBGA285:lut6cost=5',
+        'ice40:up5k:sg48:lut6cost=5',
+      ]) {
+        expect(() => Target.parse(spec), throwsA(isA<FormatException>()));
+      }
+    });
+  });
+
+  group('FpgaTarget Xilinx LUT mapping option', () {
+    test('forwards the optional LUT6 cost to Harbor Spartan-7', () {
+      const target = FpgaTarget(
+        vendor: 'spartan7',
+        device: 'xc7s50',
+        package: 'csga324',
+        xilinxLut6Cost: 3,
+      );
+      final harborTarget =
+          target.toHarborTarget(topCell: 'TopCell', frequency: 100000000)
+              as HarborFpgaTarget;
+      expect(harborTarget.xilinxLut6Cost, 3);
+      expect(
+        harborTarget.generateYosysTcl('TopCell'),
+        contains('setattr -mod -set abc9_lut 3 =LUT6'),
+      );
+    });
+
+    test('null leaves the standard Harbor mapping selected', () {
+      const target = FpgaTarget(
+        vendor: 'spartan7',
+        device: 'xc7s50',
+        package: 'csga324',
+      );
+      final harborTarget =
+          target.toHarborTarget(topCell: 'TopCell', frequency: 100000000)
+              as HarborFpgaTarget;
+      expect(harborTarget.xilinxLut6Cost, isNull);
+      expect(
+        harborTarget.generateYosysTcl('TopCell'),
+        contains('synth_xilinx -top TopCell -flatten\n'),
+      );
+    });
+
+    test('rejects non-positive costs and non-Spartan-7 targets', () {
+      expect(
+        () => FpgaTarget(
+          vendor: 'spartan7',
+          device: 'xc7s50',
+          package: 'csga324',
+          xilinxLut6Cost: 0,
+        ),
+        throwsA(isA<AssertionError>()),
+      );
+      expect(
+        () => FpgaTarget(
+          vendor: 'ecp5',
+          device: 'lfe5u-25f',
+          package: 'CSFBGA285',
+          xilinxLut6Cost: 3,
+        ),
+        throwsA(isA<AssertionError>()),
+      );
+    });
+  });
+
   group('Device.parse - legacy device forms', () {
     test('type:addr', () {
       final d = Device.parse('uart:0x10000000');
@@ -306,6 +396,31 @@ void main() {
       expect(config.fpgaPinMap['spi_mosi'], startsWith('L18'));
       expect(config.fpgaPinMap['spi_miso'], startsWith('M14'));
       expect(config.fpgaPinMap['spi_sck'], startsWith('N14'));
+    });
+
+    test('sdio cd-inverted reaches Harbor config and defaults off', () async {
+      Future<HarborSdioConfig?> sdioConfig(String options) async {
+        final config = RiverGenIpConfig(
+          name: 'sdio_cd_test',
+          cores: const ['rc1-n'],
+          clockFrequency: 48000000,
+          oscFrequencyOverride: 48000000,
+          devices: [
+            Device.parse('sram:0x80000000:4K'),
+            Device.parse('uart:0x10000000:ns16550a'),
+            Device.parse('sdio:0x10001000:dma=true,dmashared=true$options'),
+          ],
+        );
+        expect(config.devices.last.params?.dmaShared, isTrue);
+        final soc = await config.buildSoC();
+        return soc.peripherals.whereType<HarborSdioController>().single.config;
+      }
+
+      final inverted = await sdioConfig(',cd-inverted=true');
+      expect(inverted?.cardDetectActiveLow, isTrue);
+
+      final standard = await sdioConfig('');
+      expect(standard?.cardDetectActiveLow, isFalse);
     });
 
     test('spi dma=true adds a second fabric master + harbor,dma DT prop', () async {

@@ -160,17 +160,21 @@ class RiverPhysicalL1 extends Module {
     final dEn = dcache.memEn;
     final bypassEn = valid & bypass;
     final request = iEn | dEn | bypassEn;
-    final requestAddr = mux(
+    final requestAddr = mux<Logic>(
       iEn,
       icache?.memAddr ?? addr,
-      mux(dEn, dcache.memAddr, addr),
+      mux<Logic>(dEn, dcache.memAddr, addr),
     );
-    final requestWrite = mux(iEn, Const(0), mux(dEn, dcache.memWe, write));
-    final requestData = mux(dEn, dcache.memWdata, data);
-    final requestSize = mux(
+    final requestWrite = mux<Logic>(
+      iEn,
+      Const(0),
+      mux<Logic>(dEn, dcache.memWe, write),
+    );
+    final requestData = mux<Logic>(dEn, dcache.memWdata, data);
+    final requestSize = mux<Logic>(
       iEn,
       Const(laneBits, width: 3),
-      mux(dEn, dcache.memSize, size),
+      mux<Logic>(dEn, dcache.memSize, size),
     );
     Sequential(clk, [
       If(
@@ -207,10 +211,10 @@ class RiverPhysicalL1 extends Module {
                   busData < requestData,
                   busSize < requestSize,
                   owner <
-                      mux(
+                      mux<Logic>(
                         iEn,
                         Const(1, width: 2),
-                        mux(dEn, Const(2, width: 2), Const(0, width: 2)),
+                        mux<Logic>(dEn, Const(2, width: 2), Const(0, width: 2)),
                       ),
                 ],
               ),
@@ -225,19 +229,29 @@ class RiverPhysicalL1 extends Module {
     final dErr = dcache.respFault;
     final bypassDone = done & owner.eq(0);
     addOutput('response_ack') <=
-        valid & mux(selectI, iOk, mux(selectD, dOk, bypassDone & success));
+        valid &
+            mux<Logic>(
+              selectI,
+              iOk,
+              mux<Logic>(selectD, dOk, bypassDone & success),
+            );
     addOutput('response_error') <=
-        valid & mux(selectI, iErr, mux(selectD, dErr, bypassDone & ~success));
+        valid &
+            mux<Logic>(
+              selectI,
+              iErr,
+              mux<Logic>(selectD, dErr, bypassDone & ~success),
+            );
     // The upstream MMU still performs its existing lane extraction.
     final laneShift = [
       addr.getRange(0, laneBits),
       Const(0, width: 3),
     ].swizzle();
     addOutput('response_data', width: xlen) <=
-        mux(
+        mux<Logic>(
           selectI,
           icache?.respData ?? result,
-          mux(selectD, dcache.respData << laneShift, result),
+          mux<Logic>(selectD, dcache.respData << laneShift, result),
         );
     addOutput('cyc') <= active;
     addOutput('we') <= busWrite;
@@ -247,13 +261,13 @@ class RiverPhysicalL1 extends Module {
         busData <<
             [busAddr.getRange(0, laneBits), Const(0, width: 3)].swizzle();
     final lanes = xlen ~/ 8;
-    final mask = mux(
+    final mask = mux<Logic>(
       busSize.eq(0),
       Const(1, width: lanes),
-      mux(
+      mux<Logic>(
         busSize.eq(1),
         Const(3, width: lanes),
-        mux(
+        mux<Logic>(
           busSize.eq(2),
           Const(15, width: lanes),
           Const((1 << lanes) - 1, width: lanes),

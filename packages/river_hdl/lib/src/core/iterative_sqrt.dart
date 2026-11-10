@@ -117,21 +117,21 @@ class IterativeFpSqrt extends Module {
     final narrowMax = narrowExp.eq(Const((1 << eN) - 1, width: eN));
 
     final sign = dual
-        ? mux(narrow, operand[wN - 1], operand[w - 1])
+        ? mux<Logic>(narrow, operand[wN - 1], operand[w - 1])
         : operand[w - 1];
-    final exp0 = dual ? mux(narrow, narrowExp0, wideExp0) : wideExp0;
-    final man0 = dual ? mux(narrow, narrowMan0, wideMan0) : wideMan0;
-    final expAll1 = dual ? mux(narrow, narrowMax, wideMax) : wideMax;
+    final exp0 = dual ? mux<Logic>(narrow, narrowExp0, wideExp0) : wideExp0;
+    final man0 = dual ? mux<Logic>(narrow, narrowMan0, wideMan0) : wideMan0;
+    final expAll1 = dual ? mux<Logic>(narrow, narrowMax, wideMax) : wideMax;
     // The significand, and the unbiased exponent a normal operand carries.
     final sigLoad = dual
-        ? mux(
+        ? mux<Logic>(
             narrow,
             [~exp0, narrowMan, Const(0, width: m - mN)].swizzle(),
             [~exp0, wideMan].swizzle(),
           )
         : [~exp0, wideMan].swizzle();
     final expNormal = dual
-        ? mux(
+        ? mux<Logic>(
             narrow,
             narrowExp.zeroExtend(expW) -
                 Const((1 << (eN - 1)) - 1, width: expW),
@@ -140,7 +140,7 @@ class IterativeFpSqrt extends Module {
         : wideExp.zeroExtend(expW) - Const(bias, width: expW);
     // The smallest normal unbiased exponent, which a subnormal starts from.
     final expSub = dual
-        ? mux(
+        ? mux<Logic>(
             narrow,
             Const((1 - ((1 << (eN - 1)) - 1)) & ((1 << expW) - 1), width: expW),
             Const((1 - bias) & ((1 << expW) - 1), width: expW),
@@ -151,7 +151,7 @@ class IterativeFpSqrt extends Module {
     final isZero = exp0 & man0;
     final isSub = exp0 & ~man0;
     final quiet = dual
-        ? mux(narrow, narrowMan[mN - 1], wideMan[m - 1])
+        ? mux<Logic>(narrow, narrowMan[mN - 1], wideMan[m - 1])
         : wideMan[m - 1];
     final invalid = (isNaN & ~quiet) | (sign & ~isZero & ~isNaN);
     final isSpecial = isNaN | isInf | isZero | sign;
@@ -164,17 +164,21 @@ class IterativeFpSqrt extends Module {
     final resSign = ~resNaN & sign;
     final specWide = [
       resSign,
-      mux(resNaN | resInf, Const((1 << e) - 1, width: e), Const(0, width: e)),
+      mux<Logic>(
+        resNaN | resInf,
+        Const((1 << e) - 1, width: e),
+        Const(0, width: e),
+      ),
       resNaN,
       Const(0, width: m - 1),
     ].swizzle();
     final specialVal = dual
-        ? mux(
+        ? mux<Logic>(
             narrow,
             [
               Const(0, width: w - wN),
               resSign,
-              mux(
+              mux<Logic>(
                 resNaN | resInf,
                 Const((1 << eN) - 1, width: eN),
                 Const(0, width: eN),
@@ -215,7 +219,7 @@ class IterativeFpSqrt extends Module {
       Const(1, width: 2),
     ].swizzle();
     final fits = remNext.gte(trial);
-    final remStep = mux(fits, remNext - trial, remNext);
+    final remStep = mux<Logic>(fits, remNext - trial, remNext);
     final rootStep = [root.slice(n - 2, 0), fits].swizzle();
 
     // Rounding. The remainder passes the halfway point exactly when it is
@@ -238,7 +242,7 @@ class IterativeFpSqrt extends Module {
     final computedWide = [
       Const(0),
       expBiased.slice(e - 1, 0),
-      mux(carry, Const(0, width: m), rounded.slice(m - 1, 0)),
+      mux<Logic>(carry, Const(0, width: m), rounded.slice(m - 1, 0)),
     ].swizzle();
 
     // Narrow rounding, taken once at the narrow position. The bits of the true
@@ -263,13 +267,13 @@ class IterativeFpSqrt extends Module {
           expHalf +
           Const(bias - expOffset, width: expW) +
           carryN.zeroExtend(expW);
-      computed = mux(
+      computed = mux<Logic>(
         narrowOut,
         [
           Const(0, width: w - wN),
           Const(0),
           expN.slice(eN - 1, 0),
-          mux(carryN, Const(0, width: mN), roundedN.slice(mN - 1, 0)),
+          mux<Logic>(carryN, Const(0, width: mN), roundedN.slice(mN - 1, 0)),
         ].swizzle(),
         computedWide,
       );
@@ -279,12 +283,16 @@ class IterativeFpSqrt extends Module {
 
     busy <= state.neq(Const(sIdle, width: 2));
     done <= state.eq(Const(sDone, width: 2));
-    result <= mux(special, specialHold, computed);
+    result <= mux<Logic>(special, specialHold, computed);
     final inexact = dual
-        ? mux(narrowOut, root.slice(lowN - 1, 0).or() | rem.or(), rem.or())
+        ? mux<Logic>(
+            narrowOut,
+            root.slice(lowN - 1, 0).or() | rem.or(),
+            rem.or(),
+          )
         : rem.or();
     flags <=
-        mux(
+        mux<Logic>(
           special,
           fpExceptionFlags(invalid: invalidHold),
           fpExceptionFlags(inexact: inexact),
@@ -292,7 +300,7 @@ class IterativeFpSqrt extends Module {
 
     // Entry into the run phase: X is the significand, doubled when the working
     // exponent is odd, and the radicand is X shifted up by the mantissa width.
-    final radLoad = mux(
+    final radLoad = mux<Logic>(
       expA[0],
       sig.zeroExtend(radW) << (m + 1),
       sig.zeroExtend(radW) << m,
@@ -332,7 +340,7 @@ class IterativeFpSqrt extends Module {
                   // A subnormal carries no hidden bit and needs normalising;
                   // its exponent starts at the smallest normal one.
                   sig < sigLoad,
-                  expA < mux(isSub, expSub, expNormal),
+                  expA < mux<Logic>(isSub, expSub, expNormal),
                   If(isSpecial, then: [state < sDone], orElse: [state < sNorm]),
                 ],
               ),

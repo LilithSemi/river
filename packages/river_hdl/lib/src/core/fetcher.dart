@@ -161,7 +161,7 @@ class FetchUnit extends Module {
     Logic selByOff(Logic off, List<Logic> items) {
       var r = items[0];
       for (var i = 1; i < items.length; i++) {
-        r = mux(off.eq(i), items[i], r);
+        r = mux<Logic>(off.eq(i), items[i], r);
       }
       return r;
     }
@@ -182,7 +182,7 @@ class FetchUnit extends Module {
       halves[lastOff],
     ]).named('hiSameWord');
     final straddle = (~isComp & hwOff.eq(lastOff)).named('straddle');
-    final hiHalf = mux(
+    final hiHalf = mux<Logic>(
       straddle,
       secondData.slice(15, 0),
       hiSameWord,
@@ -192,7 +192,11 @@ class FetchUnit extends Module {
     // unit is a plain 32-bit fetch, none of the compressed logic above is used.
     final instrResult =
         (hasCompressed
-                ? mux(isComp, loHalf.zeroExtend(32), [hiHalf, loHalf].swizzle())
+                ? mux<Logic>(
+                    isComp,
+                    loHalf.zeroExtend(32),
+                    [hiHalf, loHalf].swizzle(),
+                  )
                 : [hiSameWord, loHalf].swizzle())
             .named('instrResult');
 
@@ -207,7 +211,7 @@ class FetchUnit extends Module {
     // Size of the delivered instruction, for speculative self-sequencing.
     final instrSizeBytes =
         (hasCompressed
-                ? mux(
+                ? mux<Logic>(
                     isComp,
                     Const(2, width: pc.width),
                     Const(4, width: pc.width),
@@ -406,8 +410,9 @@ class FetchUnit extends Module {
               // (decode_valid stays low), so exec never runs and the fetch_fault
               // override never fires. A NOP decodes cleanly, exec runs, and the
               // held fetch_fault turns it into an instruction page fault.
-              result < mux(faulted, Const(0x13, width: 32), instrResult),
-              if (hasCompressed) compressed < mux(faulted, Const(0), isComp),
+              result < mux<Logic>(faulted, Const(0x13, width: 32), instrResult),
+              if (hasCompressed)
+                compressed < mux<Logic>(faulted, Const(0), isComp),
             ]),
             // Disabled: drop transient state. `faulted` is per-instruction
             // transient state too: the pipeline squashes the fetcher (~enable)

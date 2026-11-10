@@ -138,8 +138,8 @@ class FetchReadInterface extends Interface<FetchReadGroup> {
 /// Creates a rohd_hcl [hcl.DataPortInterface] that shares the en, addr, and
 /// data signals. The done and valid signals are driven to constant 1 when
 /// the enable is active.
-hcl.DataPortInterface wrapForRegisterFile(DataPortInterface dpi) {
-  final hclDpi = hcl.DataPortInterface(dpi.dataWidth, dpi.addrWidth);
+hcl.DataPortInterface<Logic> wrapForRegisterFile(DataPortInterface dpi) {
+  final hclDpi = hcl.DataPortInterface<Logic>(dpi.dataWidth, dpi.addrWidth);
   hclDpi.en <= dpi.en;
   hclDpi.addr <= dpi.addr;
   // For read ports, data flows from RegisterFile to our port
@@ -155,12 +155,12 @@ hcl.DataPortInterface wrapForRegisterFile(DataPortInterface dpi) {
 /// from the rohd_hcl port is connected back to [dpi.data].
 /// With [readLatency] > 0, done/valid are delayed to match the
 /// MemoryModel's pipeline latency.
-hcl.DataPortInterface wrapReadForRegisterFile(
+hcl.DataPortInterface<Logic> wrapReadForRegisterFile(
   DataPortInterface dpi, {
   Logic? clk,
   int readLatency = 0,
 }) {
-  final hclDpi = hcl.DataPortInterface(dpi.dataWidth, dpi.addrWidth);
+  final hclDpi = hcl.DataPortInterface<Logic>(dpi.dataWidth, dpi.addrWidth);
   hclDpi.en <= dpi.en;
   hclDpi.addr <= dpi.addr;
   dpi.data <= hclDpi.data;
@@ -193,8 +193,8 @@ hcl.DataPortInterface wrapReadForRegisterFile(
 ///
 /// The en, addr, and data signals are driven from [dpi].
 /// done and valid on [dpi] are driven to 1 when en is active.
-hcl.DataPortInterface wrapWriteForRegisterFile(DataPortInterface dpi) {
-  final hclDpi = hcl.DataPortInterface(dpi.dataWidth, dpi.addrWidth);
+hcl.DataPortInterface<Logic> wrapWriteForRegisterFile(DataPortInterface dpi) {
+  final hclDpi = hcl.DataPortInterface<Logic>(dpi.dataWidth, dpi.addrWidth);
   hclDpi.en <= dpi.en;
   hclDpi.addr <= dpi.addr;
   hclDpi.data <= dpi.data;

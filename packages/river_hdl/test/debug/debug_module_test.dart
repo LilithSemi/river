@@ -122,7 +122,7 @@ void main() {
     late JtagHost host;
     late Map<int, int> mem;
 
-    Future<void> boot({Logic? hartHalted}) async {
+    Future<void> boot({Logic? hartHalted, int xlen = 64}) async {
       await Simulator.reset();
       clk = SimpleClockGenerator(10).clk;
       reset = Logic(name: 'reset');
@@ -130,7 +130,7 @@ void main() {
       tms = Logic(name: 'tms');
       tdi = Logic(name: 'tdi');
       trstN = Logic(name: 'trst_n');
-      sbaRdata = Logic(name: 'sba_rdata', width: 64);
+      sbaRdata = Logic(name: 'sba_rdata', width: xlen);
       sbaAck = Logic(name: 'sba_ack');
       mem = {};
       dut = RiverDebugModule(
@@ -143,7 +143,7 @@ void main() {
         hartHalted: hartHalted,
         sbaRdata: sbaRdata,
         sbaAck: sbaAck,
-        xlen: 64,
+        xlen: xlen,
         idcode: 0x10000001,
       );
       await dut.build();
@@ -216,6 +216,45 @@ void main() {
       await host.dmWrite(0x39, 0x40);
       await host.idle(4);
       expect(await host.dmRead(0x3c), 0xCAFEBABE);
+    });
+
+    test('64-bit SBA write combines sbdata1 and sbdata0', () async {
+      await boot();
+      await host.resetTap();
+      await host.scanIr(5, 0x11);
+      await host.dmWrite(0x10, 1);
+
+      const address = 0x48;
+      const high = 0x89ABCDEF;
+      const low = 0x01234567;
+      await host.dmWrite(0x38, 3 << 17); // sbaccess=64-bit
+      await host.dmWrite(0x39, address);
+      await host.dmWrite(0x3d, high); // stage upper word first
+      await host.dmWrite(0x3c, low); // sbdata0 starts the bus write
+      await host.idle(4);
+
+      expect(
+        mem[address],
+        (high << 32) | low,
+        reason: 'SBA must pass sbdata1:sbdata0 as the 64-bit write payload',
+      );
+
+      // The 64-bit read path must fill both DMI data words from the bus reply.
+      await host.dmWrite(0x38, (3 << 17) | (1 << 20));
+      await host.dmWrite(0x39, address);
+      await host.idle(4);
+      expect(await host.dmRead(0x3c), low);
+      expect(await host.dmRead(0x3d), high);
+    });
+
+    test('RV32 does not advertise 64-bit SBA access', () async {
+      await boot(xlen: 32);
+      await host.resetTap();
+      await host.scanIr(5, 0x11);
+      await host.dmWrite(0x10, 1);
+
+      final sbcs = await host.dmRead(0x38);
+      expect(sbcs & 0x1f, 0x7, reason: 'RV32 supports only 8/16/32-bit SBA');
     });
   });
 }

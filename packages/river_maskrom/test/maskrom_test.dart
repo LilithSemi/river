@@ -117,7 +117,13 @@ void main() {
     });
 
     test('CAR mode locks cache and copies firmware', () async {
-      final coreConfig = RiverCoreConfigV1.micro(
+      // Synthetic cached configuration for CAR; RC1.mi has no cache.
+      final coreConfig = RiverCoreConfig(
+        mxlen: RiscVMxlen.rv32,
+        extensions: [rvC, rvZicsr, rvZifencei, rvM, rvA, rvPriv, rv32i],
+        type: RiverCoreType.general,
+        executionMode: ExecutionMode.inOrder,
+        issueWidth: IssueWidth.single,
         mmu: HarborMmuConfig(
           mxlen: RiscVMxlen.rv32,
           pagingModes: const [RiscVPagingMode.bare],

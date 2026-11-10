@@ -315,7 +315,7 @@ class RiverDebugModule extends Module {
         (sbAutoincr.zeroExtend(32) << 16) |
         (sbReadOnAddr.zeroExtend(32) << 20) |
         (sbReadOnData.zeroExtend(32) << 15) |
-        Const(0xF, width: 32); // sbaccess 8/16/32/64 supported
+        Const(xlen == 64 ? 0xF : 0x7, width: 32); // 8/16/32, plus 64 on RV64
 
     // DMI read value selected by the address shifted into dr.
     final dmiReadAddr = directDmi ? dmiAddress! : dr.getRange(34, 41);
@@ -676,7 +676,10 @@ class RiverDebugModule extends Module {
                               sbdata0 < scanData,
                               sbStart < Const(1),
                               sbStartWe < Const(1),
-                              sbStartWdata < scanData.zeroExtend(xlen),
+                              sbStartWdata <
+                                  (xlen == 64
+                                      ? [sbdata1, scanData].swizzle()
+                                      : scanData.zeroExtend(xlen)),
                             ]),
                             CaseItem(Const(0x3d, width: 7), [
                               sbdata1 < scanData,
