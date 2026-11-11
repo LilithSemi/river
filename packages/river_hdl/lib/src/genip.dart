@@ -1181,7 +1181,7 @@ class RiverGenIpConfig {
     'rc1-n': RiverCoreConfigV1.nano,
     'rc1-mi': RiverCoreConfigV1.micro,
     'rc1-s': RiverCoreConfigV1.small,
-    'rc1-m': RiverCoreConfigV1.macro,
+    'rc1-ma': RiverCoreConfigV1.macro,
     // River Core V1 Full: the full ISA with the F/D FPU. This is the core the
     // Delta SoC family carries, so a stock rv64gc/lp64d NixOS runs.
     'rc1-f': RiverCoreConfigV1.full,

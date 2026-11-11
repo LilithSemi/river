@@ -14,7 +14,7 @@ Future<void> main(List<String> arguments) async {
       abbr: 'c',
       help: 'Core model',
       defaultsTo: ['rc1-mi'],
-      allowed: ['rc1-n', 'rc1-mi', 'rc1-s', 'rc1-m'],
+      allowed: ['rc1-n', 'rc1-mi', 'rc1-s', 'rc1-ma'],
     )
     ..addMultiOption(
       'memory',
@@ -94,7 +94,7 @@ Future<void> main(List<String> arguments) async {
     'rc1-n': RiverCoreConfigV1.nano,
     'rc1-mi': RiverCoreConfigV1.micro,
     'rc1-s': RiverCoreConfigV1.small,
-    'rc1-m': RiverCoreConfigV1.macro,
+    'rc1-ma': RiverCoreConfigV1.macro,
   };
 
   // Parse memory regions: name:addr:size:type

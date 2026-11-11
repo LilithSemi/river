@@ -53,10 +53,10 @@ lib.extendMkDerivation {
         "rc1-n"
         "rc1-mi"
         "rc1-s"
-        "rc1-m"
+        "rc1-ma"
         "rc1-f"
       ]
-    ) cores) "river-ip: cores must each be one of [rc1-n, rc1-mi, rc1-s, rc1-m, rc1-f]";
+    ) cores) "river-ip: cores must each be one of [rc1-n, rc1-mi, rc1-s, rc1-ma, rc1-f]";
     assert lib.assertMsg (builtins.elem interconnect [
       "wishbone"
       "axi"

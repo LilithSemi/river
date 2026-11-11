@@ -19,7 +19,7 @@ Future<void> main(List<String> arguments) async {
       abbr: 'c',
       help: 'Core model',
       defaultsTo: ['rc1-mi'],
-      allowed: ['rc1-n', 'rc1-mi', 'rc1-s', 'rc1-m', 'rc1-f'],
+      allowed: ['rc1-n', 'rc1-mi', 'rc1-s', 'rc1-ma', 'rc1-f'],
     )
     ..addOption(
       'interconnect',
