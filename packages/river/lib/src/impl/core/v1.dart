@@ -170,6 +170,14 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
            rvZbs,
          ],
          type: RiverCoreType.general,
+         // This tier is meant to be microcoded like [full], differing only by
+         // being superscalar and out of order. It is not yet: adding
+         // `microcodeMode: MicrocodeMode.full` here elaborates but decodes
+         // wrong, and cjalr_link_test's rc1-ma case returns a link register of
+         // 0 instead of 153. pipeline.dart also consumes the exec ROM port
+         // only under `if (!useOoO)`, so out-of-order issue has no microcoded
+         // execution path at all. Both need building before this tier can
+         // carry the ROM.
          executionMode: ExecutionMode.outOfOrder,
          speculativeFetch: true,
          branchPredictor: BranchPredictor.btfn,

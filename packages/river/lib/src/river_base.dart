@@ -360,6 +360,19 @@ class RiverCoreConfig {
     if (issueWidth == IssueWidth.dual && !speculativeFetch) {
       throw ArgumentError('issueWidth=dual requires speculativeFetch=true.');
     }
+    // Dual dispatch cannot run a ROM-scanning decoder yet. Lane 1 is always a
+    // static decoder, so a microcoded lane 0 takes many cycles per instruction
+    // against lane 1's one, the lanes lose step, and the core decodes wrong
+    // rather than failing: cjalr_link_test's rc1-ma case returns a link
+    // register of 0 instead of 153. Lane 1 needs its own decode ROM port, or
+    // the mixed-decoder path (plumbed as useMixedDecoders, never implemented).
+    if (issueWidth == IssueWidth.dual &&
+        microcodeMode.onDecoder != MicrocodePipelineMode.none) {
+      throw ArgumentError(
+        'issueWidth=dual cannot use a microcoded decoder yet '
+        '(got microcodeMode=$microcodeMode).',
+      );
+    }
     // Branch prediction redirects the fetch stream speculatively, which only the
     // speculative OoO front-end supports.
     if (branchPredictor != BranchPredictor.none && !speculativeFetch) {
