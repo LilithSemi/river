@@ -55,6 +55,7 @@ Future<Map<String, int>> runAmoIrq({
   );
 
   const handlerPc = 0x200;
+  const loopPc = 0x14;
   const parkPc = 0x20;
   const counterAddr = 0x80001000;
 
@@ -207,23 +208,44 @@ Future<Map<String, int>> runAmoIrq({
   // lands at many different points of the AMO read-modify-write window. The
   // handler is one mret and cannot clear MTIP itself, so the testbench lowers
   // the line as soon as the handler is reached.
+  //
+  // The gap must exceed one loop iteration, or a raise keeps landing in the
+  // same amoadd and the loop makes no progress. The gap comes from a timed
+  // iteration rather than a cycle count, because the cost of a microcode step
+  // moves with the core: a gap that held one iteration before microcode
+  // prefetch holds about four after, and too few raises then reach the
+  // read-modify-write window to prove anything.
   var irqHigh = false;
   var taken = 0;
-  var nextRaise = 40;
+  var nextRaise = -1;
   var gapIndex = 0;
   var reachedPark = false;
+  var atLoop = false;
+  var loopEntry = -1;
+  var iterLen = 0;
 
   for (var i = 0; i < maxCycles; i++) {
     await clk.nextPosedge;
 
-    if (!irqHigh && i >= nextRaise) {
-      timerIrq.inject(1);
-      irqHigh = true;
-    }
-
     final pc = core.pipeline.nextPc.value;
     if (!pc.isValid) continue;
     final p = pc.toInt();
+
+    // Time the first iteration undisturbed, then start raising.
+    final onLoop = p == loopPc;
+    if (onLoop && !atLoop) {
+      if (loopEntry >= 0 && iterLen == 0) {
+        iterLen = i - loopEntry;
+        nextRaise = i;
+      }
+      loopEntry = i;
+    }
+    atLoop = onLoop;
+
+    if (!irqHigh && nextRaise >= 0 && i >= nextRaise) {
+      timerIrq.inject(1);
+      irqHigh = true;
+    }
 
     if (irqHigh && p == handlerPc) {
       timerIrq.inject(0);
@@ -232,12 +254,7 @@ Future<Map<String, int>> runAmoIrq({
       // A drifting gap (coprime steps) walks the raise point across the whole
       // AMO window instead of locking onto one alignment.
       gapIndex++;
-      // The gap MUST exceed one amoadd iteration or the loop never advances:
-      // microcode decode is slow here, so an iteration is hundreds of cycles
-      // and a short gap re-interrupts the same AMO forever. A drifting gap in
-      // the 400 to 800 range leaves room for progress and still walks the raise
-      // point across the read-modify-write window.
-      nextRaise = i + 400 + (gapIndex * 53) % 400;
+      nextRaise = i + iterLen + (gapIndex * 53) % iterLen;
     }
 
     if (p == parkPc) {
@@ -279,7 +296,7 @@ void main() {
       '(memLatency=$memLatency)',
       timeout: Timeout(Duration(minutes: 15)),
       () async {
-        const n = 8;
+        const n = 16;
         final r = await runAmoIrq(n: n, memLatency: memLatency);
 
         expect(r['reachedPark'], 1, reason: 'core did not reach the park PC');
