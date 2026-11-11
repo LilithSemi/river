@@ -368,6 +368,12 @@ abstract class ExecutionUnit extends Module {
   bool get hasZvfh => microcode.isa.extensions.any((e) => e.name == 'Zvfh');
   final List<String> staticInstructions;
 
+  /// Read the exec microcode ROM a step ahead of the sequencer: the address is
+  /// driven combinationally one row past [mopStep], so the row a step needs has
+  /// already been fetched when that step runs. Without it a step costs three
+  /// cycles (enable low, wait for the row, work) instead of one.
+  final bool microcodePrefetch;
+
   late final Logic clk;
   late final Logic currentSp;
   late final Logic currentPc;
@@ -677,6 +683,7 @@ abstract class ExecutionUnit extends Module {
     DataPortInterface? fpRs2Port,
     DataPortInterface? fpRdPort,
     int counterWidth = 32,
+    this.microcodePrefetch = false,
     this.staticInstructions = const [],
     super.name = 'river_execution_unit',
   }) {
@@ -1039,6 +1046,50 @@ abstract class ExecutionUnit extends Module {
         .fold(0, (a, b) => a > b ? a : b);
 
     final mopStep = Logic(name: 'mopStep', width: maxLen.bitLength);
+
+    // Prefetch reads the exec ROM a row ahead, so the sequencer finds the next
+    // micro-op row waiting instead of raising a fresh request and waiting out
+    // the handshake. That needs the port enable held high and the address
+    // driven combinationally, which the sequencer cannot do from inside its
+    // Sequential, so it drives a shadow port whose enable and address go
+    // nowhere while its row and handshake come from the real ROM.
+    var romPort = microcodeRead;
+    if (microcodeRead != null && microcodePrefetch) {
+      final rom = microcodeRead;
+      final aw = rom.addrWidth;
+      final wantAddr = (instrIndex.zeroExtend(aw) + mopStep.zeroExtend(aw))
+          .named('mopWantAddr');
+      final addrQ = Logic(name: 'mopAddrQ', width: aw);
+      final rowAddr = Logic(name: 'mopRowAddr', width: aw);
+      final rowReg = Logic(name: 'mopRowReg', width: rom.dataWidth);
+      final rowHeld = Logic(name: 'mopRowHeld');
+      final romPrimed = Logic(name: 'mopRomPrimed');
+      // The row on the bus belongs to the address held last cycle, so it fits
+      // the current step only when that address is the one the step wants.
+      final rowFresh = (romPrimed & addrQ.eq(wantAddr)).named('mopRowFresh');
+      final rowOk = (rowFresh | (rowHeld & rowAddr.eq(wantAddr)))
+          .named('mopRowOk');
+      Sequential(clk, reset: reset, [
+        romPrimed < 1,
+        addrQ < rom.addr,
+        rowHeld < rowHeld,
+        rowAddr < rowAddr,
+        rowReg < rowReg,
+        If(
+          rowFresh,
+          then: [rowHeld < 1, rowAddr < addrQ, rowReg < rom.data],
+        ),
+      ]);
+      rom.en <= Const(1);
+      // Move to the next row as soon as this step holds its own, so a step
+      // that stalls for several cycles still finds the next row waiting.
+      rom.addr <= wantAddr + rowOk.zeroExtend(aw);
+      final shadow = rom.clone();
+      shadow.data <= mux(rowFresh, rom.data, rowReg);
+      shadow.done <= rowOk;
+      shadow.valid <= rowOk;
+      romPort = shadow;
+    }
     // An op with no datapath is illegal whatever the FP control state, so this
     // term is outside the _fpControlEnabled gate.
     final fpIllegal =
@@ -1501,9 +1552,9 @@ abstract class ExecutionUnit extends Module {
           memWrite.en < 0,
           memWrite.addr < 0,
           memWrite.data < 0,
-          if (microcodeRead != null) ...[
-            microcodeRead.en < 0,
-            microcodeRead.addr < 0,
+          if (romPort != null) ...[
+            romPort.en < 0,
+            romPort.addr < 0,
           ],
           if (this.csrRead != null) ...[
             this.csrRead!.en < 0,
@@ -1578,11 +1629,11 @@ abstract class ExecutionUnit extends Module {
                         ),
                       ),
                     ],
-                    orElse: microcodeRead != null
+                    orElse: romPort != null
                         ? cycleMicrocode(
                             instrIndex,
                             mopStep,
-                            microcodeRead,
+                            romPort,
                             alu: alu,
                             rs1: rs1,
                             rs2: rs2,
@@ -1647,9 +1698,9 @@ abstract class ExecutionUnit extends Module {
               memWrite.en < 0,
               memWrite.addr < 0,
               memWrite.data < 0,
-              if (microcodeRead != null) ...[
-                microcodeRead.en < 0,
-                microcodeRead.addr < 0,
+              if (romPort != null) ...[
+                romPort.en < 0,
+                romPort.addr < 0,
               ],
               if (this.csrRead != null) ...[
                 this.csrRead!.en < 0,
@@ -2011,6 +2062,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     super.fpRdPort,
     super.counterWidth,
     super.staticInstructions,
+    super.microcodePrefetch,
     super.name = 'river_dynamic_execution_unit',
   }) : super(microcodeRead: microcodeRead);
 

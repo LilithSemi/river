@@ -1800,6 +1800,7 @@ class RiverCore extends BridgeModule {
           config.microcodeMode.onDecoder == MicrocodePipelineMode.inParallel,
       useMixedExecution:
           config.microcodeMode.onExec == MicrocodePipelineMode.inParallel,
+      microcodePrefetch: config.microcodePrefetch,
       microcode: microcode,
       mxlen: config.mxlen,
       vlen: config.vlen,

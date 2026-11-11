@@ -88,6 +88,7 @@ class RiverPipeline extends Module {
     int loadQueueDepth = 8,
     bool useMixedDecoders = false,
     bool useMixedExecution = false,
+    bool microcodePrefetch = false,
     bool hasSupervisor = false,
     bool enableMisalignedLoads = false,
     bool exactMemoryReads = false,
@@ -682,6 +683,7 @@ class RiverPipeline extends Module {
               fpRs1Port: fpRs1Port,
               fpRs2Port: fpRs2Port,
               fpRdPort: fpRdPort,
+              microcodePrefetch: microcodePrefetch,
               counterWidth: counterWidth,
             )
           : StaticExecutionUnit(

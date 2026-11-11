@@ -130,6 +130,10 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          // FSM does not converge). Matches [small]'s microcode settings.
          microcodeMode: MicrocodeMode.full,
          microcodeDecodeLanes: 2,
+         // Read the next micro-op row while the current one executes. Each
+         // step otherwise costs three cycles (enable low, wait, work), which
+         // measures as 15 of the 31 cycles an addi takes.
+         microcodePrefetch: true,
          isolateOrdinaryFence: true,
        );
 

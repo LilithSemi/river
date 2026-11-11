@@ -217,6 +217,13 @@ class RiverCoreConfig {
   /// [microcodeMode] uses a standalone (ROM-scanning) decoder.
   final int microcodeDecodeLanes;
 
+  /// Read the exec microcode ROM a step ahead of the sequencer, so a micro-op
+  /// executes in the cycle its row arrives instead of waiting a fresh request
+  /// and handshake per step. Without it each step costs three cycles: one with
+  /// the ROM enable low, one waiting for the row, one doing the work. No effect
+  /// unless [microcodeMode] runs the exec unit from the ROM.
+  final bool microcodePrefetch;
+
   final ExecutionMode executionMode;
   final IssueWidth issueWidth;
 
@@ -316,6 +323,7 @@ class RiverCoreConfig {
     required this.mmu,
     this.microcodeMode = MicrocodeMode.none,
     this.microcodeDecodeLanes = 1,
+    this.microcodePrefetch = false,
     this.executionMode = ExecutionMode.inOrder,
     this.issueWidth = IssueWidth.single,
     IssueWidth? commitWidth,
