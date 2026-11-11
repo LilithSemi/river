@@ -214,6 +214,28 @@ String relayProgram({required bool clearStip}) => _encode({
   0x210: 0x10200073, // sret
 });
 
+/// The sequence Linux actually runs on every tick: its handler masks sie.STIE
+/// and leaves STIP pending, relying on the mask to stop re-entry, then calls
+/// set_timer later to clear and re-arm. If the mask does not take, the handler
+/// is re-entered the instant it returns and never reaches set_timer.
+String maskStieProgram() => _encode({
+  0x00: 0x00000013, // nop (warmup)
+  0x04: 0x00000013, // nop
+  0x08: 0x30329073, // csrw mideleg, x5
+  0x0c: 0x30431073, // csrw mie, x6       STIE
+  0x10: 0x10539073, // csrw stvec, x7
+  0x14: 0x30049073, // csrw mstatus, x9   MPP=S, SIE=1
+  0x18: 0x34151073, // csrw mepc, x10
+  0x1c: 0x34442073, // csrs mip, x8       set STIP
+  0x20: 0x30200073, // mret
+  0x100: 0x0000006f, // j 0x100           S-mode spin
+  0x200: 0x14202e73, // csrr x28, scause
+  0x204: 0x14102ef3, // csrr x29, sepc
+  0x208: 0x001f0f13, // addi x30, x30, 1  handler entry count
+  0x20c: 0x10443073, // csrc sie, x8      mask STIE, STIP stays pending
+  0x210: 0x10200073, // sret
+});
+
 /// Set and clear `mip.STIP` from M-mode with no interrupt enabled, reading the
 /// register back after each. This is the write path the SBI timer call uses.
 String mipClearProgram() => _encode({
@@ -295,6 +317,37 @@ void main() {
         reason:
             'handler ran ${result['entries']} times: clearing the pending bit '
             'did not stop the interrupt re-firing',
+      );
+    },
+  );
+
+  test(
+    'masking sie.STIE stops the interrupt re-firing with STIP still pending',
+    timeout: Timeout(Duration(minutes: 6)),
+    () async {
+      final result = await runCsrTest(
+        memString: maskStieProgram(),
+        initRegisters: relaySeeds,
+        handlerPc: 0x200,
+        smodePc: 0x100,
+        maxCycles: 2500,
+      );
+
+      expect(
+        result['entries'],
+        greaterThan(0),
+        reason: 'the handler never ran, so the mask is untested',
+      );
+      // This is what Linux does on every tick. If the mask does not take, the
+      // hart re-enters the handler forever and never reaches sbi_set_timer,
+      // which is the Delta storm: thousands of scause-5 traps a second while
+      // the firmware's set_timer counter shows only tens.
+      expect(
+        result['entries'],
+        1,
+        reason:
+            'handler ran ${result['entries']} times: masking sie.STIE did not '
+            'stop re-entry while STIP stayed pending',
       );
     },
   );
