@@ -148,14 +148,14 @@ in
     # retaining the hard-cell relationships established by the Xilinx packer.
     placer = "static";
     seed = 3;
-    # Bound search-box growth and hold present congestion pressure steady.
-    # This combination completed routing on the dense Delta V1 placement.
+    # Hold present congestion pressure steady. Escalation diverges on this
+    # design at every rate from 0.01 up. The search box stays unbounded, the
+    # tool default: a cap of 12 aborts the route under load and routes slower.
     routerSettings = {
       "router2/estimateWeight" = "1.0";
       "router2/histCongWeight" = "0.300000";
       "router2/initCurrCongWeight" = "5.000000";
       "router2/currCongWeightMult" = "0.000000";
-      "router2/bbExpandMax" = 12;
     };
     ip = river-hdl.mkSoC (
       delta-v1-base
