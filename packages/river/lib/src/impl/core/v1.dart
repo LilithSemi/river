@@ -117,6 +117,10 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
            // present, so they are a separate extension (see rvZcd).
            rvZcd,
            rvPriv,
+           // Supervisor timer compare. Without it every supervisor tick is an
+           // SBI call into firmware plus a relay trap back, which costs more
+           // than the tick period on this core and starves forward progress.
+           rvSstc,
            rv64i,
            rv32i,
          ],
