@@ -352,4 +352,63 @@ void main() {
     expect(r['x29'], 0, reason: 'the m-mode handler must not run');
     expect(r['x30'], -1, reason: 'stimecmp must read back what m-mode armed');
   });
+
+  // Delivery. The bit rising in mip is not the property Linux depends on: it
+  // needs the comparator alone to put the hart in its S-mode handler, with no
+  // software write to STIP and no relay from machine mode.
+  //
+  // More encodings:
+  //   addi x11, x0, 1         0x00100593
+  //   slli x11, x11, 63       0x03f59593
+  //   csrs menvcfg, x11       0x30a5a073
+  //   addi x12, x0, 2000      0x7d000613
+  //   csrw stimecmp, x12      0x14d61073
+  //   addi x5, x0, 32         0x02000293
+  //   csrw mideleg, x5        0x30329073
+  //   addi x6, x0, 32         0x02000313
+  //   csrw mie, x6            0x30431073
+  //   csrw stvec, x7          0x10539073
+  //   addi x9, x9, 2          0x00248493
+  //   csrr x28, scause        0x14202e73
+  //   andi x28, x28, 63       0x03fe7e13
+  //   csrr x30, scause        0x14202f73
+  //   srli x30, x30, 63       0x03ff5f13
+
+  test('the comparator alone delivers a supervisor timer interrupt', () async {
+    const parkPc = 0x214;
+    final r = await runSstc(
+      parkPc: parkPc,
+      words: {
+        0x00: 0x00100593,
+        0x04: 0x03f59593,
+        0x08: 0x30a5a073, // menvcfg.STCE = 1
+        0x0c: 0x7d000613,
+        0x10: 0x14d61073, // stimecmp = 2000, ahead of the counter for now
+        0x14: 0x02000293,
+        0x18: 0x30329073, // delegate the s timer
+        0x1c: 0x02000313,
+        0x20: 0x30431073, // mie.STIE
+        0x24: 0x20000393,
+        0x28: 0x10539073, // stvec = 0x200
+        0x2c: 0x00100493,
+        0x30: 0x00b49493,
+        0x34: 0x00248493, // x9 = MPP=S, SIE=1
+        0x38: 0x30049073,
+        0x3c: 0x10000513,
+        0x40: 0x34151073, // mepc = 0x100
+        0x44: 0x30200073, // mret
+        0x100: 0x0000006f, // s-mode spin, nothing here writes mip
+        0x200: 0x14202e73,
+        0x204: 0x03fe7e13, // x28 = scause cause code
+        0x208: 0x14202f73,
+        0x20c: 0x03ff5f13, // x30 = scause interrupt bit
+        0x210: 0x00100e93, // x29 = 1, handler entered
+        parkPc: 0x0000006f,
+      },
+    );
+    expect(r['reachedPark'], 1, reason: 'the s-mode handler never ran');
+    expect(r['x29'], 1, reason: 'the s-mode handler never ran');
+    expect(r['x30'], 1, reason: 'scause must mark an interrupt');
+    expect(r['x28'], 5, reason: 'scause must report the supervisor timer');
+  });
 }
