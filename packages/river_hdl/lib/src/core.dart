@@ -1220,6 +1220,7 @@ class RiverCore extends BridgeModule {
             hasUser: config.hasUser,
             hasHypervisor: config.hasHypervisor,
             hasStateen: config.hasStateen,
+            hasSstc: config.hasSstc,
             hasPaging: config.mmu.hasPaging,
             hasMxr: config.mmu.hasMakeExecutableReadable,
             hasSum: config.mmu.hasSupervisorUserMemory,

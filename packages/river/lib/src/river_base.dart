@@ -533,6 +533,12 @@ class RiverCoreConfig {
   /// which provides the mstateen/sstateen/hstateen CSRs.
   bool get hasStateen => extensions.any((e) => e.name == 'Smstateen');
 
+  /// Whether the supervisor timer-compare extension (Sstc) is configured, which
+  /// provides stimecmp and lets the supervisor arm its own timer. Without it
+  /// every supervisor tick costs a call into machine-mode firmware, which
+  /// relays the machine timer back as a supervisor interrupt.
+  bool get hasSstc => extensions.any((e) => e.name == 'Sstc');
+
   /// Whether the core carries CSR hardware. Derived from the ISA: the CSR
   /// file exists when Zicsr (or the privileged architecture, which implies
   /// it) is in the extension set, gated by the core type's capability. A

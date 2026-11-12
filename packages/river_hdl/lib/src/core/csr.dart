@@ -221,6 +221,12 @@ class RiscVCsrFile extends Module {
   final bool hasHypervisor;
   final bool hasStateen;
 
+  /// Sstc: the supervisor timer compare register stimecmp, with menvcfg.STCE
+  /// gating its use from S-mode. Without it the supervisor has no timer of its
+  /// own and every tick costs an SBI call into M-mode firmware and a relay
+  /// trap back.
+  final bool hasSstc;
+
   late final Logic clk;
   late final Logic reset;
   late final Logic mode;
@@ -315,6 +321,7 @@ class RiscVCsrFile extends Module {
     this.hasSum = false,
     this.hasHypervisor = false,
     this.hasStateen = false,
+    this.hasSstc = false,
     Logic? trapActive,
     Logic? trapTargetIsM,
     Logic? trapPc,
@@ -604,7 +611,10 @@ class RiscVCsrFile extends Module {
     // MTIP(7)<-timerPending, MSIP(3)<-swPending. Each is set from its line when
     // present; the other mip bits (the WARL S-bits, if any) pass through the
     // read-back value so a software write to them survives.
-    if (externalPending != null || timerPending != null || swPending != null) {
+    if (externalPending != null ||
+        timerPending != null ||
+        swPending != null ||
+        _sstcPending != null) {
       // Start from the RAW register, not the `mip` output: the output folds in
       // the PLIC SEIP line, and writing that back would make the wire
       // indistinguishable from software's own bit.
@@ -613,6 +623,16 @@ class RiscVCsrFile extends Module {
         mipNext = mipNext.withSet(11, externalPending);
       if (timerPending != null) mipNext = mipNext.withSet(7, timerPending);
       if (swPending != null) mipNext = mipNext.withSet(3, swPending);
+      // STIP(5) under Sstc. While STCE is set the bit belongs to the hardware
+      // and reads `time >= stimecmp`; while it is clear the bit stays whatever
+      // software put there, so M-mode firmware can keep relaying the machine
+      // timer on a core whose supervisor never enabled its own.
+      if (_sstcPending != null) {
+        mipNext = mipNext.withSet(
+          5,
+          mux<Logic>(_stce, _sstcPending!, _mipRaw[5]),
+        );
+      }
       mipBd.wrEn! <= Const(1);
       mipBd.wrData! <= mipNext;
     } else {
@@ -806,11 +826,31 @@ class RiscVCsrFile extends Module {
       // "feature absent" report - e.g. Linux's try_to_set_pmm reads PMM back as
       // 0 and gracefully concludes pointer masking is unavailable. An ABSENT
       // register would instead trap the access as illegal.
+      // With Sstc the register stops being wholly WARL-0: STCE (bit 63) must
+      // hold the value software writes, because firmware sets it and reads it
+      // back to decide whether it may leave the timer to the supervisor. Every
+      // other field stays masked to 0 in _maskWriteData.
       if (hasSupervisor)
         CsrInstanceConfig(
-          arch: WarLZeroCsr('menvcfg', mxlen.size),
+          arch: hasSstc
+              ? SimpleRwCsr('menvcfg', mxlen.size)
+              : WarLZeroCsr('menvcfg', mxlen.size),
           addr: CsrAddress.menvcfg.address,
           resetValue: 0,
+          width: mxlen.size,
+          isBackdoorWritable: false,
+        ),
+
+      // Sstc: the supervisor's own timer compare. While menvcfg.STCE is set the
+      // hardware raises STIP from `time >= stimecmp`, so the supervisor arms
+      // its next tick with one CSR write rather than an SBI call into M-mode
+      // firmware and a relay trap back. Resets to all-ones so no interrupt is
+      // pending before software arms it, matching the CLINT's mtimecmp.
+      if (hasSupervisor && hasSstc)
+        CsrInstanceConfig(
+          arch: SimpleRwCsr('stimecmp', mxlen.size),
+          addr: CsrAddress.stimecmp.address,
+          resetValue: -1,
           width: mxlen.size,
           isBackdoorWritable: false,
         ),
@@ -1279,6 +1319,48 @@ class RiscVCsrFile extends Module {
   late final int _sieSipMask;
   late final int _uieUipMask;
 
+  Logic? _stimecmpRawCache;
+  Logic get _stimecmpRaw => _stimecmpRawCache ??=
+      (Logic(name: 'stimecmpRawValue', width: mxlen.size)..gets(
+        _csrTop.getBackdoorPortsByAddr(0, CsrAddress.stimecmp.address).rdData!,
+      ));
+
+  // `time >= stimecmp`, the supervisor timer comparator. Null without Sstc or
+  // without a live time source, since the comparison then has nothing to count
+  // against.
+  Logic? _sstcPendingCache;
+  Logic? get _sstcPending {
+    if (!hasSupervisor || !hasSstc || _timeIn == null) return null;
+    final w = _timeIn!.width > mxlen.size ? _timeIn!.width : mxlen.size;
+    return _sstcPendingCache ??= _timeIn!
+        .zeroExtend(w)
+        .gte(_stimecmpRaw.zeroExtend(w))
+        .named('sstcPending');
+  }
+
+  // menvcfg.STCE. Set means the supervisor owns its timer through stimecmp.
+  Logic get _stce =>
+      !hasSstc || !hasSupervisor ? Const(0) : _menvcfgRaw[mxlen.size - 1];
+
+  Logic? _menvcfgRawCache;
+  Logic get _menvcfgRaw =>
+      _menvcfgRawCache ??= (Logic(name: 'menvcfgRawValue', width: mxlen.size)
+        ..gets(
+          _csrTop.getBackdoorPortsByAddr(0, CsrAddress.menvcfg.address).rdData!,
+        ));
+
+  // With Sstc built but STCE clear, stimecmp is reachable only from M-mode; an
+  // access from anywhere below it is illegal. That is what lets firmware probe
+  // STCE and fall back to relaying the machine timer.
+  Logic _stimecmpOk(Logic addr12) {
+    if (!hasSupervisor || !hasSstc) return Const(1);
+    final isStimecmp = addr12.eq(
+      Const(CsrAddress.stimecmp.address, width: addr12.width),
+    );
+    final blocked = ~_stce & mode.lt(Const(PrivilegeMode.machine.id, width: 3));
+    return ~(isStimecmp & blocked);
+  }
+
   // TVM makes an S-mode satp access illegal, the same way it blocks the
   // address-translation fences. M-mode is never blocked.
   Logic _satpOk(Logic addr12) {
@@ -1423,7 +1505,26 @@ class RiscVCsrFile extends Module {
       // try_to_set_pmm read PMM back as 0 and disable pointer masking instead of
       // assuming a masking feature River does not actually provide.
       out = applyMask(CsrAddress.senvcfg.address, Const(0, width: mxlen.size));
-      out = applyMask(CsrAddress.menvcfg.address, Const(0, width: mxlen.size));
+      // STCE is the one menvcfg field River implements, so with Sstc built it
+      // is the one bit a write may change. Without a live time source there is
+      // nothing to compare stimecmp against, so the bit stays WARL-0: firmware
+      // reads it back as 0 and keeps relaying the machine timer, instead of
+      // trusting a supervisor timer that would never fire.
+      out = applyMask(
+        CsrAddress.menvcfg.address,
+        hasSstc && _sstcPending != null
+            ? Const(0, width: mxlen.size).withSet(mxlen.size - 1, Const(1))
+            : Const(0, width: mxlen.size),
+      );
+      // STIP is read-only while STCE is set, because the comparator owns the
+      // bit; a software write must leave it alone. sip aliases onto the mip
+      // register, so this one mask covers both views.
+      if (_sstcPending != null) {
+        out = applyMask(
+          CsrAddress.mip.address,
+          (~Const(0, width: mxlen.size)).withSet(5, ~_stce),
+        );
+      }
     }
 
     if (hasUser) {
@@ -1570,6 +1671,7 @@ class RiscVCsrFile extends Module {
         (_addrExists(rdAddr12) | isTimeRd) &
         _privOk(rdAddr12) &
         _satpOk(rdAddr12) &
+        _stimecmpOk(rdAddr12) &
         _counterReadOk(rdAddr12) &
         _stateenOk(rdAddr12);
     // _isFrontdoorWritable is a strict subset of _addrExists (same register
@@ -1580,6 +1682,7 @@ class RiscVCsrFile extends Module {
         (~wrFp | fpEnabled) &
         _privOk(wrAddr12) &
         _satpOk(wrAddr12) &
+        _stimecmpOk(wrAddr12) &
         _stateenOk(wrAddr12) &
         _isFrontdoorWritable(wrAddr12);
 

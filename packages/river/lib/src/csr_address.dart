@@ -45,6 +45,10 @@ enum CsrAddress {
   stval(0x143),
   sip(0x144),
 
+  // Supervisor Timer Compare (Sstc). stimecmph (0x15D) holds the upper half on
+  // RV32 only, so an RV64-only core needs just this one.
+  stimecmp(0x14D),
+
   // Supervisor Address Translation
   satp(0x180),
 
