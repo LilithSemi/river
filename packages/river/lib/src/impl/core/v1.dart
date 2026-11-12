@@ -55,7 +55,16 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.clock,
   }) : super(
          mxlen: RiscVMxlen.rv32,
-         extensions: [rvC, rvZicsr, rvZifencei, rvM, rvA, rvPriv, rv32i],
+         extensions: [
+           rvC,
+           rvZicsr,
+           rvZicntr,
+           rvZifencei,
+           rvM,
+           rvA,
+           rvPriv,
+           rv32i,
+         ],
          type: RiverCoreType.general,
          executionMode: ExecutionMode.inOrder,
          issueWidth: IssueWidth.single,
@@ -75,7 +84,17 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
   }) : super(
          l1cache: _rc1L1(),
          mxlen: RiscVMxlen.rv64,
-         extensions: [rvC, rvZicsr, rvZifencei, rvM, rvA, rvPriv, rv64i, rv32i],
+         extensions: [
+           rvC,
+           rvZicsr,
+           rvZicntr,
+           rvZifencei,
+           rvM,
+           rvA,
+           rvPriv,
+           rv64i,
+           rv32i,
+         ],
          type: RiverCoreType.general,
          executionMode: ExecutionMode.inOrder,
          issueWidth: IssueWidth.single,
@@ -108,6 +127,10 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          extensions: [
            rvC,
            rvZicsr,
+           // cycle, time and instret all exist, so the hart has Zicntr.
+           // Under ACPI an OS implies nothing, so a counter the device tree
+           // does not name is a counter userspace cannot use.
+           rvZicntr,
            rvZifencei,
            rvM,
            rvA,
@@ -165,6 +188,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
            rv32i,
            rvC,
            rvZicsr,
+           rvZicntr,
            rvZifencei,
            rvM,
            rvA,
