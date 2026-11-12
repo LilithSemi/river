@@ -1559,7 +1559,9 @@ class RiverGenIpConfig {
           .map(
             (coreConfig) => HarborCpu(
               hartId: coreConfig.hartId,
-              isa: coreConfig.isa.implementsString,
+              isa: coreConfig.isa.dtIsaString,
+              isaBase: coreConfig.isa.dtIsaBase,
+              isaExtensions: coreConfig.isa.dtIsaExtensions,
               clockFrequency: clockFrequency,
               // The CLINT ticks mtime once per bus clock, so the timer's
               // timebase equals the SoC clock.

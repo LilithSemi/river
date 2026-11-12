@@ -211,7 +211,14 @@ Future<_Dut> _buildSoC({
     name: 'irq_test_soc',
     compatible: 'lilith,irq-test-soc',
     interruptContexts: contexts,
-    cpus: [HarborCpu(hartId: 0, isa: coreConfig.isa.implementsString)],
+    cpus: [
+      HarborCpu(
+        hartId: 0,
+        isa: coreConfig.isa.dtIsaString,
+        isaBase: coreConfig.isa.dtIsaBase,
+        isaExtensions: coreConfig.isa.dtIsaExtensions,
+      ),
+    ],
   );
 
   final program = _PlicIrqProgram(isa: coreConfig.isa, level: level);

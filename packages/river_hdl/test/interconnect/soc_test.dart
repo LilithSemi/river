@@ -25,7 +25,9 @@ void main() {
       final cpus = [
         HarborCpu(
           hartId: coreConfig.hartId,
-          isa: coreConfig.isa.implementsString,
+          isa: coreConfig.isa.dtIsaString,
+          isaBase: coreConfig.isa.dtIsaBase,
+          isaExtensions: coreConfig.isa.dtIsaExtensions,
           clockFrequency: 48000000,
         ),
       ];
@@ -66,7 +68,9 @@ void main() {
       final cpus = [
         HarborCpu(
           hartId: coreConfig.hartId,
-          isa: coreConfig.isa.implementsString,
+          isa: coreConfig.isa.dtIsaString,
+          isaBase: coreConfig.isa.dtIsaBase,
+          isaExtensions: coreConfig.isa.dtIsaExtensions,
           clockFrequency: 48000000,
           mmu: 'riscv,sv39',
         ),
