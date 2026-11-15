@@ -799,81 +799,124 @@ class RiverPipeline extends Module {
         illegalTrapPc = currentPc;
       }
 
-      // With fastRestart the core sees done fall in the cycle enable falls,
-      // so it can enable the next instruction one cycle after a commit.
-      final doneHeld = fastRestart ? Logic(name: 'doneHeld') : done;
-      final stillEnabled = fastRestart ? enable : Const(1);
-      if (fastRestart) done <= doneHeld & enable;
+      // With fastRestart the core commits from the registers of the execute
+      // unit, with no second register in between, and it sees done fall in
+      // the cycle enable falls. It can then enable the next instruction one
+      // cycle after a commit.
+      final doneHeld = done;
+      final stillEnabled = Const(1);
+      if (fastRestart) {
+        final live = (~reset & (execDone | decodeIllegal)).named('commitLive');
+        Logic pick(Logic illegal, Logic normal) => mux(
+          live,
+          mux(decodeIllegal, illegal, normal),
+          Const(0, width: normal.width),
+        );
+        Logic zero(Logic like) => Const(0, width: like.width);
+        done <= pick(Const(1), fetchOutDone & decodeDone & execDone) & enable;
+        valid <= pick(Const(1), fetchOutValid & decodeValid & execValid);
+        nextSp <= pick(currentSp, exec.nextSp);
+        nextPc <= pick(illegalTrapPc, exec.nextPc);
+        nextMode <= pick(illegalTrapMode, exec.nextMode);
+        trap <= pick(Const(1), exec.trap);
+        trapCause <= pick(illegalCause, exec.trapCause);
+        trapInterrupt <= pick(Const(0), exec.trapInterrupt);
+        trapTval <= pick(zero(exec.trapTval), exec.trapTval);
+        fpFlags <= pick(zero(exec.fpFlags), exec.fpFlags);
+        trapEpc <= pick(currentPc, exec.trapEpc);
+        isReturn <= pick(Const(0), exec.isReturn);
+        returnLevel <= pick(zero(exec.returnLevel), exec.returnLevel);
+        fence <= pick(Const(0), exec.fence);
+        dataFence <= pick(Const(0), exec.dataFence);
+        // interruptHold keeps its value between instructions.
+        final holdReg = Logic(name: 'interruptHoldReg');
+        final holdNow = mux(decodeIllegal, Const(0), exec.interruptHold);
+        interruptHold <= mux(live, holdNow, holdReg);
+        final count = Logic(name: 'commitCount', width: counterWidth);
+        counter <= count;
+        Sequential(clk, [
+          If(
+            live,
+            then: [
+              holdReg < holdNow,
+              If(enable, then: [count < (count + 1)]),
+            ],
+            orElse: [count < 0],
+          ),
+        ]);
+      }
 
-      Sequential(clk, [
-        If(
-          reset | (~execDone & ~decodeIllegal),
-          then: [
-            doneHeld < 0,
-            valid < 0,
-            nextSp < 0,
-            nextPc < 0,
-            nextMode < 0,
-            trap < 0,
-            trapCause < 0,
-            trapInterrupt < 0,
-            trapTval < 0,
-            fpFlags < 0,
-            trapEpc < 0,
-            isReturn < 0,
-            returnLevel < 0,
-            fence < 0,
-            dataFence < 0,
-            counter < 0,
-          ],
-          orElse: [
-            If(
-              decodeIllegal,
-              // Decode matched nothing: commit an illegal-instruction trap
-              // (cause 2) at the faulting PC. exec never ran for this cycle, so
-              // these outputs come straight from the pipeline.
-              then: [
-                doneHeld < stillEnabled,
-                valid < 1,
-                nextSp < currentSp,
-                nextPc < illegalTrapPc,
-                nextMode < illegalTrapMode,
-                trap < 1,
-                trapCause < illegalCause,
-                trapInterrupt < 0,
-                trapTval < 0,
-                fpFlags < 0,
-                trapEpc < currentPc,
-                isReturn < 0,
-                returnLevel < 0,
-                fence < 0,
-                dataFence < 0,
-                interruptHold < 0,
-                If(enable, then: [counter < (counter + 1)]),
-              ],
-              orElse: [
-                doneHeld < fetchOutDone & decodeDone & execDone & stillEnabled,
-                valid < fetchOutValid & decodeValid & execValid,
-                nextSp < exec.nextSp,
-                nextPc < exec.nextPc,
-                nextMode < exec.nextMode,
-                trap < exec.trap,
-                trapCause < exec.trapCause,
-                trapInterrupt < exec.trapInterrupt,
-                trapTval < exec.trapTval,
-                fpFlags < exec.fpFlags,
-                trapEpc < exec.trapEpc,
-                isReturn < exec.isReturn,
-                returnLevel < exec.returnLevel,
-                fence < exec.fence,
-                dataFence < exec.dataFence,
-                interruptHold < exec.interruptHold,
-                If(enable, then: [counter < (counter + 1)]),
-              ],
-            ),
-          ],
-        ),
-      ]);
+      if (!fastRestart)
+        Sequential(clk, [
+          If(
+            reset | (~execDone & ~decodeIllegal),
+            then: [
+              doneHeld < 0,
+              valid < 0,
+              nextSp < 0,
+              nextPc < 0,
+              nextMode < 0,
+              trap < 0,
+              trapCause < 0,
+              trapInterrupt < 0,
+              trapTval < 0,
+              fpFlags < 0,
+              trapEpc < 0,
+              isReturn < 0,
+              returnLevel < 0,
+              fence < 0,
+              dataFence < 0,
+              counter < 0,
+            ],
+            orElse: [
+              If(
+                decodeIllegal,
+                // Decode matched nothing: commit an illegal-instruction trap
+                // (cause 2) at the faulting PC. exec never ran for this cycle, so
+                // these outputs come straight from the pipeline.
+                then: [
+                  doneHeld < stillEnabled,
+                  valid < 1,
+                  nextSp < currentSp,
+                  nextPc < illegalTrapPc,
+                  nextMode < illegalTrapMode,
+                  trap < 1,
+                  trapCause < illegalCause,
+                  trapInterrupt < 0,
+                  trapTval < 0,
+                  fpFlags < 0,
+                  trapEpc < currentPc,
+                  isReturn < 0,
+                  returnLevel < 0,
+                  fence < 0,
+                  dataFence < 0,
+                  interruptHold < 0,
+                  If(enable, then: [counter < (counter + 1)]),
+                ],
+                orElse: [
+                  doneHeld <
+                      fetchOutDone & decodeDone & execDone & stillEnabled,
+                  valid < fetchOutValid & decodeValid & execValid,
+                  nextSp < exec.nextSp,
+                  nextPc < exec.nextPc,
+                  nextMode < exec.nextMode,
+                  trap < exec.trap,
+                  trapCause < exec.trapCause,
+                  trapInterrupt < exec.trapInterrupt,
+                  trapTval < exec.trapTval,
+                  fpFlags < exec.fpFlags,
+                  trapEpc < exec.trapEpc,
+                  isReturn < exec.isReturn,
+                  returnLevel < exec.returnLevel,
+                  fence < exec.fence,
+                  dataFence < exec.dataFence,
+                  interruptHold < exec.interruptHold,
+                  If(enable, then: [counter < (counter + 1)]),
+                ],
+              ),
+            ],
+          ),
+        ]);
 
       // Combinational passthrough (NOT registered) so it tracks the direct
       // exec mem-port -> dport timing throughout the MMU walk.
