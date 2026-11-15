@@ -253,6 +253,16 @@ class RiverPhysicalL1 extends Module {
           icache?.respData ?? result,
           mux<Logic>(selectD, dcache.respData << laneShift, result),
         );
+    // Performance events, passed up for the mhpmcounter CSRs. The stall lines
+    // are held for the whole miss, so they count cycles, and the access and
+    // miss lines are one-cycle pulses, so they count events.
+    addOutput('perf_i_access') <= (icache?.perfAccess ?? Const(0));
+    addOutput('perf_i_miss') <= (icache?.perfMiss ?? Const(0));
+    addOutput('perf_i_stall') <= (icache?.miss ?? Const(0));
+    addOutput('perf_d_access') <= dcache.perfAccess;
+    addOutput('perf_d_miss') <= dcache.perfMiss;
+    addOutput('perf_d_stall') <= dcache.miss;
+
     addOutput('cyc') <= active;
     addOutput('we') <= busWrite;
     addOutput('addr', width: xlen) <=

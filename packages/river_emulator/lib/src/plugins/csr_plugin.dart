@@ -33,6 +33,7 @@ class CsrPlugin extends FiberPlugin implements CsrContext {
       config.mxlen,
       hasSupervisor: config.hasSupervisor,
       hasUser: config.hasUser,
+      hasUserTraps: config.hasUserTraps,
       hasHypervisor: config.hasHypervisor,
       hasStateen: config.hasStateen,
       rpipelineCap: config.rpipelineCap,

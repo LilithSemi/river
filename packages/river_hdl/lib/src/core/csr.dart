@@ -215,6 +215,9 @@ class RiscVCsrFile extends Module {
 
   final bool hasSupervisor;
   final bool hasUser;
+
+  /// N: the user-level trap registers. Off leaves their addresses illegal.
+  final bool hasUserTraps;
   final bool hasPaging;
   final bool hasMxr;
   final bool hasSum;
@@ -226,6 +229,20 @@ class RiscVCsrFile extends Module {
   /// own and every tick costs an SBI call into M-mode firmware and a relay
   /// trap back.
   final bool hasSstc;
+
+  /// How many performance counters to build, as mhpmcounter3 upwards. Counters
+  /// above this many read as zero.
+  final int hpmCounters;
+
+  /// The event pulse for each event the core can count. An event with no entry
+  /// here never advances a counter, so software reads zero when it selects it.
+  final Map<RiscVHpmEvent, Logic> _hpmEventIn = {};
+
+  final List<CsrBackdoorInterface?> _hpmCounterBd = [];
+
+  /// Counter and event addresses above [hpmCounters]. They read zero and drop
+  /// writes, so no register stands behind them.
+  final Set<int> _hpmZeroAddrs = {};
 
   late final Logic clk;
   late final Logic reset;
@@ -316,12 +333,17 @@ class RiscVCsrFile extends Module {
     Logic? timeIn,
     this.hasSupervisor = false,
     this.hasUser = false,
+    this.hasUserTraps = false,
     this.hasPaging = false,
     this.hasMxr = false,
     this.hasSum = false,
     this.hasHypervisor = false,
     this.hasStateen = false,
     this.hasSstc = false,
+    this.hpmCounters = 0,
+    // One pulse per countable event. A pulse advances every counter whose
+    // mhpmevent selects that event.
+    Map<RiscVHpmEvent, Logic>? hpmEvents,
     Logic? trapActive,
     Logic? trapTargetIsM,
     Logic? trapPc,
@@ -384,6 +406,18 @@ class RiscVCsrFile extends Module {
     // Live CLINT mtime, exposed to software through the read-only `time` CSR.
     if (timeIn != null) {
       _timeIn = addInput('timeIn', timeIn, width: timeIn.width);
+    }
+    if (hpmEvents != null && hpmCounters > 0) {
+      for (final entry in hpmEvents.entries) {
+        if (entry.key == RiscVHpmEvent.none) continue;
+        // An event can be a count, not only a pulse. A dual-port cache answers
+        // two lookups in one cycle, so its access event is 2 bits.
+        _hpmEventIn[entry.key] = addInput(
+          'hpmEvent_${entry.key.name}',
+          entry.value,
+          width: entry.value.width,
+        );
+      }
     }
 
     _trapActive = trapActive == null
@@ -515,8 +549,20 @@ class RiscVCsrFile extends Module {
       // uses the ARCHITECTURAL address so an S-mode access to 0x100/0x104/0x144
       // is legal while the M-mode target address stays M-only.
       ...(hasSupervisor ? _supervisorAliases.keys : const <int>[]),
+      // The read-only counter windows. They are legal to read and never
+      // writable, so they are not added to _frontdoorWritableAddrs.
+      ..._counterViewAliases.keys,
       if (hasFcsr) ...[1, 2, 3],
     ];
+
+    for (var n = CsrAddress.hpmFirst + hpmCounters;
+        n <= CsrAddress.hpmLast;
+        n++) {
+      _hpmZeroAddrs
+        ..add(CsrAddress.mhpmcounter(n))
+        ..add(CsrAddress.mhpmevent(n));
+      if (hasUser) _hpmZeroAddrs.add(CsrAddress.hpmcounter(n));
+    }
 
     _frontdoorWritableAddrs = <int>{};
     for (final r in cfg.blocks.single.registers) {
@@ -804,17 +850,17 @@ class RiscVCsrFile extends Module {
 
       // mcounteren: the machine counter-enable register. The privileged spec
       // requires it when U-mode is implemented. It gates U-mode access to the
-      // cycle/time/instret counters. Only CY/TM/IR (bits 2:0) are writable, one
-      // per implemented counter; the HPM bits are WARL-0 (mask in
-      // _maskWriteData). Weir writes 0x7 to it during the S-mode handoff, and a
-      // Linux kernel likewise programs it, so an absent register would trap the
-      // write as illegal.
+      // cycle/time/instret counters and to each performance counter that
+      // exists. Bit 1 (TM) is writable only with a live time source, and the
+      // bits of absent counters are WARL-0 (mask in _maskWriteData). Weir
+      // writes it during the S-mode handoff, and a Linux kernel likewise
+      // programs it, so an absent register would trap the write as illegal.
       if (hasUser)
         CsrInstanceConfig(
-          arch: SimpleRwCsr('mcounteren', 3),
+          arch: SimpleRwCsr('mcounteren', _counterenWidth),
           addr: CsrAddress.mcounteren.address,
           resetValue: 0,
-          width: 3,
+          width: _counterenWidth,
           isBackdoorWritable: false,
         ),
 
@@ -942,15 +988,16 @@ class RiscVCsrFile extends Module {
         ),
         // scounteren: the supervisor counter-enable register. The privileged
         // spec requires it when S-mode is implemented. It gates U-mode access to
-        // the cycle/time/instret counters. Only CY/TM/IR (bits 2:0) are
-        // writable; the HPM bits are WARL-0 (mask in _maskWriteData). The Linux
-        // RISC-V head code writes it unconditionally, so an absent register
-        // traps the write as illegal and stops the kernel before start_kernel.
+        // the cycle/time/instret counters and each performance counter that
+        // exists. Bit 1 (TM) needs a live time source and the bits of absent
+        // counters are WARL-0 (mask in _maskWriteData). The Linux RISC-V head
+        // code writes it unconditionally, so an absent register traps the write
+        // as illegal and stops the kernel before start_kernel.
         CsrInstanceConfig(
-          arch: SimpleRwCsr('scounteren', 3),
+          arch: SimpleRwCsr('scounteren', _counterenWidth),
           addr: CsrAddress.scounteren.address,
           resetValue: 0,
-          width: 3,
+          width: _counterenWidth,
           isBackdoorWritable: false,
         ),
         // senvcfg: the supervisor environment-configuration register. Required
@@ -1042,7 +1089,7 @@ class RiscVCsrFile extends Module {
         ),
       ],
 
-      if (hasUser) ...[
+      if (hasUserTraps) ...[
         CsrInstanceConfig(
           arch: SimpleRwCsr('ustatus', 5),
           addr: CsrAddress.ustatus.address,
@@ -1115,6 +1162,45 @@ class RiscVCsrFile extends Module {
         resetValue: 0,
         isBackdoorWritable: true,
       ),
+
+      // mcountinhibit stops a counter without losing its value. Bit 0 holds
+      // mcycle, bit 2 holds minstret, and bit n holds mhpmcounter[n]. Bit 1 is
+      // reserved because `time` is not a counter this file owns. Only the bits
+      // of counters that exist are stored; the rest read zero.
+      CsrInstanceConfig(
+        arch: SimpleRwCsr('mcountinhibit', _counterenWidth),
+        addr: CsrAddress.mcountinhibit.address,
+        width: _counterenWidth,
+        resetValue: 0,
+        isBackdoorWritable: false,
+      ),
+
+      // The performance counters that exist, and the event selector of each.
+      for (var n = CsrAddress.hpmFirst;
+          n < CsrAddress.hpmFirst + hpmCounters;
+          n++) ...[
+        CsrInstanceConfig(
+          arch: CounterCsr('mhpmcounter$n'),
+          addr: CsrAddress.mhpmcounter(n),
+          width: mxlen.size,
+          resetValue: 0,
+          isBackdoorWritable: true,
+        ),
+        // Only the selector is stored. The upper bits of mhpmevent hold the
+        // Sscofpmf filter fields, which River does not implement, so they read
+        // zero.
+        CsrInstanceConfig(
+          arch: SimpleRwCsr('mhpmevent$n', RiscVHpmEvent.selectorWidth),
+          addr: CsrAddress.mhpmevent(n),
+          width: RiscVHpmEvent.selectorWidth,
+          resetValue: 0,
+          isBackdoorWritable: false,
+        ),
+      ],
+
+      // The counters above [hpmCounters] are not registered here. They read as
+      // zero and drop writes, handled in _wireLegalityAndFrontdoor the same way
+      // `time` is, so they cost address decode and no storage.
 
       // NOTE: `time` (rdtime, 0xC01) is NOT registered as a CsrBlock CSR (that
       // perturbs rohd_hcl's backdoor indexing). Its read legality and data are
@@ -1478,9 +1564,15 @@ class RiscVCsrFile extends Module {
       return out;
     }
 
+    // mcountinhibit holds a bit per counter this file owns. Bit 1 is reserved,
+    // because `time` is not a counter software can stop here.
+    out = applyMask(
+      CsrAddress.mcountinhibit.address,
+      Const(_countinhibitWriteMask, width: mxlen.size),
+    );
     out = applyMask(CsrAddress.mtvec.address, vecMask);
     if (hasSupervisor) out = applyMask(CsrAddress.stvec.address, vecMask);
-    if (hasUser) out = applyMask(CsrAddress.utvec.address, vecMask);
+    if (hasUserTraps) out = applyMask(CsrAddress.utvec.address, vecMask);
 
     if (hasSupervisor) {
       // Aliased supervisor writes land in the M register they view. Each mask
@@ -1496,7 +1588,7 @@ class RiscVCsrFile extends Module {
       // one, rdtime must trap for firmware emulation.
       out = applyMask(
         CsrAddress.scounteren.address,
-        Const(_timeIn == null ? 0x5 : 0x7, width: mxlen.size),
+        Const(_counterenWriteMask, width: mxlen.size),
       );
       // senvcfg/menvcfg: River implements none of the envcfg-controlled features
       // (Zicbo, pointer-masking, Sstc, Svpbmt), so all fields are WARL-0. Mask 0
@@ -1531,8 +1623,10 @@ class RiscVCsrFile extends Module {
       // Same counter set as scounteren, including TM only with a live source.
       out = applyMask(
         CsrAddress.mcounteren.address,
-        Const(_timeIn == null ? 0x5 : 0x7, width: mxlen.size),
+        Const(_counterenWriteMask, width: mxlen.size),
       );
+    }
+    if (hasUserTraps) {
       out = applyMask(
         CsrAddress.ustatus.address,
         Const(_ustatusMask, width: mxlen.size),
@@ -1595,7 +1689,9 @@ class RiscVCsrFile extends Module {
               .rdData!
         : null;
     Logic allowed = Const(1);
-    for (var bit = 0; bit < 3; bit++) {
+    // Bits 0 to 2 hold cycle, time and instret. Bit n holds hpmcounter[n], so
+    // the loop runs over every counter window that exists.
+    for (var bit = 0; bit < _counterenWidth; bit++) {
       final hit =
           addr.eq(0xc00 + bit) |
           (mxlen == RiscVMxlen.rv32 ? addr.eq(0xc80 + bit) : Const(0));
@@ -1642,10 +1738,10 @@ class RiscVCsrFile extends Module {
     Logic aliasHit(Logic a, int archAddr, String tag) => a
         .eq(Const(archAddr, width: 12))
         .named('csrIsAlias${archAddr.toRadixString(16)}_$tag');
-    Logic aliasAddr(Logic a, String tag) {
-      if (aliases.isEmpty) return a;
+    Logic aliasAddr(Logic a, String tag, Map<int, int> map) {
+      if (map.isEmpty) return a;
       var out = a;
-      for (final e in aliases.entries) {
+      for (final e in map.entries) {
         out = mux<Logic>(
           aliasHit(a, e.key, tag),
           Const(e.value, width: 12),
@@ -1655,6 +1751,12 @@ class RiscVCsrFile extends Module {
       return out.named('csrPhysAddr_$tag');
     }
 
+    // The counter views are read-only windows onto the machine counters, so a
+    // read translates to the machine address and a write stays illegal. They
+    // are the only way a lower privilege mode reads a counter, which is what
+    // rdcycle, rdinstret and the perf counters compile to.
+    final readAliases = {...aliases, ..._counterViewAliases};
+
     // `time` (0xC01) is served from the live CLINT mtime, not the CsrBlock, so
     // it is legal to read (at any privilege, U-level CSR) whenever mtime is
     // wired. Its data is muxed in below.
@@ -1663,12 +1765,51 @@ class RiscVCsrFile extends Module {
         : rdAddr12
               .eq(Const(CsrAddress.time.address, width: 12))
               .named('csrIsTime');
+    // A counter above hpmCounters reads zero and drops a write. The spec allows
+    // a part to hardwire a counter it does not have, and a trap here stops
+    // software from probing how many counters the part has.
+    // The absent counters occupy three contiguous ranges, so this is three
+    // bounds checks rather than one equality per address. Enumerating the 75
+    // addresses instead costs 252 more LUTs, and it puts a 75-input OR tree on
+    // both the read and the write path inside the CSR file, which the
+    // placement density map shows is the hottest region on the die.
+    Logic hpmZeroHit(Logic addr, String tag) {
+      if (_hpmZeroAddrs.isEmpty) return Const(0);
+      final first = CsrAddress.hpmFirst + hpmCounters;
+      if (first > CsrAddress.hpmLast) return Const(0);
+      Logic inRange(int lo, int hi, String what) =>
+          (addr.gte(Const(lo, width: 12)) & addr.lte(Const(hi, width: 12)))
+              .named('csrHpmZero${what}_$tag');
+
+      var hit =
+          inRange(
+            CsrAddress.mhpmcounter(first),
+            CsrAddress.mhpmcounter(CsrAddress.hpmLast),
+            'Counter',
+          ) |
+          inRange(
+            CsrAddress.mhpmevent(first),
+            CsrAddress.mhpmevent(CsrAddress.hpmLast),
+            'Event',
+          );
+      if (hasUser) {
+        hit |= inRange(
+          CsrAddress.hpmcounter(first),
+          CsrAddress.hpmcounter(CsrAddress.hpmLast),
+          'View',
+        );
+      }
+      return hit.named('csrIsHpmZero_$tag');
+    }
+
+    final isHpmZeroRd = hpmZeroHit(rdAddr12, 'rd');
+    final isHpmZeroWr = hpmZeroHit(wrAddr12, 'wr');
     final rdFp = hasFcsr ? rdAddr12.gte(1) & rdAddr12.lte(3) : Const(0);
     final wrFp = hasFcsr ? wrAddr12.gte(1) & wrAddr12.lte(3) : Const(0);
     final fpEnabled = _statusRead(_mstatusRaw).slice(14, 13).neq(0);
     final rdLegal =
         (~rdFp | fpEnabled) &
-        (_addrExists(rdAddr12) | isTimeRd) &
+        (_addrExists(rdAddr12) | isTimeRd | isHpmZeroRd) &
         _privOk(rdAddr12) &
         _satpOk(rdAddr12) &
         _stimecmpOk(rdAddr12) &
@@ -1684,9 +1825,9 @@ class RiscVCsrFile extends Module {
         _satpOk(wrAddr12) &
         _stimecmpOk(wrAddr12) &
         _stateenOk(wrAddr12) &
-        _isFrontdoorWritable(wrAddr12);
+        (_isFrontdoorWritable(wrAddr12) | isHpmZeroWr);
 
-    _fdRead.addr <= aliasAddr(rdAddr12, 'rd');
+    _fdRead.addr <= aliasAddr(rdAddr12, 'rd', readAliases);
     _fdRead.en <= csrRead.en & rdLegal & ~rdFp;
     // An aliased S read gets the whole M register back, so narrow it to what
     // that S CSR is allowed to show. A plain `csrr mip` also has to show the
@@ -1762,20 +1903,23 @@ class RiscVCsrFile extends Module {
     // `time` (rdtime) returns the live CLINT mtime, not a stored register, so the
     // OS clocksource tracks the same counter its timer events compare against.
     if (_timeIn != null) {
-      csrRead.data <=
-          mux<Logic>(isTimeRd, _timeIn!.getRange(0, mxlen.size), rdData);
-    } else {
-      csrRead.data <= rdData;
+      rdData = mux<Logic>(isTimeRd, _timeIn!.getRange(0, mxlen.size), rdData);
     }
+    if (_hpmZeroAddrs.isNotEmpty) {
+      rdData = mux<Logic>(isHpmZeroRd, Const(0, width: mxlen.size), rdData);
+    }
+    csrRead.data <= rdData;
     csrRead.done <= csrRead.en;
     csrRead.valid <= csrRead.en & rdLegal;
 
-    _fdWrite.addr <= aliasAddr(wrAddr12, 'wr');
+    _fdWrite.addr <= aliasAddr(wrAddr12, 'wr', aliases);
 
     final maskedWriteData = _maskWriteData(wrAddr12, csrWrite.data);
     _fdWrite.data <= maskedWriteData;
 
-    _fdWrite.en <= csrWrite.en & wrLegal & ~wrFp;
+    // An absent counter has no register behind it, so the write must not reach
+    // the block. It still reports valid, so software sees the write accepted.
+    _fdWrite.en <= csrWrite.en & wrLegal & ~wrFp & ~isHpmZeroWr;
     csrWrite.done <= csrWrite.en;
     csrWrite.valid <= csrWrite.en & wrLegal;
   }
@@ -1794,6 +1938,17 @@ class RiscVCsrFile extends Module {
     if (_minstretBd!.hasWrite) {
       _minstretBd!.wrEn!.put(0);
       _minstretBd!.wrData!.put(0);
+    }
+
+    for (var n = CsrAddress.hpmFirst;
+        n < CsrAddress.hpmFirst + hpmCounters;
+        n++) {
+      final bd = _csrTop.getBackdoorPortsByAddr(0, CsrAddress.mhpmcounter(n));
+      _hpmCounterBd.add(bd);
+      if (bd.hasWrite) {
+        bd.wrEn!.put(0);
+        bd.wrData!.put(0);
+      }
     }
   }
 
@@ -1826,11 +1981,27 @@ class RiscVCsrFile extends Module {
     Logic swWriteTo(int addr) =>
         _fdWrite.en & _fdWrite.addr.eq(Const(addr, width: 12));
 
-    void wireOne(CsrBackdoorInterface? bd, int addr, Logic step, String label) {
+    // mcountinhibit bit n stops counter n without losing its value.
+    final inhibit = _csrTop
+        .getBackdoorPortsByAddr(0, CsrAddress.mcountinhibit.address)
+        .rdData!;
+
+    void wireOne(
+      CsrBackdoorInterface? bd,
+      int addr,
+      Logic step,
+      String label, {
+      required int inhibitBit,
+    }) {
       if (bd == null || !bd.hasWrite) return;
       final swWrite = swWriteTo(addr).named('${label}SwWrite');
       final acc = Logic(name: '${label}Acc', width: xlen);
-      final next = (acc + step).named('${label}Next');
+      final gated = mux<Logic>(
+        inhibit[inhibitBit],
+        Const(0, width: xlen),
+        step,
+      ).named('${label}Step');
+      final next = (acc + gated).named('${label}Next');
       Sequential(clk, [
         If(swWrite, then: [acc < _fdWrite.data], orElse: [acc < next]),
       ], reset: reset);
@@ -1843,13 +2014,51 @@ class RiscVCsrFile extends Module {
       CsrAddress.mcycle.address,
       Const(1, width: xlen),
       'mcycle',
+      inhibitBit: 0,
     );
     wireOne(
       _minstretBd,
       CsrAddress.minstret.address,
       (_retireIn ?? Const(0)).zeroExtend(xlen),
       'minstret',
+      inhibitBit: 2,
     );
+
+    // Each performance counter advances by the pulse of the event its mhpmevent
+    // selects. An event the core does not drive leaves the counter at zero, so
+    // software can tell which events a part supports by selecting one and
+    // reading the counter back.
+    for (var i = 0; i < _hpmCounterBd.length; i++) {
+      final n = CsrAddress.hpmFirst + i;
+      final sel = _csrTop
+          .getBackdoorPortsByAddr(0, CsrAddress.mhpmevent(n))
+          .rdData!
+          .getRange(0, RiscVHpmEvent.selectorWidth)
+          .named('mhpmevent${n}Sel');
+      // Events differ in width, because some are counts, so every arm of the
+      // mux is widened to the same size before it is selected.
+      final eventWidth = _hpmEventIn.values.fold(
+        1,
+        (w, e) => e.width > w ? e.width : w,
+      );
+      Logic step = Const(0, width: eventWidth);
+      for (final entry in _hpmEventIn.entries) {
+        step = mux<Logic>(
+          sel.eq(
+            Const(entry.key.selector, width: RiscVHpmEvent.selectorWidth),
+          ),
+          entry.value.zeroExtend(eventWidth),
+          step,
+        );
+      }
+      wireOne(
+        _hpmCounterBd[i],
+        CsrAddress.mhpmcounter(n),
+        step.zeroExtend(xlen).named('mhpmcounter${n}Step'),
+        'mhpmcounter$n',
+        inhibitBit: n,
+      );
+    }
   }
 
   /// Hardware trap save-state and xRET restore, driven by core.dart's
@@ -2031,6 +2240,53 @@ class RiscVCsrFile extends Module {
     CsrAddress.sstatus.address: CsrAddress.mstatus.address,
     CsrAddress.sie.address: CsrAddress.mie.address,
     CsrAddress.sip.address: CsrAddress.mip.address,
+  };
+
+  /// The bits of mcountinhibit that software may set: bit 0 for mcycle, bit 2
+  /// for minstret, then one bit per performance counter that exists. Bit 1 is
+  /// reserved and reads zero.
+  int get _countinhibitWriteMask {
+    var mask = 0x5;
+    for (var n = CsrAddress.hpmFirst;
+        n < CsrAddress.hpmFirst + hpmCounters;
+        n++) {
+      mask |= 1 << n;
+    }
+    return mask;
+  }
+
+  /// Bits mcounteren and scounteren need: bit 0 for cycle, bit 1 for time,
+  /// bit 2 for instret, then one bit per performance counter.
+  int get _counterenWidth => CsrAddress.hpmFirst + hpmCounters;
+
+  /// The bits of mcounteren and scounteren that software may set. TM is
+  /// writable only when a live time source exists, because without one rdtime
+  /// must trap so that firmware can emulate it.
+  int get _counterenWriteMask {
+    var mask = _timeIn == null ? 0x5 : 0x7;
+    for (var n = CsrAddress.hpmFirst;
+        n < CsrAddress.hpmFirst + hpmCounters;
+        n++) {
+      mask |= 1 << n;
+    }
+    return mask;
+  }
+
+  /// Read-only counter windows for a lower privilege mode. mcounteren and
+  /// scounteren say whether the mode may use them, which `_counterReadOk`
+  /// checks on the architectural address before this translation applies.
+  ///
+  /// `time` is absent on purpose. It comes from the live CLINT value and has
+  /// no register behind it.
+  Map<int, int> get _counterViewAliases => {
+    if (hasUser) ...{
+      CsrAddress.cycle.address: CsrAddress.mcycle.address,
+      CsrAddress.instret.address: CsrAddress.minstret.address,
+      for (var n = CsrAddress.hpmFirst;
+          n < CsrAddress.hpmFirst + hpmCounters;
+          n++)
+        CsrAddress.hpmcounter(n): CsrAddress.mhpmcounter(n),
+    },
   };
 
   // The register that holds the state an architectural CSR address names. The

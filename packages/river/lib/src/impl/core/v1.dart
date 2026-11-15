@@ -150,6 +150,11 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          type: RiverCoreType.general,
          executionMode: ExecutionMode.inOrder,
          issueWidth: IssueWidth.single,
+         // Four performance counters, which is enough to watch the instruction
+         // and data cache misses next to the cycles each one costs. With mcycle
+         // and minstret beside them, one run gives the cycles per instruction
+         // and where those cycles went.
+         hpmCounters: 4,
          // Same scalar personality as [small] (+ F/D), with larger fixed
          // L1 caches and the same microcode datapath: the shared
          // ALU keeps area near ~12k (+ FPU) instead of the ~21k-LUT static

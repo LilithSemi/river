@@ -30,6 +30,7 @@ enum CsrAddress {
   // Machine Counter/Timer
   mcycle(0xB00),
   minstret(0xB02),
+  mcountinhibit(0x320),
 
   // Supervisor Trap Setup
   sstatus(0x100),
@@ -159,5 +160,27 @@ enum CsrAddress {
       if (csr.address == address) return csr;
     }
     return null;
+  }
+
+  /// The lowest and highest performance counter index. The privileged spec
+  /// numbers them 3 to 31, because indexes 0 to 2 belong to cycle, time and
+  /// instret.
+  static const int hpmFirst = 3;
+  static const int hpmLast = 31;
+
+  /// Address of mhpmcounter[n], the machine performance counter.
+  static int mhpmcounter(int n) => 0xB00 + _hpmIndex(n);
+
+  /// Address of mhpmevent[n], which selects the event that the counter counts.
+  static int mhpmevent(int n) => 0x320 + _hpmIndex(n);
+
+  /// Address of hpmcounter[n], the read-only view for a lower privilege mode.
+  static int hpmcounter(int n) => 0xC00 + _hpmIndex(n);
+
+  static int _hpmIndex(int n) {
+    if (n < hpmFirst || n > hpmLast) {
+      throw RangeError.range(n, hpmFirst, hpmLast, 'n');
+    }
+    return n;
   }
 }

@@ -25,6 +25,7 @@ RiverCoreConfig config(
   bool microcoded,
   RiscVMxlen xlen, {
   bool hypervisor = false,
+  bool userTraps = true,
 }) => RiverCoreConfig(
   resetVector: 0,
   clock: const HarborClockConfig(
@@ -38,6 +39,7 @@ RiverCoreConfig config(
     rvPriv,
     rvZicsr,
     if (hypervisor) rvH,
+    if (userTraps) rvN,
   ],
   microcodeMode: microcoded ? MicrocodeMode.full : MicrocodeMode.none,
   interrupts: [],
@@ -62,6 +64,7 @@ Future<void> runCase(
   bool hypervisor = false,
   bool virtual = false,
   int hc = 0,
+  bool userTraps = true,
 }) async {
   assert(!virtual || (hypervisor && xlen == RiscVMxlen.rv64));
   final code = <int, int>{
@@ -85,7 +88,7 @@ Future<void> runCase(
       Register.x21: illegalIndex == null ? 8 + mode : 2,
       Register.x22: 0x80 + 4 * (illegalIndex ?? body.length),
     },
-    config(microcoded, xlen, hypervisor: hypervisor),
+    config(microcoded, xlen, hypervisor: hypervisor, userTraps: userTraps),
     initRegisters: {
       Register.x10: 0x400,
       Register.x11: 0x80,
@@ -180,6 +183,28 @@ void runUserAccessTests(bool microcoded, RiscVMxlen xlen) {
         [instruction],
         {Register.x20: 0x77},
         illegalIndex: 0,
+      );
+    });
+  }
+  for (final (name, addr) in [
+    ('ustatus', 0x000),
+    ('uie', 0x004),
+    ('utvec', 0x005),
+    ('uscratch', 0x040),
+    ('uepc', 0x041),
+    ('ucause', 0x042),
+    ('utval', 0x043),
+    ('uip', 0x044),
+  ]) {
+    test('$label rejects $name without the N extension', () async {
+      await runCase(
+        microcoded,
+        xlen,
+        [csr(addr, 0, 2, 20)],
+        {Register.x20: 0x77},
+        mode: 3,
+        illegalIndex: 0,
+        userTraps: false,
       );
     });
   }

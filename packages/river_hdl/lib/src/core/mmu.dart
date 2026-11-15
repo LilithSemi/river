@@ -12,6 +12,21 @@ class RiverMmu extends Module {
   final HarborMmuConfig mmuConfig;
   final WishboneConfig busConfig;
 
+  /// Cache performance event ports, in the order the physical L1 drives them.
+  /// An access and a miss are one-cycle pulses, a stall is held for the whole
+  /// miss.
+  static const List<String> _perfEventNames = [
+    'perf_i_access',
+    'perf_i_miss',
+    'perf_i_stall',
+    'perf_d_access',
+    'perf_d_miss',
+    'perf_d_stall',
+  ];
+
+  /// The cache performance event pulses, for the mhpmcounter CSRs.
+  Logic perfEvent(String name) => output(name);
+
   // Upstream response outputs
   Logic get ifetchDone => output('ifetch_done');
   Logic get ifetchValid => output('ifetch_valid');
@@ -190,6 +205,12 @@ class RiverMmu extends Module {
     addOutput('dataBus_ADR', width: busConfig.addressWidth);
     addOutput('dataBus_DAT_MOSI', width: busConfig.dataWidth);
     addOutput('dataBus_SEL', width: busConfig.effectiveSelWidth);
+
+    // Cache performance events for the mhpmcounter CSRs. They stay zero when
+    // the caches sit outside the MMU, where core.dart reads them directly.
+    for (final name in _perfEventNames) {
+      addOutput(name);
+    }
 
     // Internal registers
     final arbState = Logic(name: 'arbState', width: 2);
@@ -1333,7 +1354,15 @@ class RiverMmu extends Module {
       wbAdr <= physical.output('addr');
       wbDatMosi <= physical.output('data');
       wbSel <= physical.output('sel');
+      for (final name in _perfEventNames) {
+        output(name) <= physical.output(name);
+      }
     } else {
+      // The caches sit outside the MMU on this path, so core.dart reads their
+      // events straight from them and these outputs stay quiet.
+      for (final name in _perfEventNames) {
+        output(name) <= Const(0);
+      }
       // A rejected data beat never reaches the external bus. Page-table traffic
       // retains the existing translation path and fault handling.
       wbCyc <= cycR & ~blockedRead;

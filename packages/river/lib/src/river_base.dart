@@ -310,6 +310,14 @@ class RiverCoreConfig {
   /// unrelated I-cache/TLB invalidation. Enabled only by the Delta RC1.f tier.
   final bool isolateOrdinaryFence;
 
+  /// How many performance counters to build, as mhpmcounter3 upwards.
+  ///
+  /// Counters above this many read as zero, so software can probe the whole
+  /// mhpmcounter3 to mhpmcounter31 range without a trap. Each counter that
+  /// exists selects its event through the matching mhpmevent CSR. See
+  /// [RiscVHpmEvent] for the events.
+  final int hpmCounters;
+
   RiverCoreConfig({
     this.vendorId = 0,
     this.archId = riverArchId,
@@ -346,7 +354,15 @@ class RiverCoreConfig {
     this.threads = 1,
     this.vlen = 128,
     this.isolateOrdinaryFence = false,
+    this.hpmCounters = 0,
   }) : commitWidth = commitWidth ?? issueWidth {
+    // Each counter costs a full xlen accumulator plus an event mux, so the
+    // count is fixed per tier and the spec caps it at 29.
+    if (hpmCounters < 0 || hpmCounters > 29) {
+      throw ArgumentError(
+        'hpmCounters must be between 0 and 29 (got $hpmCounters).',
+      );
+    }
     // VLEN must be a power of two and at least 128 (the RVA23 minimum) so that
     // configs always produce spec builds.
     if (vlen < 128 || (vlen & (vlen - 1)) != 0) {
@@ -538,6 +554,11 @@ class RiverCoreConfig {
   /// every supervisor tick costs a call into machine-mode firmware, which
   /// relays the machine timer back as a supervisor interrupt.
   bool get hasSstc => extensions.any((e) => e.name == 'Sstc');
+
+  /// Whether user-level trap handling (the N extension) is configured, which
+  /// provides ustatus, uie, uip, utvec, uscratch, uepc, ucause and utval.
+  /// The extension was withdrawn before ratification and Linux does not use it.
+  bool get hasUserTraps => hasUser && extensions.any((e) => e.name == 'N');
 
   /// Whether the core carries CSR hardware. Derived from the ISA: the CSR
   /// file exists when Zicsr (or the privileged architecture, which implies

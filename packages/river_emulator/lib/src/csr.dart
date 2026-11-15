@@ -153,6 +153,7 @@ class CsrFile {
     this.mxlen, {
     bool hasSupervisor = false,
     bool hasUser = false,
+    bool hasUserTraps = false,
     bool hasHypervisor = false,
     bool hasStateen = false,
     int rpipelineCap = 0,
@@ -224,7 +225,7 @@ class CsrFile {
     _initCounters();
 
     if (hasSupervisor) _initSupervisor();
-    if (hasUser) _initUser();
+    if (hasUserTraps) _initUser();
     if (hasHypervisor) _initHypervisor();
     if (hasStateen) _initStateen(hasSupervisor, hasHypervisor);
   }

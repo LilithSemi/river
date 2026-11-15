@@ -1218,9 +1218,51 @@ class RiverCore extends BridgeModule {
             timeIn: timeInIn,
             hasSupervisor: config.hasSupervisor,
             hasUser: config.hasUser,
+            hasUserTraps: config.hasUserTraps,
             hasHypervisor: config.hasHypervisor,
             hasStateen: config.hasStateen,
             hasSstc: config.hasSstc,
+            hpmCounters: config.hpmCounters,
+            // The events the core can count. A counter reads zero while its
+            // mhpmevent names an event that is absent here, which is how
+            // software finds out what this part counts.
+            // The caches live either beside the core or inside the MMU, so the
+            // events come from whichever path built them. With paging the MMU
+            // owns them, which is the rc1-f case.
+            hpmEvents: config.hpmCounters == 0
+                ? null
+                : {
+                    if (icache != null) ...{
+                      RiscVHpmEvent.icacheAccess: icache.perfAccess,
+                      RiscVHpmEvent.icacheMiss: icache.perfMiss,
+                      // Held high for the whole miss, so this counts the
+                      // cycles the front end lost, not the misses.
+                      RiscVHpmEvent.fetchStallCycle: icache.miss,
+                    },
+                    if (dcache != null) ...{
+                      RiscVHpmEvent.dcacheAccess: dcache.perfAccess,
+                      RiscVHpmEvent.dcacheMiss: dcache.perfMiss,
+                      RiscVHpmEvent.memoryStallCycle: dcache.miss,
+                    },
+                    if (physicalCaches) ...{
+                      RiscVHpmEvent.icacheAccess: mmu.perfEvent(
+                        'perf_i_access',
+                      ),
+                      RiscVHpmEvent.icacheMiss: mmu.perfEvent('perf_i_miss'),
+                      RiscVHpmEvent.fetchStallCycle: mmu.perfEvent(
+                        'perf_i_stall',
+                      ),
+                      RiscVHpmEvent.dcacheAccess: mmu.perfEvent(
+                        'perf_d_access',
+                      ),
+                      RiscVHpmEvent.dcacheMiss: mmu.perfEvent('perf_d_miss'),
+                      RiscVHpmEvent.memoryStallCycle: mmu.perfEvent(
+                        'perf_d_stall',
+                      ),
+                    },
+                    if (csrTrapActive != null)
+                      RiscVHpmEvent.trapTaken: csrTrapActive,
+                  },
             hasPaging: config.mmu.hasPaging,
             hasMxr: config.mmu.hasMakeExecutableReadable,
             hasSum: config.mmu.hasSupervisorUserMemory,
