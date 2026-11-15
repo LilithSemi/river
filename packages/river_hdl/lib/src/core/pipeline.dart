@@ -141,6 +141,7 @@ class RiverPipeline extends Module {
     Logic? frm,
     Logic? tsr,
     Logic? tvm,
+    Logic? microcodeInvalidate,
     Logic? tw,
     Logic? fpEnabled,
     DataPortInterface? rdWrite1,
@@ -412,6 +413,9 @@ class RiverPipeline extends Module {
     final frmIn = frm == null ? null : addInput('frm', frm, width: 3);
     final tsrIn = tsr == null ? null : addInput('tsr', tsr);
     final tvmIn = tvm == null ? null : addInput('tvm', tvm);
+    final rowFlushIn = microcodeInvalidate == null
+        ? null
+        : addInput('microcodeInvalidate', microcodeInvalidate);
     final twIn = tw == null ? null : addInput('tw', tw);
     final fpEnabledIn = fpEnabled == null
         ? null
@@ -691,6 +695,8 @@ class RiverPipeline extends Module {
               fpRs2Port: fpRs2Port,
               fpRdPort: fpRdPort,
               microcodePrefetch: microcodePrefetch,
+              microcodeInvalidate: rowFlushIn,
+              instrIndexEarly: decoder0.indexEarly,
               counterWidth: counterWidth,
             )
           : StaticExecutionUnit(

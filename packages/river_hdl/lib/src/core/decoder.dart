@@ -31,6 +31,9 @@ abstract class InstructionDecoder extends Module {
   Logic get done => output('done');
   Logic get valid => output('valid');
   Logic get index => output('index');
+
+  /// The index a cycle before [done] where the decoder knows it, else [index].
+  Logic get indexEarly => index;
   Logic get counter => output('counter');
 
   /// The PC of the instruction whose decode is on the outputs. Passed in
@@ -356,6 +359,9 @@ class DynamicInstructionDecoder extends InstructionDecoder {
   /// cycle, negligible at ~67 CPI, and absorbed by the exec unit's existing
   /// tolerance for variable decode latency (the ROM search is already variable).
   late final Logic _matchedStage;
+
+  @override
+  Logic get indexEarly => output('indexEarly');
   late final Logic _matchOpIndex;
   late final Logic _matchType;
   late final Logic _matchInstr;
@@ -403,6 +409,8 @@ class DynamicInstructionDecoder extends InstructionDecoder {
     _rescanned = Logic(name: 'rescanned');
     _keyWait = Logic(name: 'keyWait');
     _matchOpIndex = Logic(name: 'matchOpIndex', width: microcode.opIndexWidth);
+    addOutput('indexEarly', width: microcode.opIndexWidth) <=
+        mux(_matchedStage, _matchOpIndex, index);
     _matchType = Logic(
       name: 'matchType',
       width: microcode.typeStructs.length.bitLength,

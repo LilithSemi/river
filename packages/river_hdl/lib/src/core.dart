@@ -1871,6 +1871,7 @@ class RiverCore extends BridgeModule {
       useMixedExecution:
           config.microcodeMode.onExec == MicrocodePipelineMode.inParallel,
       microcodePrefetch: config.microcodePrefetch,
+      microcodeInvalidate: execWrite?.en,
       fetchAhead: config.fetchAhead,
       fastRestart: config.fastRestart,
       fetchFlush: config.fetchAhead ? fetchFlush : null,

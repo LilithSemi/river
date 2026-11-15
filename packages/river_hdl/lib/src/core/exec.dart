@@ -672,6 +672,8 @@ abstract class ExecutionUnit extends Module {
     // privilege level already allows, so they are separate from requiredPriv.
     Logic? tsr,
     Logic? tvm,
+    Logic? microcodeInvalidate,
+    Logic? instrIndexEarly,
     Logic? tw,
     Logic? fpEnabled,
     // Floating-point register ports. The FP register file belongs in the core
@@ -724,6 +726,11 @@ abstract class ExecutionUnit extends Module {
         ? Const(0)
         : addInput('fetchFault', fetchFault);
 
+    final indexEarly = addInput(
+      'instrIndexEarly',
+      instrIndexEarly ?? instrIndex,
+      width: microcode.opIndexWidth,
+    );
     instrIndex = addInput(
       'instrIndex',
       instrIndex,
@@ -905,6 +912,10 @@ abstract class ExecutionUnit extends Module {
     final frmIn = addInput('frm', frm ?? Const(0, width: 3), width: 3);
     final tsrIn = addInput('tsr', tsr ?? Const(0));
     final tvmIn = addInput('tvm', tvm ?? Const(0));
+    final rowFlush = addInput(
+      'microcodeInvalidate',
+      microcodeInvalidate ?? Const(0),
+    );
     final twIn = addInput('tw', tw ?? Const(0));
     final fpEnabledIn = addInput('fpEnabled', fpEnabled ?? Const(1));
     final instructionRm = fields['funct3'] ?? Const(0, width: 3);
@@ -1047,45 +1058,73 @@ abstract class ExecutionUnit extends Module {
 
     final mopStep = Logic(name: 'mopStep', width: maxLen.bitLength);
 
-    // Prefetch reads the exec ROM a row ahead, so the sequencer finds the next
-    // micro-op row waiting instead of raising a fresh request and waiting out
-    // the handshake. That needs the port enable held high and the address
-    // driven combinationally, which the sequencer cannot do from inside its
-    // Sequential, so it drives a shadow port whose enable and address go
-    // nowhere while its row and handshake come from the real ROM.
+    // Prefetch reads the exec ROM ahead of the sequencer and keeps the rows in
+    // two registers, one for each address parity. The row of the current step
+    // then comes from a register, and the address compare gates only the
+    // handshake. The sequencer drives a shadow port whose enable and address go
+    // nowhere, because the read address here is combinational.
     var romPort = microcodeRead;
     if (microcodeRead != null && microcodePrefetch) {
       final rom = microcodeRead;
       final aw = rom.addrWidth;
-      final wantAddr = (instrIndex.zeroExtend(aw) + mopStep.zeroExtend(aw))
+      // The early index starts the read of the first row a cycle sooner.
+      final wantAddr = (indexEarly.zeroExtend(aw) + mopStep.zeroExtend(aw))
           .named('mopWantAddr');
+      final want1 = (wantAddr + 1).named('mopWantAddr1');
+      final want2 = (wantAddr + 2).named('mopWantAddr2');
       final addrQ = Logic(name: 'mopAddrQ', width: aw);
-      final rowAddr = Logic(name: 'mopRowAddr', width: aw);
-      final rowReg = Logic(name: 'mopRowReg', width: rom.dataWidth);
-      final rowHeld = Logic(name: 'mopRowHeld');
       final romPrimed = Logic(name: 'mopRomPrimed');
-      // The row on the bus belongs to the address held last cycle, so it fits
-      // the current step only when that address is the one the step wants.
-      final rowFresh = (romPrimed & addrQ.eq(wantAddr)).named('mopRowFresh');
-      final rowOk = (rowFresh | (rowHeld & rowAddr.eq(wantAddr)))
-          .named('mopRowOk');
+      final rowValid = [
+        for (var b = 0; b < 2; b++) Logic(name: 'mopRowValid$b'),
+      ];
+      final rowAddr = [
+        for (var b = 0; b < 2; b++) Logic(name: 'mopRowAddr$b', width: aw),
+      ];
+      final rowReg = [
+        for (var b = 0; b < 2; b++)
+          Logic(name: 'mopRowReg$b', width: rom.dataWidth),
+      ];
+      Logic held(int b, Logic a) => rowValid[b] & rowAddr[b].eq(a);
+      Logic onBus(Logic a) => romPrimed & addrQ.eq(a);
+      Logic avail(Logic a) => held(0, a) | held(1, a) | onBus(a);
+      // A register that holds the row of this step or of the next step keeps
+      // it. Any other content gives way to the row on the bus.
+      final capture = [
+        for (var b = 0; b < 2; b++)
+          (romPrimed & addrQ[0].eq(b) & ~(held(b, wantAddr) | held(b, want1)))
+              .named('mopRowCapture$b'),
+      ];
       Sequential(clk, reset: reset, [
-        romPrimed < 1,
+        // A row read in the cycle of a ROM write can be the old row.
+        romPrimed < ~rowFlush,
         addrQ < rom.addr,
-        rowHeld < rowHeld,
-        rowAddr < rowAddr,
-        rowReg < rowReg,
-        If(
-          rowFresh,
-          then: [rowHeld < 1, rowAddr < addrQ, rowReg < rom.data],
-        ),
+        for (var b = 0; b < 2; b++) ...[
+          rowValid[b] < rowValid[b],
+          rowAddr[b] < rowAddr[b],
+          rowReg[b] < rowReg[b],
+          If(
+            capture[b],
+            then: [rowValid[b] < 1, rowAddr[b] < addrQ, rowReg[b] < rom.data],
+          ),
+          If(rowFlush, then: [rowValid[b] < 0]),
+        ],
       ]);
       rom.en <= Const(1);
-      // Move to the next row as soon as this step holds its own, so a step
-      // that stalls for several cycles still finds the next row waiting.
-      rom.addr <= wantAddr + rowOk.zeroExtend(aw);
+      // Read the first of this row and the two after it that is not in a
+      // register or on the bus. With all three present, hold the bus.
+      rom.addr <=
+          mux(
+            ~avail(wantAddr),
+            wantAddr,
+            mux(~avail(want1), want1, mux(~avail(want2), want2, addrQ)),
+          );
+      final rowOk = mux(
+        wantAddr[0],
+        held(1, wantAddr),
+        held(0, wantAddr),
+      ).named('mopRowOk');
       final shadow = rom.clone();
-      shadow.data <= mux(rowFresh, rom.data, rowReg);
+      shadow.data <= mux(wantAddr[0], rowReg[1], rowReg[0]);
       shadow.done <= rowOk;
       shadow.valid <= rowOk;
       romPort = shadow;
@@ -1552,10 +1591,7 @@ abstract class ExecutionUnit extends Module {
           memWrite.en < 0,
           memWrite.addr < 0,
           memWrite.data < 0,
-          if (romPort != null) ...[
-            romPort.en < 0,
-            romPort.addr < 0,
-          ],
+          if (romPort != null) ...[romPort.en < 0, romPort.addr < 0],
           if (this.csrRead != null) ...[
             this.csrRead!.en < 0,
             this.csrRead!.addr < 0,
@@ -1698,10 +1734,7 @@ abstract class ExecutionUnit extends Module {
               memWrite.en < 0,
               memWrite.addr < 0,
               memWrite.data < 0,
-              if (romPort != null) ...[
-                romPort.en < 0,
-                romPort.addr < 0,
-              ],
+              if (romPort != null) ...[romPort.en < 0, romPort.addr < 0],
               if (this.csrRead != null) ...[
                 this.csrRead!.en < 0,
                 this.csrRead!.addr < 0,
@@ -2055,6 +2088,8 @@ class DynamicExecutionUnit extends ExecutionUnit {
     super.frm,
     super.tsr,
     super.tvm,
+    super.microcodeInvalidate,
+    super.instrIndexEarly,
     super.tw,
     super.fpEnabled,
     super.fpRs1Port,
