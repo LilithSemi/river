@@ -2238,6 +2238,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
       aluB,
       mop['Alu']!['alu']!,
       mxlen: mxlen,
+      functs: microcode.emittedAluFuncts,
     ).result;
 
     // Atomics (AMO/LR/SC) exist ONLY at word and doubleword width (RISC-V has no

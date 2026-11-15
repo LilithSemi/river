@@ -21,6 +21,7 @@ class MicrocodeAlu extends Module {
     Logic b,
     Logic funct, {
     required RiscVMxlen mxlen,
+    Set<int>? functs,
     super.name = 'microcode_alu',
   }) {
     final xlen = mxlen.size;
@@ -113,12 +114,14 @@ class MicrocodeAlu extends Module {
 
     // Result selection: a parallel Case over funct (balanced mux, not a priority
     // chain) selecting the precomputed shared-datapath result.
-    CaseItem item(int fn, Logic value) =>
-        CaseItem(Const(fn, width: MicroOpAluFunct.width), [result < value]);
+    // With [functs], only the functions the ROM emits get an arm.
+    CaseItem? item(int fn, Logic value) => functs == null || functs.contains(fn)
+        ? CaseItem(Const(fn, width: MicroOpAluFunct.width), [result < value])
+        : null;
     Combinational([
       Case(
         funct,
-        [
+        <CaseItem?>[
           item(MicroOpAluFunct.add, sum),
           item(MicroOpAluFunct.sub, sum), // shared adder (b inverted)
           item(MicroOpAluFunct.addw, sumW),
@@ -141,7 +144,7 @@ class MicrocodeAlu extends Module {
           item(MicroOpAluFunct.maxuOp, maxuR),
           item(MicroOpAluFunct.czeroEqz, czE),
           item(MicroOpAluFunct.czeroNez, czN),
-        ],
+        ].nonNulls.toList(),
         defaultItem: [result < Const(0, width: xlen)],
       ),
     ]);

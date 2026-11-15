@@ -536,6 +536,14 @@ class MicrocodeRom {
     return result;
   }
 
+  /// The ALU function codes this ROM emits. An ALU arm outside this set is
+  /// dead logic for this config. A patched row can use only these functions.
+  Set<int> get emittedAluFuncts => {
+    for (final op in map.values)
+      for (final mop in op.microcode)
+        if (mop is RiscVAlu) mop.funct.index,
+  };
+
   static int _mopFunct(RiscVMicroOp mop) => switch (mop) {
     RiscVWriteCsr() => 1,
     RiscVReadRegister() => 2,
