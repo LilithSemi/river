@@ -544,6 +544,9 @@ abstract class ExecutionUnit extends Module {
   // StaticExecutionUnit.cycle and iterative_divider.dart.
   IterativeDivider? _idiv;
   Logic? _idivStart;
+
+  // The divisor is zero. A register, so the wide compare is off the result.
+  Logic? _idivZero;
   Logic? _idivDividend;
   Logic? _idivDivisor;
 
@@ -1510,6 +1513,7 @@ abstract class ExecutionUnit extends Module {
     // microcode/OoO paths, where synthesis prunes it.
     if (microcode.isa.extensions.any((e) => e.name == 'M')) {
       _idivStart = Logic(name: 'idivStart');
+      _idivZero = Logic(name: 'idivZero');
       _idivDividend = Logic(name: 'idivDividend', width: mxlen.size);
       _idivDivisor = Logic(name: 'idivDivisor', width: mxlen.size);
       _idiv = IterativeDivider(
@@ -1558,6 +1562,7 @@ abstract class ExecutionUnit extends Module {
           if (_fsqrtStart != null) _fsqrtStart! < 0,
           if (_idivStart != null) ...[
             _idivStart! < 0,
+            _idivZero! < 0,
             _idivDividend! < 0,
             _idivDivisor! < 0,
           ],
@@ -2902,7 +2907,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // result and advance. Reproduces the static unit's semantics. When the ISA
     // has no M extension the divider is absent and these arms are unreachable
     // stubs (still elaborated as part of the full funct Case).
-    Logic? sharedDividend, sharedDivisor, sharedDivResult;
+    Logic? sharedDividend, sharedDivisor, sharedDivResult, sharedDivZero;
     if (_idiv != null) {
       final aluFunct = mop['Alu']!['alu']!;
       Logic isFn(int f) => aluFunct.eq(Const(f, width: aluFunct.width));
@@ -2940,6 +2945,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
       final aMag = mux<Logic>(isSigned, bmAbs(aOp, mxlen.size), aOp);
       final bMag = mux<Logic>(isSigned, bmAbs(bOp, mxlen.size), bOp);
       sharedDividend = aMag;
+      sharedDivZero = bOp.eq(0);
       sharedDivisor = mux<Logic>(bMag.eq(0), Const(1, width: mxlen.size), bMag);
       final magnitudeResult = mux<Logic>(
         isRem,
@@ -2960,7 +2966,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
       // quotient is 2^(W-1), and modular sign correction already leaves the
       // required INT_MIN bit pattern (the remainder magnitude is zero).
       final fixedResult = mux<Logic>(
-        bOp.eq(0),
+        _idivZero!,
         mux<Logic>(isRem, aOp, ~Const(0, width: mxlen.size)),
         signedResult,
       );
@@ -2983,6 +2989,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
         _idivStart! < 1,
         _idivDividend! < sharedDividend!,
         _idivDivisor! < sharedDivisor!,
+        _idivZero! < sharedDivZero!,
         If(
           _idiv!.done,
           then: [
