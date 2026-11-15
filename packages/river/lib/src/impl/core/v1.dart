@@ -159,9 +159,9 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          // L1 caches and the same microcode datapath: the shared
          // ALU keeps area near ~12k (+ FPU) instead of the ~21k-LUT static
          // fabric, and it lets yosys synthesize (the static exec unit's giant
-         // FSM does not converge). Matches [small]'s microcode settings.
-         microcodeMode: MicrocodeMode.full,
-         microcodeDecodeLanes: 2,
+         // FSM does not converge). The decoder is logic, which takes two cycles
+         // where the ROM search takes five.
+         microcodeMode: MicrocodeMode.execOnly,
          // Read the next micro-op row while the current one executes. Each
          // step otherwise costs three cycles (enable low, wait, work), which
          // measures as 15 of the 31 cycles an addi takes.

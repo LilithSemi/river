@@ -30,7 +30,10 @@ enum MicrocodeMode {
   full(
     onDecoder: MicrocodePipelineMode.standalone,
     onExec: MicrocodePipelineMode.standalone,
-  );
+  ),
+
+  /// Decode in logic in one step and execute from the microcode ROM.
+  execOnly(onExec: MicrocodePipelineMode.standalone);
 
   const MicrocodeMode({
     this.onDecoder = MicrocodePipelineMode.none,
