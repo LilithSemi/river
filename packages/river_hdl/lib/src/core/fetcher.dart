@@ -18,6 +18,11 @@ import '../data_port.dart';
 class FetchUnit extends Module {
   final bool hasCompressed;
 
+  /// Keep the last fetched word and read the next word while the delivered
+  /// instruction executes, so a sequential fetch needs no memory read. For the
+  /// lockstep front end only.
+  final bool fetchAhead;
+
   Logic get done => output('done');
   Logic get valid => output('valid');
   Logic get compressed => output('compressed');
@@ -44,6 +49,10 @@ class FetchUnit extends Module {
     Logic pc,
     DataPortInterface memRead, {
     this.hasCompressed = false,
+    this.fetchAhead = false,
+    // Drops the buffered words. Assert it when a commit can change what a
+    // fetch address reads: a trap, a return, a fence or a CSR write.
+    Logic? flush,
     Logic? advance,
     Logic? redirect,
     Logic? redirectPc,
@@ -57,6 +66,9 @@ class FetchUnit extends Module {
     Logic? accessFault,
     super.name = 'river_fetch_unit',
   }) {
+    if (fetchAhead && (advance != null || redirect != null)) {
+      throw ArgumentError('fetchAhead needs the lockstep front end.');
+    }
     clk = addInput('clk', clk);
     reset = addInput('reset', reset);
     enable = addInput('enable', enable);
@@ -132,7 +144,24 @@ class FetchUnit extends Module {
     final wordStep = Const(wordBytes, width: pc.width);
 
     final enableRead = Logic(name: 'enableRead');
-    memRead.en <= enableRead;
+    final readAddr = Logic(name: 'readAddr', width: pc.width);
+    final flushIn = fetchAhead
+        ? addInput('flush', flush ?? Const(0))
+        : Const(0);
+    // The word of the last good first read, and the word after it.
+    final curValid = Logic(name: 'curValid');
+    final curAddr = Logic(name: 'curAddr', width: pc.width);
+    final nextValid = Logic(name: 'nextValid');
+    final nextAddr = Logic(name: 'nextAddr', width: pc.width);
+    final nextData = Logic(name: 'nextData', width: dataW);
+    final aheadBusy = fetchAhead ? Logic(name: 'aheadBusy') : Const(0);
+    if (fetchAhead) {
+      memRead.en <= enableRead | aheadBusy;
+      memRead.addr <= mux<Logic>(aheadBusy, nextAddr, readAddr);
+    } else {
+      memRead.en <= enableRead;
+      memRead.addr <= readAddr;
+    }
 
     final readData = Logic(name: 'readData', width: dataW);
     final secondData = Logic(name: 'secondData', width: dataW);
@@ -222,13 +251,123 @@ class FetchUnit extends Module {
       'nextLatch',
     );
 
+    // Buffer lookups for the PC of the fetch that is about to start.
+    final pcWord = (pc & alignment).named('pcWord');
+    final pcOff = pc.slice(offBits, 1);
+    Logic straddleAt(Logic data) => hasCompressed
+        ? (selByOff(pcOff, halvesOf(data)).slice(1, 0).eq(0x3) &
+              pcOff.eq(lastOff))
+        : Const(0);
+    // The instruction at the PC, cut from the buffered word, so a hit is
+    // delivered in the cycle it is found.
+    final loAtPc = selByOff(pcOff, halves);
+    final compAtPc = loAtPc.slice(1, 0).neq(0x3).named('compAtPc');
+    final wideAtPc = [
+      selByOff(pcOff, [
+        for (var i = 1; i < nHalves; i++) halves[i],
+        halves[lastOff],
+      ]),
+      loAtPc,
+    ].swizzle();
+    final instrAtPc =
+        (hasCompressed
+                ? mux<Logic>(compAtPc, loAtPc.zeroExtend(32), wideAtPc)
+                : wideAtPc)
+            .named('instrAtPc');
+    final idle = (enable & ~complete & ~phase2 & ~enableRead).named('idle');
+    final curHit = fetchAhead
+        ? (curValid & ~flushIn & pcWord.eq(curAddr)).named('curHit')
+        : Const(0);
+    final nextHit = fetchAhead
+        ? (nextValid & ~flushIn & pcWord.eq(nextAddr)).named('nextHit')
+        : Const(0);
+    // The address of the word after the current one. A register, so the
+    // adder stays out of the hit compare.
+    final afterCur = fetchAhead
+        ? Logic(name: 'afterCur', width: pc.width)
+        : Const(0, width: pc.width);
+    final secondHit = (nextValid & nextAddr.eq(afterCur)).named('secondHit');
+    final straddleCur = straddleAt(readData).named('straddleCur');
+    final takeNext = (idle & ~curHit & nextHit).named('takeNext');
+    final secondReturned =
+        (enable & ~complete & phase2 & memRead.done & memRead.valid).named(
+          'secondReturned',
+        );
+
+    if (fetchAhead) {
+      // The read ahead stays inside the page of the current word, so it uses
+      // the translation the delivered instruction already passed.
+      final samePage = ~curAddr.slice(11, fetchAlignBits).and();
+      final aheadTried = Logic(name: 'aheadTried');
+      final aheadDrop = Logic(name: 'aheadDrop');
+      final aheadStart =
+          (enable &
+                  complete &
+                  ~faulted &
+                  curValid &
+                  (pcLatch & alignment).eq(curAddr) &
+                  ~secondHit &
+                  ~aheadBusy &
+                  ~aheadTried &
+                  samePage &
+                  ~flushIn)
+              .named('aheadStart');
+      Sequential(clk, [
+        If(
+          reset,
+          then: [
+            nextValid < 0,
+            nextAddr < 0,
+            nextData < 0,
+            aheadBusy < 0,
+            aheadTried < 0,
+            aheadDrop < 0,
+          ],
+          orElse: [
+            If(~enable, then: [aheadTried < 0]),
+            If.block([
+              Iff(aheadStart, [
+                aheadBusy < 1,
+                aheadTried < 1,
+                aheadDrop < 0,
+                nextValid < 0,
+                nextAddr < afterCur,
+              ]),
+              // A read ahead that fails is dropped. The fetch that needs the
+              // word repeats the read and takes the fault.
+              Iff(aheadBusy & memRead.done, [
+                aheadBusy < 0,
+                nextData < memRead.data,
+                nextValid < memRead.valid & ~aheadDrop & ~flushIn,
+              ]),
+              Iff(takeNext, [nextValid < 0]),
+              Iff(secondReturned, [
+                nextValid < ~flushIn,
+                nextAddr < ((pcLatch & alignment) + wordStep),
+                nextData < memRead.data,
+              ]),
+            ]),
+            If(
+              flushIn,
+              then: [
+                nextValid < 0,
+                If(aheadBusy, then: [aheadDrop < 1]),
+              ],
+            ),
+          ],
+        ),
+      ]);
+    }
+
     Sequential(clk, [
       If(
         reset,
         then: [
+          if (fetchAhead) ...[curValid < 0, curAddr < 0, afterCur < 0],
           pcLatch < 0,
+
           enableRead < 0,
-          memRead.addr < 0,
+          readAddr < 0,
           done < 0,
           valid < 0,
           result < 0,
@@ -258,7 +397,7 @@ class FetchUnit extends Module {
               faulted < 0,
               discardResp < 1,
               enableRead < 1,
-              memRead.addr < (redirectPc & alignment),
+              readAddr < (redirectPc & alignment),
             ]),
             // Discard the stale pre-redirect read response (one in flight), then
             // re-issue at the redirected pcLatch. Higher priority than the
@@ -270,18 +409,50 @@ class FetchUnit extends Module {
               complete < 0,
               phase2 < 0,
               enableRead < 1,
-              memRead.addr < (pcLatch & alignment),
+              readAddr < (pcLatch & alignment),
             ]),
+            if (fetchAhead) ...[
+              // The instruction is in the buffered words: no read.
+              Iff(idle & curHit & ~straddleCur, [
+                pcLatch < pc,
+                pcOut < pc,
+                complete < 1,
+                done < 1,
+                valid < 1,
+                result < instrAtPc,
+                if (hasCompressed) compressed < compAtPc,
+              ]),
+              Iff(idle & curHit & secondHit, [
+                pcLatch < pc,
+                pcOut < pc,
+                secondData < nextData,
+                complete < 1,
+              ]),
+              // Only the upper half is missing: start at the second read.
+              Iff(idle & curHit & ~aheadBusy, [
+                pcLatch < pc,
+                pcOut < pc,
+                phase2 < 1,
+                enableRead < 1,
+                readAddr < afterCur,
+              ]),
+              Iff(takeNext, [
+                readData < nextData,
+                curAddr < nextAddr,
+                afterCur < (nextAddr + wordStep),
+                curValid < 1,
+              ]),
+            ],
             // Issue the first (aligned) read.
-            Iff(enable & ~complete & ~phase2 & ~enableRead, [
+            Iff(idle & ~curHit & ~nextHit & ~aheadBusy, [
               pcLatch < pc,
               enableRead < 1,
-              memRead.addr < (pc & alignment),
+              readAddr < (pc & alignment),
             ]),
             // Awaiting the first read.
             Iff(enable & ~complete & ~phase2 & enableRead & ~memRead.done, [
               enableRead < 1,
-              memRead.addr < (pcLatch & alignment),
+              readAddr < (pcLatch & alignment),
             ]),
             // First read returned data.
             Iff(
@@ -293,6 +464,11 @@ class FetchUnit extends Module {
                   memRead.valid,
               [
                 readData < memRead.data,
+                if (fetchAhead) ...[
+                  curAddr < (pcLatch & alignment),
+                  afterCur < ((pcLatch & alignment) + wordStep),
+                  curValid < 1,
+                ],
                 // Freeze the instruction's PC with its data (pcLatch keeps
                 // advancing as the fetch moves on), so pcOut corresponds to the
                 // delivered `result` and stays paired through the decoder.
@@ -303,7 +479,7 @@ class FetchUnit extends Module {
                     // Upper half is in the next word: issue a second read.
                     phase2 < 1,
                     enableRead < 1,
-                    memRead.addr < ((pcLatch & alignment) + wordStep),
+                    readAddr < ((pcLatch & alignment) + wordStep),
                   ],
                   orElse: [
                     complete < 1,
@@ -311,7 +487,7 @@ class FetchUnit extends Module {
                     // delivery leaves EN high beyond the MMU completion bubble,
                     // allowing a duplicate walk to outlive a trap redirect.
                     enableRead < 0,
-                    memRead.addr < (pcLatch & alignment),
+                    readAddr < (pcLatch & alignment),
                   ],
                 ),
               ],
@@ -334,19 +510,16 @@ class FetchUnit extends Module {
                     fetchFaultTval < pcLatch,
                     pcOut < pcLatch,
                     enableRead < 0,
-                    memRead.addr < (pcLatch & alignment),
+                    readAddr < (pcLatch & alignment),
                   ],
-                  orElse: [
-                    enableRead < 1,
-                    memRead.addr < (pcLatch & alignment),
-                  ],
+                  orElse: [enableRead < 1, readAddr < (pcLatch & alignment)],
                 ),
               ],
             ),
             // Awaiting the straddle second read.
             Iff(enable & ~complete & phase2 & ~memRead.done, [
               enableRead < 1,
-              memRead.addr < ((pcLatch & alignment) + wordStep),
+              readAddr < ((pcLatch & alignment) + wordStep),
             ]),
             // Second read returned data.
             Iff(enable & ~complete & phase2 & memRead.done & memRead.valid, [
@@ -354,7 +527,7 @@ class FetchUnit extends Module {
               complete < 1,
               phase2 < 0,
               enableRead < 0,
-              memRead.addr < (pcLatch & alignment),
+              readAddr < (pcLatch & alignment),
             ]),
             // Second (straddle) read returned invalid: a page fault means the
             // instruction crosses into an unmapped page, deliver the fault.
@@ -369,11 +542,11 @@ class FetchUnit extends Module {
                   phase2 < 0,
                   pcOut < pcLatch,
                   enableRead < 0,
-                  memRead.addr < (pcLatch & alignment),
+                  readAddr < (pcLatch & alignment),
                 ],
                 orElse: [
                   enableRead < 1,
-                  memRead.addr < ((pcLatch & alignment) + wordStep),
+                  readAddr < ((pcLatch & alignment) + wordStep),
                 ],
               ),
             ]),
@@ -386,7 +559,7 @@ class FetchUnit extends Module {
               phase2 < 0,
               faulted < 0,
               enableRead < 1,
-              memRead.addr < (nextLatch & alignment),
+              readAddr < (nextLatch & alignment),
             ]),
             // Deliver the instruction (held until accepted/redirected). pcOut
             // is registered alongside result so the two correspond (result is
@@ -404,7 +577,7 @@ class FetchUnit extends Module {
               // memory but, through the MMU, re-walks the page table every cycle
               // and starves the data port (a translated load would never run).
               enableRead < 0,
-              memRead.addr < (pcLatch & alignment),
+              readAddr < (pcLatch & alignment),
               // On a fetch fault deliver a NOP (addi x0,x0,0): the fetched bits
               // are garbage, and the microcode decoder will not validate garbage
               // (decode_valid stays low), so exec never runs and the fetch_fault
@@ -427,9 +600,10 @@ class FetchUnit extends Module {
               faulted < 0,
               if (hasCompressed) compressed < 0,
               enableRead < 0,
-              memRead.addr < 0,
+              readAddr < 0,
             ]),
           ]),
+          if (fetchAhead) If(flushIn, then: [curValid < 0]),
         ],
       ),
     ]);

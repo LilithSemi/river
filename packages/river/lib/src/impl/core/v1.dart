@@ -166,6 +166,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          // step otherwise costs three cycles (enable low, wait, work), which
          // measures as 15 of the 31 cycles an addi takes.
          microcodePrefetch: true,
+         fetchAhead: true,
+         fastRestart: true,
          isolateOrdinaryFence: true,
        );
 

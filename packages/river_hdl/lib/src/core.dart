@@ -1837,6 +1837,9 @@ class RiverCore extends BridgeModule {
 
     loadPageFault <= mmu.dportFault;
 
+    // Drops the fetch unit's buffered words. Driven after the pipeline exists.
+    final fetchFlush = Logic(name: 'fetchFlush');
+
     // Pipeline.
     pipeline = RiverPipeline(
       clk,
@@ -1868,6 +1871,9 @@ class RiverCore extends BridgeModule {
       useMixedExecution:
           config.microcodeMode.onExec == MicrocodePipelineMode.inParallel,
       microcodePrefetch: config.microcodePrefetch,
+      fetchAhead: config.fetchAhead,
+      fastRestart: config.fastRestart,
+      fetchFlush: config.fetchAhead ? fetchFlush : null,
       microcode: microcode,
       mxlen: config.mxlen,
       vlen: config.vlen,
@@ -1964,6 +1970,20 @@ class RiverCore extends BridgeModule {
     );
     addSubModule(flushControl);
     icFlush <= flushControl.instructionFlush;
+    // A trap or a return changes the privilege a buffered word was fetched
+    // under, and a CSR write can change translation or protection. The flop
+    // keeps the execute cone out of the fetch hit path. The next fetch starts
+    // two or more cycles after any of these events.
+    fetchFlush <=
+        flop(
+          clk,
+          pipeline.fence |
+              pipeline.trap |
+              pipeline.isReturn |
+              (config.hasCsrs ? csrWrite.en : Const(0)) |
+              (debugHalted ?? Const(0)),
+          reset: reset,
+        );
     mmuTlbFlush <= flushControl.translationFlush;
     loadMisaligned <= pipeline.output('misalignedLoad');
     loadSize <= pipeline.output('loadSize');

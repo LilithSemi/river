@@ -89,6 +89,9 @@ class RiverPipeline extends Module {
     bool useMixedDecoders = false,
     bool useMixedExecution = false,
     bool microcodePrefetch = false,
+    bool fetchAhead = false,
+    bool fastRestart = false,
+    Logic? fetchFlush,
     bool hasSupervisor = false,
     bool enableMisalignedLoads = false,
     bool exactMemoryReads = false,
@@ -536,6 +539,10 @@ class RiverPipeline extends Module {
               currentPc,
               memFetchRead,
               hasCompressed: hasCompressed,
+              fetchAhead: fetchAhead,
+              flush: fetchFlush == null
+                  ? null
+                  : addInput('fetchFlush', fetchFlush),
               advance: fetchAdvance,
               redirect: fetchRedirect,
               redirectPc: fetchRedirectPc,
@@ -786,11 +793,17 @@ class RiverPipeline extends Module {
         illegalTrapPc = currentPc;
       }
 
+      // With fastRestart the core sees done fall in the cycle enable falls,
+      // so it can enable the next instruction one cycle after a commit.
+      final doneHeld = fastRestart ? Logic(name: 'doneHeld') : done;
+      final stillEnabled = fastRestart ? enable : Const(1);
+      if (fastRestart) done <= doneHeld & enable;
+
       Sequential(clk, [
         If(
           reset | (~execDone & ~decodeIllegal),
           then: [
-            done < 0,
+            doneHeld < 0,
             valid < 0,
             nextSp < 0,
             nextPc < 0,
@@ -814,7 +827,7 @@ class RiverPipeline extends Module {
               // (cause 2) at the faulting PC. exec never ran for this cycle, so
               // these outputs come straight from the pipeline.
               then: [
-                done < 1,
+                doneHeld < stillEnabled,
                 valid < 1,
                 nextSp < currentSp,
                 nextPc < illegalTrapPc,
@@ -833,7 +846,7 @@ class RiverPipeline extends Module {
                 If(enable, then: [counter < (counter + 1)]),
               ],
               orElse: [
-                done < fetchOutDone & decodeDone & execDone,
+                doneHeld < fetchOutDone & decodeDone & execDone & stillEnabled,
                 valid < fetchOutValid & decodeValid & execValid,
                 nextSp < exec.nextSp,
                 nextPc < exec.nextPc,

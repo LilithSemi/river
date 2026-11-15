@@ -224,6 +224,16 @@ class RiverCoreConfig {
   /// unless [microcodeMode] runs the exec unit from the ROM.
   final bool microcodePrefetch;
 
+  /// Keep the last fetched word and read the next word while the instruction
+  /// executes, so a sequential fetch needs no memory read. For an in-order
+  /// core without [speculativeFetch].
+  final bool fetchAhead;
+
+  /// Enable the next instruction one cycle after a commit. Without it the core
+  /// waits two more cycles for the done flag of the pipeline to fall. For an
+  /// in-order core without [speculativeFetch].
+  final bool fastRestart;
+
   final ExecutionMode executionMode;
   final IssueWidth issueWidth;
 
@@ -332,6 +342,8 @@ class RiverCoreConfig {
     this.microcodeMode = MicrocodeMode.none,
     this.microcodeDecodeLanes = 1,
     this.microcodePrefetch = false,
+    this.fetchAhead = false,
+    this.fastRestart = false,
     this.executionMode = ExecutionMode.inOrder,
     this.issueWidth = IssueWidth.single,
     IssueWidth? commitWidth,
@@ -422,6 +434,12 @@ class RiverCoreConfig {
     }
     // The prefetch fetcher self-sequences (needs the speculative front-end) and
     // currently supports only single-issue, fixed-width (non-compressed) fetch.
+    if (fastRestart && speculativeFetch) {
+      throw ArgumentError('fastRestart needs speculativeFetch=false.');
+    }
+    if (fetchAhead && speculativeFetch) {
+      throw ArgumentError('fetchAhead needs speculativeFetch=false.');
+    }
     if (prefetchFetch && !speculativeFetch) {
       throw ArgumentError('prefetchFetch=true requires speculativeFetch=true.');
     }
