@@ -389,6 +389,9 @@ abstract class ExecutionUnit extends Module {
   // interrupt trap with cause [interruptCause] is taken instead of the fetched
   // instruction, vectoring through the shared trap helpers.
   late final Logic? interruptTake;
+
+  // Set while a register write goes out with no wait in its step.
+  late final Logic _wrNoWait;
   late final Logic? interruptCause;
   late final Logic?
   virtIn; // V-bit: VS-mode access to an HS-only CSR -> cause 22
@@ -1162,6 +1165,7 @@ abstract class ExecutionUnit extends Module {
                 currentMode.lt(Const(PrivilegeMode.machine.id, width: 3))));
 
     final alu = Logic(name: 'aluState', width: mxlen.size);
+    _wrNoWait = Logic(name: 'wrNoWait');
     final rs1 = Logic(name: 'rs1State', width: mxlen.size);
     final rs2 = Logic(name: 'rs2State', width: mxlen.size);
     // Third source latch, used by the fused multiply-add ops (rs3). Its FP read
@@ -1574,6 +1578,7 @@ abstract class ExecutionUnit extends Module {
           rs2Read.en < 0,
           rs2Read.addr < 0,
           rdWrite.en < 0,
+          _wrNoWait < 0,
           rdWrite.addr < 0,
           rdWrite.data < 0,
           // The floating-point ports need the same idle default as the integer
@@ -1711,6 +1716,7 @@ abstract class ExecutionUnit extends Module {
               rs2Read.en < 0,
               rs2Read.addr < 0,
               rdWrite.en < 0,
+              _wrNoWait < 0,
               rdWrite.addr < 0,
               rdWrite.data < 0,
               // The floating-point ports need the same idle default as the integer
@@ -2989,7 +2995,46 @@ class DynamicExecutionUnit extends ExecutionUnit {
       ];
     }
 
+    // Early register reads. An instruction whose microcode starts with a plain
+    // integer read of rs1, and of rs2 as the second step, raises those reads
+    // when it takes its header row. The data is then present when the step
+    // starts. x0 and x2 do not use the port, so they stay with the step.
+    final earlyRead = microcodePrefetch;
+    Logic startsRs1 = Const(0);
+    Logic thenRs2 = Const(0);
+    if (earlyRead) {
+      bool plain(RiscVMicroOp m, RiscVMicroOpField f) =>
+          m is RiscVReadRegister && m.source == f && m.offset == 0 && !m.fp;
+      for (final entry in microcode.execLookup.entries) {
+        final ops = entry.value.microcode;
+        if (ops.isEmpty || !plain(ops[0], RiscVMicroOpField.rs1)) continue;
+        final hit = instrIndex.eq(Const(entry.key, width: instrIndex.width));
+        startsRs1 |= hit;
+        if (ops.length > 1 && plain(ops[1], RiscVMicroOpField.rs2)) {
+          thenRs2 |= hit;
+        }
+      }
+    }
+    Logic usesPort(Logic index) =>
+        ~index.eq(Const(Register.x0.value, width: 5)) &
+        ~index.eq(Const(Register.x2.value, width: 5));
+    final rs1Index = fields['rs1']!.slice(4, 0);
+    final rs2Index = fields['rs2']!.slice(4, 0);
+    final rowIsRead =
+        microcodeRead.done &
+        microcodeRead.valid &
+        funct.eq(Const(ReadRegisterMicroOp.funct, width: funct.width));
+    // The source of a register read holds a field code. The second port also
+    // serves field code 3, as before.
+    final readSrcField = mop['ReadRegister']!['source']!;
+    final readIsRs2 =
+        readSrcField.eq(Const(MicroOpField.rs2, width: readSrcField.width)) |
+        readSrcField.eq(Const(MicroOpSource.rs2, width: readSrcField.width));
+
     return [
+      // A write with no wait lasts one cycle and does not hold the next step.
+      if (earlyRead)
+        If(rdWrite.en & _wrNoWait, then: [rdWrite.en < 0, _wrNoWait < 0]),
       If.block([
         Iff(mopStep.eq(0), [
           microcodeRead.en < 1,
@@ -3011,6 +3056,12 @@ class DynamicExecutionUnit extends ExecutionUnit {
               imm < fields['imm']!.zeroExtend(mxlen.size),
               mopStep < 1,
               microcodeRead.en < 0,
+              if (earlyRead) ...[
+                rs1Read.en < startsRs1 & usesPort(rs1Index),
+                rs1Read.addr < rs1Index,
+                rs2Read.en < thenRs2 & usesPort(rs2Index),
+                rs2Read.addr < rs2Index,
+              ],
             ],
           ),
           If(
@@ -3019,21 +3070,39 @@ class DynamicExecutionUnit extends ExecutionUnit {
           ),
         ]),
         Iff(rs1Read.en, [
-          Case(funct, [
-            CaseItem(Const(ReadRegisterMicroOp.funct, width: funct.width), [
-              If(
-                rs1Read.done & rs1Read.valid,
-                then: [
-                  writeField(mop['ReadRegister']!['source']!, rs1Read.data),
-                  mopStep < mopStep + 1,
-                  microcodeRead.en < 0,
-                  rs1Read.en < 0,
+          // An early read can be here before the row of its step.
+          If(
+            earlyRead ? (microcodeRead.done & microcodeRead.valid) : Const(1),
+            then: [
+              Case(
+                funct,
+                [
+                  CaseItem(
+                    Const(ReadRegisterMicroOp.funct, width: funct.width),
+                    [
+                      If(
+                        rs1Read.done & rs1Read.valid,
+                        then: [
+                          writeField(
+                            mop['ReadRegister']!['source']!,
+                            rs1Read.data,
+                          ),
+                          mopStep < mopStep + 1,
+                          microcodeRead.en < 0,
+                          rs1Read.en < 0,
+                        ],
+                      ),
+                    ],
+                  ),
                 ],
+                // No step but a register read uses this port.
+                defaultItem: [if (earlyRead) rs1Read.en < 0],
               ),
-            ]),
-          ]),
+            ],
+          ),
         ]),
-        Iff(rs2Read.en, [
+        // An early read of rs2 waits here while the step reads rs1.
+        Iff(rs2Read.en & (earlyRead ? (rowIsRead & readIsRs2) : Const(1)), [
           Case(funct, [
             CaseItem(Const(ReadRegisterMicroOp.funct, width: funct.width), [
               If(
@@ -3048,7 +3117,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
             ]),
           ]),
         ]),
-        Iff(rdWrite.en, [
+        Iff(earlyRead ? (rdWrite.en & ~_wrNoWait) : rdWrite.en, [
           If(
             rdWrite.done & rdWrite.valid,
             then: [mopStep < mopStep + 1, microcodeRead.en < 0, rdWrite.en < 0],
@@ -3519,6 +3588,11 @@ class DynamicExecutionUnit extends ExecutionUnit {
                               rdWrite.data <
                                   (sharedSourceVal +
                                       mop['WriteRegister']!['valueOffset']!),
+                              if (earlyRead) ...[
+                                _wrNoWait < 1,
+                                mopStep < mopStep + 1,
+                                microcodeRead.en < 0,
+                              ],
                             ],
                           )
                         else ...[
@@ -3531,6 +3605,11 @@ class DynamicExecutionUnit extends ExecutionUnit {
                           rdWrite.data <
                               (sharedSourceVal +
                                   mop['WriteRegister']!['valueOffset']!),
+                          if (earlyRead) ...[
+                            _wrNoWait < 1,
+                            mopStep < mopStep + 1,
+                            microcodeRead.en < 0,
+                          ],
                         ],
                       ],
                     ),
@@ -6893,6 +6972,7 @@ class StaticExecutionUnit extends ExecutionUnit {
           rs2Read.en < 0,
           rs2Read.addr < 0,
           rdWrite.en < 0,
+          _wrNoWait < 0,
           rdWrite.addr < 0,
           rdWrite.data < 0,
           memRead.en < 0,
