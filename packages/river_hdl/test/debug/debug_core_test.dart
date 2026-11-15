@@ -360,6 +360,20 @@ void main() {
         reason: 'misa low word still served over JTAG',
       );
 
+      // A general CSR write over the abstract command, read back the same way.
+      const writeMscratch = (3 << 20) | (1 << 17) | (1 << 16) | 0x340;
+      const readMscratch = (3 << 20) | (1 << 17) | 0x340;
+      await rig.dmWrite(0x04, 0x0BADF00D);
+      await rig.dmWrite(0x05, 0x600DCAFE);
+      await rig.dmWrite(0x17, writeMscratch);
+      await rig.idle(6);
+      await rig.dmWrite(0x04, 0);
+      await rig.dmWrite(0x05, 0);
+      await rig.dmWrite(0x17, readMscratch);
+      await rig.idle(6);
+      expect(await rig.dmRead(0x04), 0x0BADF00D, reason: 'mscratch low');
+      expect(await rig.dmRead(0x05), 0x600DCAFE, reason: 'mscratch high');
+
       // ---- ndmreset: reset the hart over JTAG ----
       // x6 currently holds 0xDEADBEEF12345678 (written above). Setting
       // dmcontrol.ndmreset (bit 1) drives the hart into reset, clearing its

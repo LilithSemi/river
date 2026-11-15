@@ -137,6 +137,7 @@ class RiverCore extends BridgeModule {
     Logic? dbgRegAddr12; // low 12 bits of the regno = the CSR address
     Logic? dbgCsrSel; // halted && the regno is a CSR (borrow the CSR read port)
     Logic? dbgCsrData; // CSR file read result for a debug CSR access
+    Logic? dbgCsrWrite; // halted && an abstract write names a CSR
     // Hardware execute triggers (mcontrol, type 2). Present only when
     // debugTriggers > 0. tdata1[i]/tdata2[i] are the per-trigger config/match;
     // triggerMatch fires when an enabled execute trigger matches the current PC.
@@ -220,12 +221,13 @@ class RiverCore extends BridgeModule {
       // CSR abstract reads: while halted the pipeline is frozen, so the Debug
       // Module borrows the CSR read port. The regno IS the CSR address (regnos
       // < 0x1000), so present regAddr[11:0] and route the result back. Only the
-      // read port is borrowed; CSR writes over abstract command are unimplemented.
+      // read port is borrowed here. A CSR write takes the write port below.
       dbgIsGpr = isGpr;
       dbgRegAddr12 = regAddr.getRange(0, 12);
       if (config.hasCsrs) {
         dbgCsrSel = ~isGpr & debugHalted;
         dbgCsrData = Logic(name: 'dbgCsrData', width: config.mxlen.size);
+        dbgCsrWrite = input('debug_reg_write') & ~isGpr & debugHalted;
       }
       // debug_reg_ready is driven below, once `regs` exists: it must honor the
       // regfile read latency (a registered BRAM read is 1+ cycles behind the
@@ -1077,6 +1079,28 @@ class RiverCore extends BridgeModule {
     final csrRead = DataPortInterface(config.mxlen.size, 12);
     final csrWrite = DataPortInterface(config.mxlen.size, 12);
 
+    // The pipeline's side of the CSR write port. While halted the Debug Module
+    // takes the port for one cycle per abstract write. dcsr, dpc and the trigger
+    // registers live in the core, so those addresses stay out of the CSR file.
+    final DataPortInterface csrWritePipe;
+    if (dbgCsrWrite != null) {
+      csrWritePipe = DataPortInterface(config.mxlen.size, 12);
+      final page = dbgRegAddr12!.getRange(4, 12);
+      final request = (dbgCsrWrite & ~page.eq(0x7a) & ~page.eq(0x7b)).named(
+        'dbgCsrWrReq',
+      );
+      final seen = Logic(name: 'dbgCsrWrSeen');
+      Sequential(clk, reset: reset, [seen < request]);
+      final pulse = (request & ~seen).named('dbgCsrWrPulse');
+      csrWrite.en <= mux<Logic>(pulse, Const(1), csrWritePipe.en);
+      csrWrite.addr <= mux<Logic>(pulse, dbgRegAddr12, csrWritePipe.addr);
+      csrWrite.data <= mux<Logic>(pulse, dbgRegWdata!, csrWritePipe.data);
+      csrWritePipe.done <= csrWrite.done;
+      csrWritePipe.valid <= csrWrite.valid;
+    } else {
+      csrWritePipe = csrWrite;
+    }
+
     // Interface handed to the CSR file. Normally the pipeline's csrRead, but
     // while halted the Debug Module borrows the frozen read port: it presents
     // the debug regno (the CSR address) and routes the result back.
@@ -1822,7 +1846,7 @@ class RiverCore extends BridgeModule {
       pc,
       mode,
       config.hasCsrs ? csrRead : null,
-      config.hasCsrs ? csrWrite : null,
+      config.hasCsrs ? csrWritePipe : null,
       pipeFetchRead,
       pipeExecRead,
       pipeExecWrite,
