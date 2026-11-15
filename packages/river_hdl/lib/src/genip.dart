@@ -48,6 +48,11 @@ class DeviceParams {
   /// PHY needs gearRatio 1 (HarborDdr3 rejects anything else for it).
   final int? ctrlGear;
 
+  /// Requests the DRAM port holds in flight on an AXI4 or TileLink fabric.
+  /// Absent uses the Harbor default of 8. An in-order core issues one request
+  /// at a time, so a small value removes queue and CDC storage it cannot use.
+  final int? outstanding;
+
   /// DRAM clock-domain (CDC) frequency in Hz. Above the oscillator PLLs the
   /// `ddr` domain to a higher DLL-off / DLL-on rate than the core drives.
   final int? clockFreq;
@@ -124,6 +129,7 @@ class DeviceParams {
   const DeviceParams({
     this.runtimeTrain,
     this.ctrlGear,
+    this.outstanding,
     this.clockFreq,
     this.oscFreq,
     this.mode,
@@ -148,6 +154,7 @@ class DeviceParams {
   static const _keys = [
     'train',
     'ctrlgear',
+    'outstanding',
     'clockfreq',
     'oscfreq',
     'mode',
@@ -186,6 +193,7 @@ class DeviceParams {
   static DeviceParams parse(String s) {
     bool? runtimeTrain;
     int? ctrlGear;
+    int? outstanding;
     int? clockFreq;
     int? oscFreq;
     String? mode;
@@ -217,6 +225,11 @@ class DeviceParams {
           ctrlGear = int.parse(val);
           if (ctrlGear != 1 && ctrlGear != 2) {
             throw FormatException('ctrlgear must be 1 or 2, got: $val');
+          }
+        case 'outstanding':
+          outstanding = int.parse(val);
+          if (outstanding < 1) {
+            throw FormatException('outstanding must be 1 or more, got: $val');
           }
         case 'clockfreq':
           clockFreq = int.parse(val);
@@ -260,6 +273,7 @@ class DeviceParams {
     return DeviceParams(
       runtimeTrain: runtimeTrain,
       ctrlGear: ctrlGear,
+      outstanding: outstanding,
       clockFreq: clockFreq,
       oscFreq: oscFreq,
       mode: mode,
@@ -1906,6 +1920,9 @@ class RiverGenIpConfig {
           controllerGearRatio: ddrGear,
           // train=runtime exposes the knob-ABI window for the FSBL engine.
           runtimeTrainable: mem.ddrParams?.runtimeTrain ?? false,
+          outstanding: fabricKind == HarborFabricKind.wishbone
+              ? null
+              : mem.ddrParams?.outstanding,
           name: '${mem.type}_$i',
         );
         soc.addPeripheral(ddr);
@@ -2093,7 +2110,7 @@ class RiverGenIpConfig {
           // The SDIO ADMA is a memory master. Its outstanding depth comes from
           // the controller so the fabric sizes the leg to match.
           memory: sdio ? true : null,
-          outstanding: sdio ? dmaOutstanding : null,
+          outstanding: sdio ? (dev.params?.outstanding ?? dmaOutstanding) : null,
           // Put the DMA master on its OWN fabric channel, physically off the
           // primary arbiter. Its wide 64-bit leg was the delta xc7s50 routing
           // hotspot (it smeared the crossbar's arbitration mux through the
@@ -2519,7 +2536,7 @@ class RiverGenIpConfig {
           // fiddly to drive from a host model), matching the ROHD SD oracle.
           ownPads: target is! HarborSimTarget,
           fabricKind: fabricKind,
-          dmaOutstanding: dmaOutstanding,
+          dmaOutstanding: dev.params?.outstanding ?? dmaOutstanding,
           dmaAddressWidth: busConfig.addressWidth,
           dmaDataWidth: busConfig.dataWidth,
           busAddressWidth: busConfig.addressWidth,
