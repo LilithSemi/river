@@ -1127,6 +1127,21 @@ class RiverGenIpConfig {
   /// board-backed `dram` device, so this is just "is there one at all".
   bool get hasDdrDevice => devices.any((d) => d.type == 'dram');
 
+  /// The product name of the SoC. `delta_v1` gives `Delta V1`.
+  String get displayName => name
+      .split('_')
+      .where((w) => w.isNotEmpty)
+      .map((w) => w[0].toUpperCase() + w.substring(1))
+      .join(' ');
+
+  /// The product name of a core. `rc1-f` gives `River RC1.f`.
+  static String coreDisplayName(String core) {
+    final dash = core.indexOf('-');
+    if (dash < 0) return 'River ${core.toUpperCase()}';
+    return 'River ${core.substring(0, dash).toUpperCase()}'
+        '.${core.substring(dash + 1)}';
+  }
+
   /// DRAM clock-domain (CDC) frequency: the first `dram` device that sets one.
   int? get ddrClockFrequency {
     for (final d in devices) {
@@ -1559,6 +1574,8 @@ class RiverGenIpConfig {
 
     final soc = HarborSoC(
       name: name,
+      model: displayName,
+      manufacturer: 'Lilith Semiconductor',
       compatible: 'lilith,${name.replaceAll('_', '-')}',
       fabricKind: fabricKind,
       acpiOemId: 'LILSMI',
@@ -1569,18 +1586,20 @@ class RiverGenIpConfig {
       // external reset ORed into that POR, so a press restarts the SoC. The
       // pad is constrained by the generic pin loop; here we just enable the port.
       externalReset: pins.any((p) => p.externalName == 'reset_n'),
-      cpus: coreConfigs
+      cpus: coreConfigs.indexed
           .map(
-            (coreConfig) => HarborCpu(
-              hartId: coreConfig.hartId,
-              isa: coreConfig.isa.dtIsaString,
-              isaBase: coreConfig.isa.dtIsaBase,
-              isaExtensions: coreConfig.isa.dtIsaExtensions,
+            (e) => HarborCpu(
+              model: coreDisplayName(cores[e.$1]),
+              compatible: ['lilith,river-${cores[e.$1].replaceAll('-', '')}'],
+              hartId: e.$2.hartId,
+              isa: e.$2.isa.dtIsaString,
+              isaBase: e.$2.isa.dtIsaBase,
+              isaExtensions: e.$2.isa.dtIsaExtensions,
               clockFrequency: clockFrequency,
               // The CLINT ticks mtime once per bus clock, so the timer's
               // timebase equals the SoC clock.
               timebaseFrequency: clockFrequency,
-              mmu: coreConfig.mmu.hasPaging ? 'riscv,sv39' : null,
+              mmu: e.$2.mmu.hasPaging ? 'riscv,sv39' : null,
             ),
           )
           .toList(),
