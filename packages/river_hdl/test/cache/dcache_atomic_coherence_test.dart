@@ -57,6 +57,7 @@ void main() {
     dc.input('flush').srcConnection! <= flush;
     dc.input('mem_done').srcConnection! <= memDone;
     dc.input('mem_valid').srcConnection! <= memValid;
+    dc.input('mem_last').srcConnection! <= Const(1);
     dc.input('mem_rdata').srcConnection! <= memRdata;
     await dc.build();
 

@@ -136,6 +136,24 @@ Logic bmRemS(Logic a, Logic b, int w) {
 /// value 2^(w-1) is the correct magnitude.
 Logic bmAbs(Logic x, int w) => _abs(x, w);
 
+/// Conditionally negate a word modulo its width.
+/// The first set bit stays unchanged. Only higher bits are inverted.
+Logic conditionalNegate(Logic value, Logic negate) {
+  const groupWidth = 8;
+  final result = <Logic>[];
+  for (var base = 0; base < value.width; base += groupWidth) {
+    final belowGroup = base == 0 ? Const(0) : value.getRange(0, base).or();
+    final invertGroup = negate & belowGroup;
+    for (var bit = base; bit < base + groupWidth && bit < value.width; bit++) {
+      final invert = bit == base
+          ? invertGroup
+          : invertGroup | (negate & value.getRange(base, bit).or());
+      result.add(value[bit] ^ invert);
+    }
+  }
+  return result.reversed.toList().swizzle();
+}
+
 /// Unsigned divide fixup: div-by-zero yields all ones, else the quotient.
 Logic divFixupU(Logic a, Logic b, Logic q, int w) {
   final z = Const(0, width: w);

@@ -139,7 +139,7 @@ lib.extendMkDerivation {
               clockFlags=""
               if [ -f support/nextpnr/clocks.py ]; then
                 python ${./clocks-to-sdc.py} support/nextpnr/clocks.py > support/nextpnr/clocks.sdc
-                clockFlags="--sdc support/nextpnr/clocks.sdc --timing-allow-fail"
+                clockFlags="--sdc support/nextpnr/clocks.sdc"
               fi
               ${lib.optionalString (routerSettings != { }) ''
                 make ${ip.socName}.json
@@ -167,7 +167,9 @@ lib.extendMkDerivation {
             ''
           else
             ''
-              make all
+              make all \
+                ${lib.optionalString (args ? seed) "SEED=${toString seed}"} \
+                ${lib.optionalString (args ? placer) "PNRFLAGS='--placer ${placer}'"}
             ''
         }
 

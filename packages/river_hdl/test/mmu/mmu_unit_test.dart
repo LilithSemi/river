@@ -9,6 +9,86 @@ import 'package:test/test.dart';
 /// Wishbone slave. Prints the bus transaction sequence so the walk FSM can be
 /// inspected cycle-by-cycle.
 void main() {
+  group('port turnaround', () {
+    tearDown(Simulator.reset);
+    for (final fetchFirst in [false, true]) {
+      test(
+        'grants the waiting port at completion, fetch first=$fetchFirst',
+        () async {
+          final clk = SimpleClockGenerator(20).clk;
+          final reset = Logic()..inject(1);
+          final fetch = Logic()..inject(0);
+          final data = Logic()..inject(0);
+          final ack = Logic()..inject(0);
+          final mmu = RiverMmu(
+            clk,
+            reset,
+            fetch,
+            Const(0x1000, width: 64),
+            data,
+            Const(0x2000, width: 64),
+            Const(0),
+            Const(0, width: 64),
+            Const(3, width: 3),
+            ack,
+            Const(0, width: 64),
+            mmuConfig: HarborMmuConfig(
+              mxlen: RiscVMxlen.rv64,
+              pagingModes: const [RiscVPagingMode.bare],
+              tlbLevels: const [],
+              pmp: HarborPmpConfig.none,
+            ),
+            busConfig: WishboneConfig(
+              addressWidth: 64,
+              dataWidth: 64,
+              selWidth: 8,
+            ),
+          );
+          await mmu.build();
+          final first = fetchFirst ? fetch : data;
+          final second = fetchFirst ? data : fetch;
+          final firstDone = fetchFirst ? mmu.ifetchDone : mmu.dportDone;
+          final secondDone = fetchFirst ? mmu.dportDone : mmu.ifetchDone;
+          unawaited(Simulator.run());
+          try {
+            await clk.nextNegedge;
+            reset.inject(0);
+            first.inject(1);
+            await clk.nextNegedge;
+            expect(mmu.wbCyc.value.toBool(), isTrue);
+            expect(mmu.wbAdr.value.toInt(), fetchFirst ? 0x1000 : 0x2000);
+            second.inject(1);
+            ack.inject(1);
+            await clk.nextNegedge;
+            expect(firstDone.value.toBool(), isTrue);
+            expect(mmu.wbCyc.value.toBool(), isFalse);
+            ack.inject(0);
+            // The completing port still presents the old request at this edge.
+            await clk.nextNegedge;
+            expect(firstDone.value.toBool(), isFalse);
+            expect(mmu.wbCyc.value.toBool(), isTrue);
+            expect(mmu.wbAdr.value.toInt(), fetchFirst ? 0x2000 : 0x1000);
+            first.inject(0);
+            ack.inject(1);
+            await clk.nextNegedge;
+            expect(secondDone.value.toBool(), isTrue);
+            expect(firstDone.value.toBool(), isFalse);
+          } finally {
+            await Simulator.endSimulation();
+            await Simulator.simulationEnded;
+          }
+        },
+      );
+    }
+  });
+  for (final (fetchEntries, dataEntries) in [(1, 1), (8, 16)]) {
+    group('TLB entries fetch=$fetchEntries data=$dataEntries', () {
+      _testMmu(fetchEntries, dataEntries);
+    });
+  }
+}
+
+void _testMmu(int fetchEntries, int dataEntries) {
   tearDown(() async {
     await Simulator.reset();
   });
@@ -53,6 +133,8 @@ void main() {
       misoSrc,
       mmuConfig: mmuConfig,
       busConfig: wbConfig,
+      fetchTlbEntries: fetchEntries,
+      dataTlbEntries: dataEntries,
       satpMode: satpMode,
       satpRoot: satpRoot,
     );
@@ -184,6 +266,8 @@ void main() {
         misoSrc,
         mmuConfig: mmuConfig,
         busConfig: wbConfig,
+        fetchTlbEntries: fetchEntries,
+        dataTlbEntries: dataEntries,
         satpMode: Logic(name: 'satpMode', width: 4)..gets(Const(0, width: 4)),
         satpRoot: Const(0, width: 64),
       );
@@ -292,6 +376,8 @@ void main() {
       misoSrc,
       mmuConfig: mmuConfig,
       busConfig: wbConfig,
+      fetchTlbEntries: fetchEntries,
+      dataTlbEntries: dataEntries,
       satpMode: satpMode,
       satpRoot: satpRoot,
     );
@@ -418,6 +504,8 @@ void main() {
       misoSrc,
       mmuConfig: mmuConfig,
       busConfig: wbConfig,
+      fetchTlbEntries: fetchEntries,
+      dataTlbEntries: dataEntries,
       satpMode: satpMode,
       satpRoot: satpRoot,
     );
@@ -541,6 +629,8 @@ void main() {
       misoSrc,
       mmuConfig: mmuConfig,
       busConfig: wbConfig,
+      fetchTlbEntries: fetchEntries,
+      dataTlbEntries: dataEntries,
       satpMode: satpMode,
       satpRoot: satpRoot,
       privMode: priv,
@@ -663,6 +753,8 @@ void main() {
       misoSrc,
       mmuConfig: mmuConfig,
       busConfig: wbConfig,
+      fetchTlbEntries: fetchEntries,
+      dataTlbEntries: dataEntries,
       satpMode: satpMode,
       satpRoot: satpRoot,
       privMode: priv,
@@ -779,6 +871,8 @@ void main() {
       misoSrc,
       mmuConfig: mmuConfig,
       busConfig: wbConfig,
+      fetchTlbEntries: fetchEntries,
+      dataTlbEntries: dataEntries,
       satpMode: satpMode,
       satpRoot: satpRoot,
       privMode: priv,
@@ -894,6 +988,8 @@ void main() {
       misoSrc,
       mmuConfig: mmuConfig,
       busConfig: wbConfig,
+      fetchTlbEntries: fetchEntries,
+      dataTlbEntries: dataEntries,
       satpMode: satpMode,
       satpRoot: satpRoot,
       privMode: priv,

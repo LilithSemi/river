@@ -94,8 +94,19 @@ class IterativeMultiplier extends Module {
     // (width+radix)-bit product. sum = acc + chunkProd, computed at sw bits so it
     // cannot overflow. The low radix bits of sum are finalized product bits; acc
     // carries (sum >> radix) forward, which fits in accw bits (see bound above).
-    final chunk = mr.slice(radix - 1, 0); // radix-bit multiplier slice
-    final chunkProd = (md.zeroExtend(sw) * chunk.zeroExtend(sw));
+    // Capture the first chunk with the operands, then the next chunk while
+    // the accumulator consumes the current product. The cycle count is unchanged.
+    final first = state.eq(sIdle);
+    final productA = mux(first, a, md);
+    final productB = mux(
+      first,
+      b.slice(radix - 1, 0),
+      (mr >>> radix).slice(radix - 1, 0),
+    );
+    final chunkProd = Logic(name: 'chunkProductQ', width: sw);
+    Sequential(clk, [
+      chunkProd < productA.zeroExtend(sw) * productB.zeroExtend(sw),
+    ]);
     final sum = acc.zeroExtend(sw) + chunkProd;
     // Shift the finalized low radix bits into res from the TOP; res is filled
     // top-down over `steps` shifts so the first chunk lands in the lowest bits.
@@ -118,15 +129,7 @@ class IterativeMultiplier extends Module {
     Sequential(clk, [
       If(
         reset,
-        then: [
-          state < sIdle,
-          cnt < 0,
-          md < 0,
-          mr < 0,
-          acc < 0,
-          res < 0,
-          product < 0,
-        ],
+        then: [state < sIdle, cnt < 0, product < 0],
         orElse: [
           Case(state, [
             CaseItem(Const(sIdle, width: 2), [

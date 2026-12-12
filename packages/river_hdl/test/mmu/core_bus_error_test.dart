@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:river/river.dart';
 import 'package:river_hdl/river_hdl.dart';
+import 'package:river_hdl/src/core/memory_request_buffer.dart';
 import 'package:rohd/rohd.dart';
 import 'package:test/test.dart';
 
@@ -20,6 +21,19 @@ int _atomic(int funct, int rd) =>
 
 void main() {
   tearDown(Simulator.reset);
+  for (final ackAndErr in [false, true]) {
+    test(
+      'buffered physical-cache store ACK+ERR=$ackAndErr',
+      () => _run(
+        RiscVMxlen.rv64,
+        true,
+        true,
+        'store',
+        ackAndErr: ackAndErr,
+        forcePhysicalCache: true,
+      ),
+    );
+  }
   for (final xlen in [RiscVMxlen.rv32, RiscVMxlen.rv64]) {
     for (final microcoded in [false, true]) {
       group('${xlen.name} ${microcoded ? "microcoded" : "static"}', () {
@@ -83,6 +97,7 @@ Future<void> _run(
   bool cached,
   String kind, {
   bool ackAndErr = false,
+  bool forcePhysicalCache = false,
 }) async {
   final legacyOoO = kind == 'legacy-ooo';
   final paged = kind.startsWith('pte-') || kind.startsWith('page-');
@@ -109,7 +124,7 @@ Future<void> _run(
       if (xlen == RiscVMxlen.rv64) rv64i,
       rvA,
       rvZicsr,
-      if (paged) rvPriv,
+      if (paged || forcePhysicalCache) rvPriv,
     ],
     type: RiverCoreType.general,
     executionMode: legacyOoO ? ExecutionMode.outOfOrder : ExecutionMode.inOrder,
@@ -126,7 +141,7 @@ Future<void> _run(
         : null,
     mmu: HarborMmuConfig(
       mxlen: xlen,
-      pagingModes: paged
+      pagingModes: paged || forcePhysicalCache
           ? const [RiscVPagingMode.bare, RiscVPagingMode.sv39]
           : const [RiscVPagingMode.bare],
       tlbLevels: const [],
@@ -241,6 +256,9 @@ Future<void> _run(
   }
   core.input('dataBus_DAT_MISO').srcConnection! <= data;
   await core.build();
+  if (forcePhysicalCache) {
+    expect(core.subModules.whereType<RiverMemoryRequestBuffer>(), hasLength(1));
+  }
   Simulator.setMaxSimTime(100000);
   unawaited(Simulator.run());
   int reg(int n) => core.regs.getData(LogicValue.ofInt(n, 5))!.toInt();

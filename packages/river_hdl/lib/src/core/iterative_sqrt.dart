@@ -232,13 +232,21 @@ class IterativeFpSqrt extends Module {
       sticky: rem.or(),
       lsb: root[0],
     );
-    final rounded = root.zeroExtend(n + 1) + roundUp.zeroExtend(n + 1);
-    final carry = rounded[n];
+    // Keep the late rounding decision out of the mantissa carry chain.
+    final rounded = mux<Logic>(
+      roundUp,
+      root.zeroExtend(n + 1) + Const(1, width: n + 1),
+      root.zeroExtend(n + 1),
+    );
+    final carry = root.and() & roundUp;
     // The result exponent is floor(E/2), so the working exponent shifts right
     // arithmetically. Its low bit says the input needed a doubling first.
     final expHalf = [expA[expW - 1], expA.slice(expW - 1, 1)].swizzle();
-    final expBiased =
-        expHalf + Const(bias, width: expW) + carry.zeroExtend(expW);
+    final expBiased = mux<Logic>(
+      carry,
+      expHalf + Const(bias + 1, width: expW),
+      expHalf + Const(bias, width: expW),
+    );
     final computedWide = [
       Const(0),
       expBiased.slice(e - 1, 0),
@@ -261,12 +269,17 @@ class IterativeFpSqrt extends Module {
         sticky: stickyN,
         lsb: root[lowN],
       );
-      final roundedN = sigN.zeroExtend(nN + 1) + roundUpN.zeroExtend(nN + 1);
-      final carryN = roundedN[nN];
-      final expN =
-          expHalf +
-          Const(bias - expOffset, width: expW) +
-          carryN.zeroExtend(expW);
+      final roundedN = mux<Logic>(
+        roundUpN,
+        sigN.zeroExtend(nN + 1) + Const(1, width: nN + 1),
+        sigN.zeroExtend(nN + 1),
+      );
+      final carryN = sigN.and() & roundUpN;
+      final expN = mux<Logic>(
+        carryN,
+        expHalf + Const(bias - expOffset + 1, width: expW),
+        expHalf + Const(bias - expOffset, width: expW),
+      );
       computed = mux<Logic>(
         narrowOut,
         [

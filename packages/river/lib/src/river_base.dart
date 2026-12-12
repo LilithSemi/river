@@ -46,6 +46,9 @@ enum MicrocodeMode {
 
 enum ExecutionMode { inOrder, outOfOrder }
 
+/// Pipeline depth selected by a core profile.
+enum RiverPipelineStages { single, double, three, five }
+
 /// Number of instructions the front-end issues per cycle. `dual` requires
 /// [ExecutionMode.outOfOrder]: only the OoO backend's ROB and issue queue are
 /// built 2-wide.
@@ -227,10 +230,20 @@ class RiverCoreConfig {
   /// unless [microcodeMode] runs the exec unit from the ROM.
   final bool microcodePrefetch;
 
+  /// The rows each operation has in the exec microcode ROM, a power of two,
+  /// or null for a ROM with no gaps. With a value the row address is the
+  /// operation index joined with the step, with no adder.
+  final int? microcodeSlotRows;
+
   /// Keep the last fetched word and read the next word while the instruction
   /// executes, so a sequential fetch needs no memory read. For an in-order
   /// core without [speculativeFetch].
   final bool fetchAhead;
+
+  /// Entries of the translation caches in the MMU for instruction fetches
+  /// and for data. Each must be a power of two.
+  final int fetchTlbEntries;
+  final int dataTlbEntries;
 
   /// Enable the next instruction one cycle after a commit. Without it the core
   /// waits two more cycles for the done flag of the pipeline to fall. For an
@@ -238,6 +251,10 @@ class RiverCoreConfig {
   final bool fastRestart;
 
   final ExecutionMode executionMode;
+
+  /// Pipeline depth for this configuration. Named core tiers fix this value.
+  final RiverPipelineStages pipelineStages;
+
   final IssueWidth issueWidth;
 
   /// Number of instructions retired (committed) per cycle. Independent of
@@ -345,9 +362,13 @@ class RiverCoreConfig {
     this.microcodeMode = MicrocodeMode.none,
     this.microcodeDecodeLanes = 1,
     this.microcodePrefetch = false,
+    this.microcodeSlotRows,
     this.fetchAhead = false,
+    this.fetchTlbEntries = 1,
+    this.dataTlbEntries = 1,
     this.fastRestart = false,
     this.executionMode = ExecutionMode.inOrder,
+    this.pipelineStages = RiverPipelineStages.single,
     this.issueWidth = IssueWidth.single,
     IssueWidth? commitWidth,
     this.writeBufferDepth = 0,
@@ -603,7 +624,8 @@ class RiverCoreConfig {
       'RiverCoreConfig(vendorId: $vendorId, archId: $archId, hartId: $hartId,'
       ' resetVector: $resetVector, clock: $clock, isa: ${isa.implementsString},'
       ' interrupts: $interrupts, mmu: $mmu, microcodeMode: $microcodeMode,'
-      ' executionMode: $executionMode, issueWidth: $issueWidth,'
+      ' executionMode: $executionMode, pipelineStages: $pipelineStages,'
+      ' issueWidth: $issueWidth,'
       ' commitWidth: $commitWidth,'
       ' l1Cache: $l1cache, type: $type,'
       ' icsVersion: $icsVersion, threads: $threads)';

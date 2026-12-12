@@ -75,6 +75,8 @@ Future<(List<(int, int)>, int)> runBuffer(
   int consumeStride = 1, // cycles to wait between consumes (>1 = slow consumer)
   int? redirectAfter,
   int? redirectPc,
+  bool preciseInOrder = false,
+  int? cacheLineBytes,
 }) async {
   final clk = SimpleClockGenerator(20).clk;
   final reset = Logic();
@@ -152,6 +154,9 @@ Future<(List<(int, int)>, int)> runBuffer(
     consume0: consume0,
     consume1: consume1,
     depth: depth,
+    preciseInOrder: preciseInOrder,
+    continuousRequests: preciseInOrder,
+    cacheLineBytes: cacheLineBytes,
   );
   await buf.build();
 
@@ -219,6 +224,110 @@ Future<(List<(int, int)>, int)> runBuffer(
 }
 
 void main() {
+  test(
+    'precise fetch faults at the second half of a cross-line instruction',
+    () async {
+      final clk = SimpleClockGenerator(20).clk;
+      final reset = Logic()..inject(1);
+      final accessFault = Logic()..inject(0);
+      final port = DataPortInterface(64, 64);
+      port.done.inject(0);
+      port.valid.inject(0);
+      port.data.inject(0);
+      final fetch = CompressedFetchBuffer(
+        clk,
+        reset,
+        Const(1),
+        Const(14, width: 64),
+        port,
+        accessFault: accessFault,
+        preciseInOrder: true,
+        continuousRequests: true,
+        cacheLineBytes: 16,
+        depth: 2,
+      );
+      await fetch.build();
+      Simulator.setMaxSimTime(10000);
+      unawaited(Simulator.run());
+      try {
+        await clk.nextNegedge;
+        reset.inject(0);
+        for (var i = 0; i < 10 && !port.en.value.toBool(); i++) {
+          await clk.nextNegedge;
+        }
+        expect(port.en.value.toBool(), isTrue);
+        expect(port.addr.value.toInt(), 8);
+
+        port.data.inject(0x8293 << 48);
+        port.valid.inject(1);
+        port.done.inject(1);
+        await clk.nextNegedge;
+        port.done.inject(0);
+        port.valid.inject(0);
+        await clk.nextNegedge;
+        expect(port.en.value.toBool(), isTrue);
+        expect(port.addr.value.toInt(), 16);
+        expect(fetch.valid0.value.toBool(), isFalse);
+
+        accessFault.inject(1);
+        port.done.inject(1);
+        await clk.nextNegedge;
+        expect(fetch.fetchFault.value.toBool(), isTrue);
+        expect(fetch.output('fetch_access_fault').value.toBool(), isTrue);
+        expect(fetch.output('fetch_fault_tval').value.toInt(), 16);
+        expect(fetch.pc0.value.toInt(), 14);
+      } finally {
+        await Simulator.endSimulation();
+        await Simulator.simulationEnded;
+      }
+    },
+  );
+
+  test('a request on done never carries a stale page', () async {
+    final clk = SimpleClockGenerator(20).clk;
+    final reset = Logic()..inject(1);
+    final port = DataPortInterface(64, 64);
+    port.done.inject(0);
+    port.valid.inject(0);
+    port.data.inject(0);
+    final fetch = CompressedFetchBuffer(
+      clk,
+      reset,
+      Const(1),
+      Const(0xFF8, width: 64),
+      port,
+      preciseInOrder: true,
+      continuousRequests: true,
+      depth: 4,
+    );
+    await fetch.build();
+    Simulator.setMaxSimTime(10000);
+    unawaited(Simulator.run());
+    try {
+      await clk.nextNegedge;
+      reset.inject(0);
+      for (var i = 0; i < 10 && !port.en.value.toBool(); i++) {
+        await clk.nextNegedge;
+      }
+      expect(port.addr.value.toInt(), 0xFF8);
+      port.data.put(0x0001000100010001);
+      port.valid.put(1);
+      port.done.put(1);
+      if (fetch.output('next_request_on_done').value.toBool()) {
+        expect(port.addr.value.toInt(), 0x1000);
+      }
+      await clk.nextNegedge;
+      port.done.inject(0);
+      port.valid.inject(0);
+      await clk.nextNegedge;
+      expect(port.en.value.toBool(), isTrue);
+      expect(port.addr.value.toInt(), 0x1000);
+    } finally {
+      await Simulator.endSimulation();
+      await Simulator.simulationEnded;
+    }
+  });
+
   tearDown(() async {
     await Simulator.reset();
   });
@@ -259,6 +368,20 @@ void main() {
       expect(got[i], expected[i], reason: '32-bit instr $i');
     }
   });
+
+  for (final lineBytes in [16, null]) {
+    test('precise stream crosses a page, line $lineBytes', () async {
+      final (expected, mem) = _layout(stream, base: 0xFF0);
+      final (got, _) = await runBuffer(
+        mem,
+        count: stream.length,
+        startPc: 0xFF0,
+        preciseInOrder: true,
+        cacheLineBytes: lineBytes,
+      );
+      expect(got, expected);
+    });
+  }
 
   test(
     'mixed variable-length stream delivers correct PCs and values',

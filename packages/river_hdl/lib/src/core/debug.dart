@@ -355,6 +355,24 @@ class RiverDebugModule extends Module {
         : dr.getRange(0, 2);
     final scanData = directDmi ? dmiWriteData! : dr.getRange(2, 34);
     final scanAddr = dmiReadAddr;
+    final resumeSelected = scanData[30] & ~scanData[31];
+    final scanAccepted = directDmi
+        ? dmiRequest!
+        : (tckRise & tapNext.eq(sUpdDr) & irReg.eq(_irDmi));
+    // The resume request is a pulse. Drive its inactive value through D.
+    Sequential(clk, [
+      output('resume_req') <
+          (~reset &
+              scanAccepted &
+              scanOp.eq(2) &
+              scanAddr.eq(0x10) &
+              dmactive &
+              ~deactivating &
+              scanData[0] &
+              ~commandBusy &
+              resumeSelected &
+              hartHaltedIn),
+    ]);
     if (directDmi) dmiRdata <= dmiReadVal;
     List<Conditional> writeData(Logic target) => [
       If(
@@ -404,7 +422,6 @@ class RiverDebugModule extends Module {
       sbAddrReg < 0,
       sbWdataReg < 0,
       sbBusy < 0,
-      output('resume_req') < 0,
       regReadReg < 0,
       regWriteReg < 0,
       regAddrReg < 0,
@@ -442,7 +459,6 @@ class RiverDebugModule extends Module {
         ],
         orElse: [
           if (!directDmi) tckPrev < tck,
-          output('resume_req') < Const(0),
           // Acknowledge completion, not request receipt; retain the result
           // through a subsequent halt (including a quick single-step halt).
           If(
@@ -583,11 +599,10 @@ class RiverDebugModule extends Module {
                                     then: [
                                       haltReqReg < scanData[31],
                                       If(
-                                        scanData[30] & ~scanData[31],
+                                        resumeSelected,
                                         then: [
                                           resumeAck < 0,
                                           resumePending < hartHaltedIn,
-                                          output('resume_req') < hartHaltedIn,
                                         ],
                                       ),
                                     ],

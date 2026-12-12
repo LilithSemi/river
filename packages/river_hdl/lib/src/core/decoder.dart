@@ -34,6 +34,10 @@ abstract class InstructionDecoder extends Module {
 
   /// The index a cycle before [done] where the decoder knows it, else [index].
   Logic get indexEarly => index;
+
+  /// The value that [index] takes at the next clock edge, where the decoder
+  /// can give it.
+  Logic? get indexNext => null;
   Logic get counter => output('counter');
 
   /// The PC of the instruction whose decode is on the outputs. Passed in
@@ -734,8 +738,27 @@ class StaticInstructionDecoder extends InstructionDecoder {
   });
 
   @override
+  Logic? get indexNext => output('indexNext');
+
+  @override
   List<Conditional> decode(Logic instr) {
     final decodeMap = lookupDecode(instr);
+
+    // The same priority as the block below, as a wire.
+    Logic next = Const(0, width: index.width);
+    for (final mapEntry in decodeMap.entries.toList().reversed) {
+      next = mux(
+        mapEntry.value,
+        Const(mapEntry.key.opIndex, width: index.width),
+        next,
+      );
+    }
+    addOutput('indexNext', width: index.width) <=
+        mux(
+          input('reset') | ~input('enable'),
+          Const(0, width: index.width),
+          next,
+        );
 
     return [
       If.block([

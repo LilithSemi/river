@@ -3,6 +3,32 @@ import 'package:river_hdl/river_hdl.dart';
 import 'package:test/test.dart';
 
 void main() {
+  group('ECP5 speed grade', () {
+    test('parses and forwards each supported grade', () {
+      for (final grade in ['6', '7', '8']) {
+        final target =
+            Target.parse('ecp5:lfe5u-85f:CABGA381:speed=$grade') as FpgaTarget;
+        final harbor =
+            target.toHarborTarget(topCell: 'TopCell', frequency: 60000000)
+                as HarborFpgaTarget;
+        expect(target.speedGrade, grade);
+        expect(harbor.speedGrade, grade);
+      }
+    });
+
+    test('rejects invalid grades and other vendors', () {
+      for (final spec in [
+        'ecp5:lfe5u-85f:CABGA381:speed=5',
+        'ecp5:lfe5u-85f:CABGA381:speed=9',
+        'ecp5:lfe5u-85f:CABGA381:speed=fast',
+        'spartan7:xc7s50:csga324:speed=8',
+        'ice40:up5k:sg48:speed=8',
+      ]) {
+        expect(() => Target.parse(spec), throwsA(isA<FormatException>()));
+      }
+    });
+  });
+
   group('Target.parse - optional Spartan-7 mapping cost', () {
     test('parses an explicit positive LUT6 cost', () {
       final target = Target.parse('spartan7:xc7s50:csga324:lut6cost=5');
@@ -150,11 +176,11 @@ void main() {
     });
 
     test('dram addr:size:board (no params)', () {
-      final d = Device.parse('dram:0x80000000:128M:arty-s7-x8');
+      final d = Device.parse('dram:0x80000000:256M:arty-s7');
       expect(d.type, 'dram');
       expect(d.address, 0x80000000);
-      expect(d.size, 128 * 1024 * 1024);
-      expect(d.board, 'arty-s7-x8');
+      expect(d.size, 256 * 1024 * 1024);
+      expect(d.board, 'arty-s7');
       expect(d.ddrBoard, isNotNull);
       expect(d.params, isNull);
     });
@@ -163,11 +189,18 @@ void main() {
   group('Device.parse - params', () {
     test('dram with ddr clock params', () {
       final d = Device.parse(
-        'dram:0x80000000:128M:arty-s7-x8:clockfreq=200000000',
+        'dram:0x80000000:256M:arty-s7:clockfreq=200000000',
       );
-      expect(d.board, 'arty-s7-x8');
+      expect(d.board, 'arty-s7');
       expect(d.params, isNotNull);
       expect(d.params!.clockFreq, 200000000);
+    });
+
+    test('sdram with and without a clock param', () {
+      final fast = Device.parse('sdram:0x80000000:32M:clockfreq=100000000');
+      expect(fast.board, isNull);
+      expect(fast.params!.clockFreq, 100000000);
+      expect(Device.parse('sdram:0x80000000:32M').params, isNull);
     });
 
     test('train=hw|runtime is the only training-related key', () {
@@ -248,6 +281,175 @@ void main() {
       expect(d.address, 0x100000);
       expect(d.params!.path, 'weir-fsbl.bin');
     });
+
+    test('flash with a write port and read-only partitions', () {
+      final d = Device.parse(
+        'flash:0x20000000:16M:ulx3s:ctrl=0x10002000,ro=fpga-bitstream+fsbl',
+      );
+      expect(d.board, 'ulx3s');
+      expect(d.params!.ctrl, 0x10002000);
+      expect(d.params!.readOnly, ['fpga-bitstream', 'fsbl']);
+    });
+
+    test('ro=none is an empty list and no ro is null', () {
+      expect(Device.parse('flash:0:16M:ro=none').params!.readOnly, isEmpty);
+      final d = Device.parse('flash:0:16M:ctrl=0x1000');
+      expect(d.params!.readOnly, isNull);
+      expect(Device.parse('flash:0:16M').params, isNull);
+    });
+  });
+
+  group('flash write port', () {
+    RiverGenIpConfig cfg(String flash) => RiverGenIpConfig(
+      name: 'f',
+      cores: const ['rc1-s'],
+      devices: [
+        Device.parse(flash),
+        Device.parse('sram:0x08000000:64K'),
+        Device.parse('uart:0x10000000:ns16550a'),
+      ],
+    );
+
+    List<String> roLabels(List<String>? readOnly) => [
+      for (final p in flashLayout(
+        const HarborFpgaTarget.ecp5(device: 'lfe5u-85f', package: 'CABGA381'),
+        16 << 20,
+        readOnly: readOnly,
+      ).partitions)
+        if (p.osReadOnly) p.label,
+    ];
+
+    test('the control window is an io region of the PMA', () {
+      final pma = cfg('flash:0x20000000:16M:ctrl=0x10002000').buildPmaConfig();
+      final ctrl = pma.regions.singleWhere((r) => r.start == 0x10002000);
+      expect(ctrl.size, 0x1000);
+      expect(ctrl.memoryType, HarborPmaMemoryType.io);
+      expect(ctrl.writable, isTrue);
+    });
+
+    test('no ctrl leaves the PMA as it was', () {
+      final pma = cfg('flash:0x20000000:16M').buildPmaConfig();
+      expect(pma.regions.map((r) => r.start), [
+        0x08000000,
+        0x10000000,
+        0x20000000,
+      ]);
+    });
+
+    test('a control window on another device is an error', () {
+      expect(
+        () => cfg('flash:0x20000000:16M:ctrl=0x10000000').buildPmaConfig(),
+        throwsA(isA<ArgumentError>()),
+      );
+    });
+
+    test('river-vars is read-only by default', () {
+      expect(roLabels(null), ['river-vars']);
+    });
+
+    test('ro replaces the default set', () {
+      expect(roLabels(['fpga-bitstream', 'fsbl']), [
+        'fpga-bitstream',
+        'river-fsbl',
+      ]);
+      expect(roLabels(['river-firmware']), ['river-firmware']);
+      expect(roLabels(const []), isEmpty);
+    });
+
+    test('ro does not move a partition', () {
+      const target = HarborFpgaTarget.ecp5(
+        device: 'lfe5u-85f',
+        package: 'CABGA381',
+      );
+      final a = flashLayout(target, 16 << 20).partitions;
+      final b = flashLayout(target, 16 << 20, readOnly: const []).partitions;
+      expect(
+        [for (final p in b) (p.label, p.offset, p.size)],
+        [for (final p in a) (p.label, p.offset, p.size)],
+      );
+    });
+
+    test('an unknown partition throws and names the labels', () {
+      expect(
+        () => roLabels(['bootloader']),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.toString(),
+            'message',
+            allOf(
+              contains('bootloader'),
+              contains(
+                'fpga-bitstream, river-fsbl, river-firmware, river-vars',
+              ),
+            ),
+          ),
+        ),
+      );
+    });
+
+    test('an ASIC layout has no fpga-bitstream partition', () {
+      expect(
+        () => flashLayout(null, 16 << 20, readOnly: ['fpga-bitstream']),
+        throwsArgumentError,
+      );
+    });
+  });
+
+  group('unit-id device', () {
+    RiverGenIpConfig cfg(String target) => RiverGenIpConfig(
+      name: 'unit_id_test',
+      cores: const ['rc1-n'],
+      clockFrequency: 48000000,
+      oscFrequencyOverride: 48000000,
+      target: Target.parse(target),
+      devices: [
+        Device.parse('sram:0x80000000:4K'),
+        Device.parse('plic:0x04000000'),
+        Device.parse('uart:0x10000000:ns16550a'),
+        Device.parse('unit-id:0x10003000'),
+      ],
+    );
+
+    test('parses as an MMIO device with a 4 KiB window', () {
+      final d = Device.parse('unit-id:0x10003000');
+      expect(d.type, 'unit-id');
+      expect(d.address, 0x10003000);
+      expect(d.isMemoryBacked, isFalse);
+      expect(d.effectiveSize, 0x1000);
+    });
+
+    test('the window is an io region of the PMA', () {
+      final pma = cfg('spartan7:xc7s50:csga324').buildPmaConfig();
+      final region = pma.regions.singleWhere((r) => r.start == 0x10003000);
+      expect(region.size, 0x1000);
+      expect(region.memoryType, HarborPmaMemoryType.io);
+    });
+
+    test('a Xilinx target builds the block and the device tree node', () async {
+      final soc = await cfg('spartan7:xc7s50:csga324').buildSoC();
+      final unit = soc.peripherals.whereType<HarborUnitId>().single;
+      expect(unit.baseAddress, 0x10003000);
+      expect(unit.source, HarborUnitIdSource.dna57);
+      expect(unit.clockDivide, 4);
+      // The block has no interrupt, so it adds no PLIC source.
+      expect(soc.peripherals.whereType<HarborPlic>().single.sources, 3);
+      final dts = soc.generateDts();
+      expect(dts, contains('unit-id'));
+      expect(dts, contains('harbor,id-source = "dna57";'));
+    });
+
+    test('an ECP5 target is an error that names the cause', () {
+      expect(
+        cfg('ecp5:lfe5u-85f:CABGA381').buildSoC(),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.toString(),
+            'message',
+            contains('the target has no unit ID source'),
+          ),
+        ),
+      );
+    });
   });
 
   group('Device.parse - addressless', () {
@@ -279,7 +481,7 @@ void main() {
 
     test('dram size mismatch against the part throws', () {
       expect(
-        () => Device.parse('dram:0x80000000:64M:arty-s7-x8'),
+        () => Device.parse('dram:0x80000000:64M:arty-s7'),
         throwsA(isA<ArgumentError>()),
       );
     });
@@ -293,7 +495,7 @@ void main() {
 
     test('unknown param key throws', () {
       expect(
-        () => Device.parse('dram:0x80000000:128M:arty-s7-x8:nonsense=1'),
+        () => Device.parse('dram:0x80000000:256M:arty-s7:nonsense=1'),
         throwsFormatException,
       );
     });
@@ -314,8 +516,8 @@ void main() {
         name: 'two_dram',
         cores: const ['rc1-s'],
         devices: [
-          Device.parse('dram:0x80000000:128M:arty-s7-x8:clockfreq=200000000'),
-          Device.parse('dram:0x90000000:128M:arty-s7-x8:clockfreq=333333333'),
+          Device.parse('dram:0x80000000:256M:arty-s7:clockfreq=200000000'),
+          Device.parse('dram:0x90000000:256M:arty-s7:clockfreq=333333333'),
           Device.parse('uart:0x10000000:ns16550a'),
         ],
       );
@@ -378,6 +580,19 @@ void main() {
         devices: [Device.parse('uart:0x10000000:ns16550a')],
       );
       expect(config.fpgaPinMap['clk'], 'Z99');
+    });
+
+    test('ULX3S exposes the opt-in ESP32 reset output', () async {
+      final config = RiverGenIpConfig(
+        name: 'ulx3s_esp32_reset_test',
+        cores: const ['rc1-s'],
+        boardName: 'ulx3s-85f',
+        pins: [PinAssignment.parse('wifi_en=F1')],
+        devices: [Device.parse('uart:0x10000000:ns16550a')],
+      );
+      final soc = await config.buildSoC();
+      expect(soc.outputs, contains('wifi_en'));
+      expect(config.fpgaPinMap['wifi_en'], 'F1');
     });
 
     test('spi device iface=pmod@ja binds the four SPI pads to JA sites', () {

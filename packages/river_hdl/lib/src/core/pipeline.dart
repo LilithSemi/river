@@ -9,6 +9,8 @@ import 'decoder.dart';
 import 'exec.dart';
 import 'compressed_fetch_buffer.dart';
 import 'fetcher.dart';
+import 'in_order_fetch.dart';
+import 'in_order_stage.dart';
 import 'prefetch_fetcher.dart';
 import 'pipelined_fetcher.dart';
 import 'fu_alu.dart';
@@ -49,6 +51,7 @@ class RiverPipeline extends Module {
   Logic get memGuest => output('memGuest');
   Logic get fence => output('fence');
   Logic get dataFence => output('dataFence');
+  Logic get xlateFence => output('xlateFence');
   Logic get interruptHold => output('interruptHold');
   Logic get counter => output('counter');
 
@@ -74,12 +77,21 @@ class RiverPipeline extends Module {
     DataPortInterface? microcodeDecodeRead,
     DataPortInterface? microcodeKeyRead,
     DataPortInterface? microcodeExecRead, {
+    int fpProductSplit = 0,
+    bool usePrefixNegate = false,
+    bool localIdleClear = false,
+    Logic? executionReset,
+    Logic? arithmeticReset,
+    Logic? fpArithmeticReset,
+    Logic? fpSqrtReset,
     bool useOoO = false,
     bool speculative = false,
     bool dualDispatch = false,
     bool prefetchFetch = false,
     int prefetchDepth = 2,
     int fetchOutstanding = 1,
+    bool bufferedPhysicalFetch = false,
+    int? fetchCacheLineBytes,
     FetchReadInterface? fetchReadPort,
     BranchPredictor branchPredictor = BranchPredictor.none,
     LoadStoreQueue loadStoreQueue = LoadStoreQueue.none,
@@ -91,7 +103,11 @@ class RiverPipeline extends Module {
     bool microcodePrefetch = false,
     bool fetchAhead = false,
     bool fastRestart = false,
+    // With fastRestart, consumers may opt out of zeroing these wide payloads
+    // while idle if they use nextPc/nextSp only when done is asserted.
+    bool maskIdleNextPcSp = true,
     Logic? fetchFlush,
+    Logic? currentPcNext,
     bool hasSupervisor = false,
     bool enableMisalignedLoads = false,
     bool exactMemoryReads = false,
@@ -154,10 +170,29 @@ class RiverPipeline extends Module {
   }) {
     clk = addInput('clk', clk);
     reset = addInput('reset', reset);
+    final executionResetIn = executionReset == null
+        ? reset
+        : addInput('executionReset', executionReset);
+    if (arithmeticReset != null) {
+      arithmeticReset = addInput('arithmeticReset', arithmeticReset);
+    }
+    if (fpArithmeticReset != null) {
+      fpArithmeticReset = addInput('fpArithmeticReset', fpArithmeticReset);
+    }
+    if (fpSqrtReset != null) {
+      fpSqrtReset = addInput('fpSqrtReset', fpSqrtReset);
+    }
     enable = addInput('enable', enable);
 
     currentSp = addInput('currentSp', currentSp, width: mxlen.size);
     currentPc = addInput('currentPc', currentPc, width: mxlen.size);
+    if (currentPcNext != null) {
+      currentPcNext = addInput(
+        'currentPcNext',
+        currentPcNext,
+        width: mxlen.size,
+      );
+    }
     currentMode = addInput('currentMode', currentMode, width: 3);
 
     if (csrRead != null) {
@@ -429,6 +464,7 @@ class RiverPipeline extends Module {
     addOutput('memGuest');
     addOutput('fence');
     addOutput('dataFence');
+    addOutput('xlateFence');
     addOutput('interruptHold');
     addOutput('counter', width: counterWidth);
 
@@ -447,9 +483,27 @@ class RiverPipeline extends Module {
     // cycle via consume0/consume1 (driven in the OoO section below). This
     // replaces the old two-FetchUnit lane1=lane0+4 scheme, which could not align
     // variable-length instructions. See project_hdl_dualissue / prefetch buffer.
-    final useCompressedFetch = dualDispatch;
-    final bufConsume0 = useCompressedFetch ? Logic(name: 'bufConsume0') : null;
-    final bufConsume1 = useCompressedFetch ? Logic(name: 'bufConsume1') : null;
+    final independentFrontend = !useOoO && fastRestart && fetchAhead;
+    final fetchConsume = independentFrontend
+        ? Logic(name: 'fetchConsume')
+        : null;
+    final frontFlush = independentFrontend ? Logic(name: 'frontFlush') : null;
+    final decodeBubble = independentFrontend
+        ? Logic(name: 'decodeBubble')
+        : null;
+    final retireStage = independentFrontend ? Logic(name: 'retireStage') : null;
+    final frontFlushInput = independentFrontend && fetchFlush != null
+        ? addInput('fetchFlush', fetchFlush)
+        : Const(0);
+    final useBufferedInOrderFetch =
+        bufferedPhysicalFetch && independentFrontend;
+    final useCompressedFetch = dualDispatch || useBufferedInOrderFetch;
+    final bufConsume0 = useBufferedInOrderFetch
+        ? fetchConsume
+        : dualDispatch
+        ? Logic(name: 'bufConsume0')
+        : null;
+    final bufConsume1 = dualDispatch ? Logic(name: 'bufConsume1') : null;
 
     // The pipelined prefetch fetcher (single-issue, non-compressed, speculative
     // OoO only, see config validation) fetches one ahead into a FIFO so fetch
@@ -475,21 +529,38 @@ class RiverPipeline extends Module {
         !usePipelined;
     CompressedFetchBuffer? cfb;
     final Logic fetchOutDone, fetchOutValid, fetchOutResult, fetchOutPc;
+    final nextFetchOnDone = bufferedPhysicalFetch
+        ? addOutput('next_fetch_on_done')
+        : null;
+    if (nextFetchOnDone != null && !useBufferedInOrderFetch) {
+      nextFetchOnDone <= Const(0);
+    }
     if (useCompressedFetch) {
       cfb = CompressedFetchBuffer(
         clk,
         reset,
-        enable,
+        useBufferedInOrderFetch ? Const(1) : enable,
         currentPc,
         memFetchRead,
-        redirect: fetchRedirect,
-        redirectPc: fetchRedirectPc,
+        redirect: useBufferedInOrderFetch ? frontFlush : fetchRedirect,
+        redirectPc: useBufferedInOrderFetch ? currentPc : fetchRedirectPc,
         consume0: bufConsume0,
         consume1: bufConsume1,
         fault: ifetchFaultIn,
-        depth: prefetchDepth < 4 ? 4 : prefetchDepth,
+        accessFault: ifetchAccessFaultIn,
+        preciseInOrder: useBufferedInOrderFetch,
+        continuousRequests: useBufferedInOrderFetch,
+        cacheLineBytes: fetchCacheLineBytes,
+        depth: useBufferedInOrderFetch && memFetchRead.data.width == 64
+            ? 2
+            : prefetchDepth < 4
+            ? 4
+            : prefetchDepth,
       );
       fetcher = cfb;
+      if (useBufferedInOrderFetch) {
+        nextFetchOnDone! <= cfb.output('next_request_on_done');
+      }
       // Lane 0 = the buffer's first instruction. valid0 already gates on enable,
       // so present `done` high → fetchDone == valid0.
       fetchOutDone = Const(1);
@@ -536,6 +607,18 @@ class RiverPipeline extends Module {
               redirectPc: fetchRedirectPc,
               depth: prefetchDepth,
             )
+          : independentFrontend
+          ? InOrderFetch(
+              clk,
+              reset,
+              currentPc,
+              memFetchRead,
+              consume: fetchConsume!,
+              flush: frontFlush!,
+              hasCompressed: hasCompressed,
+              fault: ifetchFaultIn,
+              accessFault: ifetchAccessFaultIn,
+            )
           : FetchUnit(
               clk,
               reset,
@@ -570,7 +653,7 @@ class RiverPipeline extends Module {
         ? cfb!.fetchFault
         : Const(0);
 
-    final fetchAccessFaultSig = usePlainFetchUnit
+    final fetchAccessFaultSig = usePlainFetchUnit || useBufferedInOrderFetch
         ? fetcher.output('fetch_access_fault')
         : Const(0);
 
@@ -581,7 +664,10 @@ class RiverPipeline extends Module {
       return sig.zeroExtend(targetWidth);
     }
 
-    final fetchDone = fetchOutDone & fetchOutValid & enable;
+    final fetchDone =
+        fetchOutDone &
+        fetchOutValid &
+        (independentFrontend ? ~decodeBubble! & ~frontFlush! : enable);
 
     // The fetcher's PC of the delivered instruction flows through the decoder
     // (pcIn → pcOut), registered with the decode, so PC + instruction + decode
@@ -615,6 +701,114 @@ class RiverPipeline extends Module {
     final decodeDone = decoder0.done;
     final decodeValid = decoder0.valid;
 
+    Logic execInputDone = fetchOutDone & decodeDone;
+    Logic execInputValid = fetchOutValid & decodeValid;
+    Logic execIndex = decoder0.index;
+    Logic execIndexEarly = decoder0.indexEarly;
+    Logic? execIndexNext = decoder0.indexNext;
+    var execFields = decoder0.fields;
+    var execTypes = decoder0.instrTypeMap;
+    Logic execFetchFault = fetchFaultSig;
+    Logic execFetchAccessFault = fetchAccessFaultSig;
+    Logic? execFetchFaultTval = usePlainFetchUnit || useBufferedInOrderFetch
+        ? fetcher.output('fetch_fault_tval')
+        : null;
+    Logic execInstruction = decoder0.instructionOut;
+    Logic execPcMatches = Const(1);
+    Logic queuedMismatch = Const(0);
+    Logic? queuedIllegal;
+    Logic? queuedReady;
+    if (independentFrontend) {
+      final payloads = <String, Logic>{
+        'index': decoder0.index,
+        'valid': decodeValid,
+        'pc': decoder0.pcOut,
+        'instruction': decoder0.instructionOut,
+        'fault': fetchFaultSig,
+        'accessFault': fetchAccessFaultSig,
+        'faultTval': fetcher.output('fetch_fault_tval'),
+        for (final e in decoder0.fields.entries) 'field_${e.key}': e.value,
+        for (final e in decoder0.instrTypeMap.entries) 'type_${e.key}': e.value,
+      };
+      final decodedValid = decodeDone & fetchDone;
+      final decoded = InOrderStage(
+        clk,
+        reset,
+        frontFlush!,
+        decodedValid,
+        payloads.values.toList().reversed.toList().swizzle(),
+        retireStage!,
+        name: 'decode_stage',
+      );
+      final values = <String, Logic>{};
+      var offset = 0;
+      for (final e in payloads.entries) {
+        values[e.key] = decoded.outputData.getRange(
+          offset,
+          offset + e.value.width,
+        );
+        offset += e.value.width;
+      }
+      final accepted = decodedValid & decoded.inputReady;
+      fetchConsume! <= accepted;
+      Sequential(clk, [
+        If(
+          reset | frontFlush,
+          then: [decodeBubble! < 0],
+          orElse: [decodeBubble! < accepted],
+        ),
+      ]);
+      execInputDone = decoded.outputValid;
+      execInputValid = values['valid']!;
+      execIndex = mux(
+        decoded.outputValid,
+        values['index']!,
+        Const(0, width: values['index']!.width),
+      );
+      execIndexEarly = execIndex;
+      execIndexNext = decoded.outputDataNextUnreset.getRange(
+        0,
+        execIndex.width,
+      );
+      execInstruction = values['instruction']!;
+      execFields = {
+        for (final e in decoder0.fields.entries)
+          e.key: values['field_${e.key}']!,
+      };
+      execTypes = {
+        for (final e in decoder0.instrTypeMap.entries)
+          e.key: values['type_${e.key}']!,
+      };
+      execFetchFault = values['fault']!;
+      execFetchAccessFault = values['accessFault']!;
+      execFetchFaultTval = values['faultTval']!;
+      if (currentPcNext == null) {
+        execPcMatches = values['pc']!.eq(currentPc);
+      } else {
+        final pcOffset = payloads['index']!.width + payloads['valid']!.width;
+        final queuedPcNext = decoded.outputDataNext.getRange(
+          pcOffset,
+          pcOffset + mxlen.size,
+        );
+        final match = Logic(name: 'execPcMatch');
+        final illegal = Logic(name: 'execIllegal');
+        final ready = Logic(name: 'execReady');
+        final matchNext = queuedPcNext.eq(currentPcNext);
+        final validNext = decoded.outputDataNext[payloads['index']!.width];
+        // Predict the next head's illegal-instruction decision with its PC
+        // match, so fence and cache control do not repeat the decode cone.
+        Sequential(clk, [
+          match < matchNext,
+          illegal < decoded.outputPresentNext & ~validNext & matchNext,
+          ready < decoded.outputPresentNext & validNext & matchNext,
+        ]);
+        execPcMatches = match;
+        queuedIllegal = illegal & ~reset & ~frontFlush;
+        queuedReady = ready & ~reset & ~frontFlush;
+      }
+      queuedMismatch = decoded.outputValid & ~execPcMatches;
+    }
+
     // Lane-1 decoder (dual-dispatch). Static decoder only (dual-dispatch
     // requires speculative + non-microcoded; see config validation).
     final fetchDone1 = dualDispatch ? (cfb!.valid1 & enable) : null;
@@ -639,21 +833,21 @@ class RiverPipeline extends Module {
       // =======================================================================
 
       final readyExecution =
-          (fetchOutValid & fetchOutDone & decodeValid & decodeDone).named(
-            'readyExecution',
-          );
+          ((queuedReady ?? (execInputDone & execInputValid & execPcMatches)) &
+                  (independentFrontend ? enable : Const(1)))
+              .named('readyExecution');
 
       final exec = microcodeExecRead != null
           ? DynamicExecutionUnit(
               clk,
-              reset,
+              executionResetIn,
               readyExecution,
               currentSp,
               currentPc,
               currentMode,
-              decoder0.index,
-              decoder0.instrTypeMap,
-              decoder0.fields,
+              execIndex,
+              execTypes,
+              execFields,
               csrRead,
               csrWrite,
               memExecRead,
@@ -662,6 +856,12 @@ class RiverPipeline extends Module {
               rs2Read,
               rdWrite,
               microcodeExecRead,
+              fpProductSplit: fpProductSplit,
+              usePrefixNegate: usePrefixNegate,
+              localIdleClear: localIdleClear,
+              arithmeticReset: arithmeticReset,
+              fpArithmeticReset: fpArithmeticReset,
+              fpSqrtReset: fpSqrtReset,
               hasSupervisor: hasSupervisor,
               hasUser: hasUser,
               microcode: microcode,
@@ -676,11 +876,9 @@ class RiverPipeline extends Module {
               mstateen0Se0: mstateen0Se0,
               hstateen0Se0: hstateen0Se0,
               memFaultGuest: memFaultGuest,
-              fetchFault: fetchFaultSig,
-              fetchAccessFault: fetchAccessFaultSig,
-              fetchFaultTval: usePlainFetchUnit
-                  ? fetcher.output('fetch_fault_tval')
-                  : null,
+              fetchFault: execFetchFault,
+              fetchAccessFault: execFetchAccessFault,
+              fetchFaultTval: execFetchFaultTval,
               memAccessFault: memAccessFaultIn,
               enableMisalignedLoads: enableMisalignedLoads,
               exactMemoryReads: exactMemoryReads,
@@ -696,19 +894,20 @@ class RiverPipeline extends Module {
               fpRdPort: fpRdPort,
               microcodePrefetch: microcodePrefetch,
               microcodeInvalidate: rowFlushIn,
-              instrIndexEarly: decoder0.indexEarly,
+              instrIndexEarly: execIndexEarly,
+              instrIndexNext: execIndexNext,
               counterWidth: counterWidth,
             )
           : StaticExecutionUnit(
               clk,
-              reset,
+              executionResetIn,
               readyExecution,
               currentSp,
               currentPc,
               currentMode,
-              decoder0.index,
-              decoder0.instrTypeMap,
-              decoder0.fields,
+              execIndex,
+              execTypes,
+              execFields,
               csrRead,
               csrWrite,
               memExecRead,
@@ -716,6 +915,12 @@ class RiverPipeline extends Module {
               rs1Read,
               rs2Read,
               rdWrite,
+              fpProductSplit: fpProductSplit,
+              usePrefixNegate: usePrefixNegate,
+              localIdleClear: localIdleClear,
+              arithmeticReset: arithmeticReset,
+              fpArithmeticReset: fpArithmeticReset,
+              fpSqrtReset: fpSqrtReset,
               hasSupervisor: hasSupervisor,
               hasUser: hasUser,
               microcode: microcode,
@@ -731,11 +936,9 @@ class RiverPipeline extends Module {
               mstateen0Se0: mstateen0Se0,
               hstateen0Se0: hstateen0Se0,
               memFaultGuest: memFaultGuest,
-              fetchFault: fetchFaultSig,
-              fetchAccessFault: fetchAccessFaultSig,
-              fetchFaultTval: usePlainFetchUnit
-                  ? fetcher.output('fetch_fault_tval')
-                  : null,
+              fetchFault: execFetchFault,
+              fetchAccessFault: execFetchAccessFault,
+              fetchFaultTval: execFetchFaultTval,
               memAccessFault: memAccessFaultIn,
               enableMisalignedLoads: enableMisalignedLoads,
               exactMemoryReads: exactMemoryReads,
@@ -752,6 +955,15 @@ class RiverPipeline extends Module {
               counterWidth: counterWidth,
             );
 
+      if (csrRead != null) {
+        addOutput('csrReadAddressNext', width: 12) <=
+            exec.output('csrReadAddressNext');
+      }
+      if (csrWrite != null) {
+        addOutput('csrWriteAddressNext', width: 12) <=
+            exec.output('csrWriteAddressNext');
+      }
+
       final execDone = exec.done;
       final execValid = exec.valid;
 
@@ -763,9 +975,11 @@ class RiverPipeline extends Module {
       // here so the core faults at once instead of silently advancing past it
       // (which let a bad PC sled forward through zeroed memory).
       final decodeIllegal =
-          (fetchOutValid & fetchOutDone & decodeDone & ~decodeValid).named(
-            'decodeIllegal',
-          );
+          (independentFrontend
+                  ? (queuedIllegal ??
+                        (execInputDone & ~execInputValid & execPcMatches))
+                  : fetchOutValid & fetchOutDone & decodeDone & ~decodeValid)
+              .named('decodeIllegal');
       final illegalCause = Const(2, width: 6); // illegal instruction
       final illegalIsIntr = Const(0);
       final Logic illegalTrapMode;
@@ -813,10 +1027,16 @@ class RiverPipeline extends Module {
           Const(0, width: normal.width),
         );
         Logic zero(Logic like) => Const(0, width: like.width);
-        done <= pick(Const(1), fetchOutDone & decodeDone & execDone) & enable;
-        valid <= pick(Const(1), fetchOutValid & decodeValid & execValid);
-        nextSp <= pick(currentSp, exec.nextSp);
-        nextPc <= pick(illegalTrapPc, exec.nextPc);
+        done <= pick(Const(1), execInputDone & execDone) & enable;
+        valid <= pick(Const(1), execInputValid & execValid);
+        nextSp <=
+            (maskIdleNextPcSp
+                ? pick(currentSp, exec.nextSp)
+                : mux(decodeIllegal, currentSp, exec.nextSp));
+        nextPc <=
+            (maskIdleNextPcSp
+                ? pick(illegalTrapPc, exec.nextPc)
+                : mux(decodeIllegal, illegalTrapPc, exec.nextPc));
         nextMode <= pick(illegalTrapMode, exec.nextMode);
         trap <= pick(Const(1), exec.trap);
         trapCause <= pick(illegalCause, exec.trapCause);
@@ -828,6 +1048,7 @@ class RiverPipeline extends Module {
         returnLevel <= pick(zero(exec.returnLevel), exec.returnLevel);
         fence <= pick(Const(0), exec.fence);
         dataFence <= pick(Const(0), exec.dataFence);
+        xlateFence <= pick(Const(0), exec.xlateFence);
         // interruptHold keeps its value between instructions.
         final holdReg = Logic(name: 'interruptHoldReg');
         final holdNow = mux(decodeIllegal, Const(0), exec.interruptHold);
@@ -866,6 +1087,7 @@ class RiverPipeline extends Module {
               returnLevel < 0,
               fence < 0,
               dataFence < 0,
+              xlateFence < 0,
               counter < 0,
             ],
             orElse: [
@@ -890,13 +1112,13 @@ class RiverPipeline extends Module {
                   returnLevel < 0,
                   fence < 0,
                   dataFence < 0,
+                  xlateFence < 0,
                   interruptHold < 0,
                   If(enable, then: [counter < (counter + 1)]),
                 ],
                 orElse: [
-                  doneHeld <
-                      fetchOutDone & decodeDone & execDone & stillEnabled,
-                  valid < fetchOutValid & decodeValid & execValid,
+                  doneHeld < execInputDone & execDone & stillEnabled,
+                  valid < execInputValid & execValid,
                   nextSp < exec.nextSp,
                   nextPc < exec.nextPc,
                   nextMode < exec.nextMode,
@@ -910,6 +1132,7 @@ class RiverPipeline extends Module {
                   returnLevel < exec.returnLevel,
                   fence < exec.fence,
                   dataFence < exec.dataFence,
+                  xlateFence < exec.xlateFence,
                   interruptHold < exec.interruptHold,
                   If(enable, then: [counter < (counter + 1)]),
                 ],
@@ -923,6 +1146,45 @@ class RiverPipeline extends Module {
       output('memGuest') <= exec.memGuest;
       output('misalignedLoad') <= exec.misalignedLoad;
       output('loadSize') <= exec.loadSize;
+      if (independentFrontend) {
+        final commit = done & enable;
+        retireStage! <= commit;
+        final pendingFlush = Logic(name: 'frontFlushPending');
+        final externalFlush = frontFlushInput | (rowFlushIn ?? Const(0));
+        final instructionLength = mux<Logic>(
+          execInstruction.getRange(0, 2).eq(3),
+          Const(4, width: mxlen.size),
+          Const(2, width: mxlen.size),
+        );
+        // The same test as nextPc != currentPc + length. A full subtract maps
+        // to the carry chain, the add of a small constant does not. With
+        // fastRestart the commit is in the same cycle as the execution unit,
+        // and a decode trap sets trap, so its PC is enough here.
+        final committedPc = fastRestart ? exec.nextPc : nextPc;
+        final redirectCommit =
+            commit &
+            (trap |
+                isReturn |
+                fence |
+                xlateFence |
+                (committedPc - currentPc).neq(instructionLength));
+        Sequential(clk, [
+          If(
+            reset,
+            then: [frontFlush! < 1, pendingFlush < 0],
+            orElse: [
+              frontFlush! < 0,
+              If(externalFlush, then: [pendingFlush < 1]),
+              If(
+                queuedMismatch |
+                    redirectCommit |
+                    ((pendingFlush | externalFlush) & (commit | ~enable)),
+                then: [frontFlush! < 1, pendingFlush < 0],
+              ),
+            ],
+          ),
+        ]);
+      }
     } else {
       // =======================================================================
       // OoO dual-issue pipeline
@@ -2523,6 +2785,7 @@ class RiverPipeline extends Module {
             returnLevel < 0,
             fence < 0,
             dataFence < 0,
+            xlateFence < 0,
             interruptHold < 0,
             counter < 0,
           ],
@@ -2577,6 +2840,7 @@ class RiverPipeline extends Module {
 
             fence < Const(0),
             dataFence < Const(0),
+            xlateFence < Const(0),
             interruptHold < Const(0),
 
             If(enable, then: [counter < (counter + 1)]),

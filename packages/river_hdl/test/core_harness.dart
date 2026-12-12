@@ -50,6 +50,8 @@ Future<void> coreTest(
   // RIVER_MEM_* set the harness keeps the instantaneous MemoryModel it always
   // had. See adversarial_memory.dart.
   AdversarialMemory? memory,
+  // See RiverCore.prefixNegate.
+  bool? prefixNegate,
 }) async {
   final behaviour = memory ?? AdversarialMemory.fromEnvironment();
   final clk = SimpleClockGenerator(20).clk;
@@ -76,6 +78,7 @@ Future<void> coreTest(
     resetPrivilege: startPriv?.id,
     timerPending: timerIrq,
     timeIn: timeIn,
+    prefixNegate: prefixNegate,
   );
   timerIrq?.inject(0);
 
@@ -161,7 +164,26 @@ Future<void> coreTest(
     // `en`, it only means the request was accepted). Writes are combinational, so
     // a one-cycle ack is correct.
     final wbAckReg = Logic(name: 'wbAck');
-    final readyForAck = wbWe | memRead.valid;
+    // A burst holds CYC while the address moves to the next word. The read
+    // data of the new address needs the full latency again.
+    Logic settled = Const(1);
+    if (memLatency >= 2) {
+      final lastAdr = Logic(name: 'wbLastAdr', width: wbAdr.width);
+      final age = Logic(name: 'wbBeatAge', width: 8);
+      final same = wbAdr.eq(lastAdr);
+      Sequential(clk, [
+        lastAdr < wbAdr,
+        If(
+          ~(wbCyc & wbStb) | ~same,
+          then: [age < 0],
+          orElse: [
+            If(age.lt(255), then: [age < age + 1]),
+          ],
+        ),
+      ]);
+      settled = same & age.gte(memLatency - 2);
+    }
+    final readyForAck = wbWe | (memRead.valid & settled);
     Sequential(clk, [
       If(
         reset,
@@ -232,11 +254,15 @@ Future<void> coreTest(
     }
     onCycle?.call(core, i);
     final pc = core.pipeline.nextPc.value;
-    if (trace && pc.isValid) {
+    // Retirement payloads may be present before the instruction completes.
+    // Observe the PC only when the pipeline marks that payload valid.
+    final retired = core.pipeline.done.value.isValid &&
+        core.pipeline.done.value.toBool();
+    if (trace && retired && pc.isValid) {
       final v = pc.toInt();
       if (distinctPcs.isEmpty || distinctPcs.last != v) distinctPcs.add(v);
     }
-    if (pc.isValid && pc.toInt() == nextPc) {
+    if (retired && pc.isValid && pc.toInt() == nextPc) {
       reached = true;
       break;
     }

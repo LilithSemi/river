@@ -86,6 +86,48 @@ void main() {
     Simulator.reset();
   });
 
+  for (final width in [32, 64]) {
+    test('reset during every multiply phase width=$width', () async {
+      final h = await _Harness.make(width, 16);
+      final steps = width ~/ 16;
+      final max = (BigInt.one << width) - BigInt.one;
+      for (var phase = 0; phase <= steps + 1; phase++) {
+        h.reset.inject(1);
+        await h.clk.nextNegedge;
+        h.a.inject(LogicValue.ofBigInt(max, width));
+        h.b.inject(LogicValue.ofBigInt(max, width));
+        h.start.inject(1);
+        h.reset.inject(0);
+        for (var i = 0; i < phase; i++) {
+          await h.clk.nextNegedge;
+        }
+        h.reset.inject(1);
+        await h.clk.nextNegedge;
+        expect(h.dut.busy.value.toBool(), isFalse);
+        expect(h.dut.done.value.toBool(), isFalse);
+        expect(h.dut.product.value.toBigInt(), BigInt.zero);
+        final a = max - BigInt.from(phase);
+        final b = BigInt.from(phase + 3);
+        h.a.inject(LogicValue.ofBigInt(a, width));
+        h.b.inject(LogicValue.ofBigInt(b, width));
+        h.reset.inject(0);
+        var cycles = 0;
+        do {
+          await h.clk.nextNegedge;
+          cycles++;
+          expect(cycles, lessThanOrEqualTo(steps + 1));
+        } while (!h.dut.done.value.toBool());
+        expect(cycles, steps + 1);
+        expect(h.dut.product.value.toBigInt(), a * b);
+        await h.clk.nextNegedge;
+        expect(h.dut.done.value.toBool(), isTrue);
+        expect(h.dut.product.value.toBigInt(), a * b);
+        h.start.inject(0);
+        await h.clk.nextNegedge;
+      }
+    });
+  }
+
   test('width=8 radix=4 exhaustive', () async {
     final h = await _Harness.make(8, 4);
     for (var a = 0; a < 256; a++) {

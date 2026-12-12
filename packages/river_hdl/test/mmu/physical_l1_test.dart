@@ -6,9 +6,9 @@ import 'package:test/test.dart';
 
 void main() {
   tearDown(Simulator.reset);
-  for (final lineSize in [16, 64]) {
+  for (final (lineSize, tlbEntries) in [(16, 1), (64, 1), (16, 4), (64, 4)]) {
     test(
-      'physical L1 line=$lineSize checks permissions, aliases, lanes and walker writes',
+      'physical L1 line=$lineSize tlb=$tlbEntries checks permissions, aliases, lanes and walker writes',
       () async {
         final clk = SimpleClockGenerator(20).clk;
         final reset = Logic()..inject(1);
@@ -61,6 +61,8 @@ void main() {
           mxr: mxr,
           wbErr: busError,
           translateFetch: true,
+          fetchTlbEntries: tlbEntries,
+          dataTlbEntries: tlbEntries,
           tlbFlush: flush,
           cacheFlush: flush,
           physicalL1: HarborL1CacheConfig.split(
@@ -82,13 +84,15 @@ void main() {
         };
         var reads = 0;
         int? failingAddress;
+        var failWritesOnly = false;
         final subscription = clk.negedge.listen((_) {
           ack.inject(0);
           busError.inject(0);
           if (reset.value.toBool()) return;
           if (mmu.wbCyc.value.toBool() && mmu.wbStb.value.toBool()) {
             final a = mmu.wbAdr.value.toInt();
-            if (a == failingAddress) {
+            if (a == failingAddress &&
+                (!failWritesOnly || mmu.wbWe.value.toBool())) {
               busError.inject(1);
               return;
             }
@@ -285,6 +289,56 @@ void main() {
           expect(await access(0x20040), BigInt.from(0xabcdef));
           priv.inject(3);
           expect(await access(0x12100), BigInt.from(0xc44f));
+          // A physical PTE read error must remain an access fault, not become
+          // a decoded page fault through the saved response.
+          priv.inject(1);
+          failingAddress = 0x11000;
+          await fence();
+          expect(await access(0x20000), isNull);
+          failingAddress = null;
+          await fence();
+          expect(await access(0x20000), memory[0x31000]);
+
+          // A failed A-bit writeback must leave the walker ready to retry.
+          memory[0x12100] = BigInt.from(0xc40f);
+          failingAddress = 0x12100;
+          failWritesOnly = true;
+          await fence();
+          expect(await access(0x20000), isNull);
+          expect(memory[0x12100], BigInt.from(0xc40f));
+          failingAddress = null;
+          expect(await access(0x20000), memory[0x31000]);
+          expect(memory[0x12100], BigInt.from(0xc44f));
+
+          // Reset between PTE acceptance and decode discards that response.
+          await fence();
+          final pending = mmu.internalSignals.firstWhere(
+            (s) => s.name == 'walkResponsePending',
+          );
+          addr.inject(0x20000);
+          en.inject(1);
+          var sawPending = false;
+          for (var n = 0; n < 500; n++) {
+            await tick();
+            if (pending.value.toBool()) {
+              sawPending = true;
+              break;
+            }
+          }
+          expect(sawPending, isTrue);
+          reset.inject(1);
+          en.inject(0);
+          await tick();
+          expect(pending.value.toBool(), isFalse);
+          expect(mmu.dportDone.value.toBool(), isFalse);
+          reset.inject(0);
+          for (var n = 0; n < 3; n++) {
+            await tick();
+            expect(mmu.dportDone.value.toBool(), isFalse);
+          }
+          // A fresh walk after reset must use the replacement mapping.
+          memory[0x12100] = BigInt.from(0xc0cf);
+          expect(await access(0x20000), memory[0x30000]);
         } finally {
           await subscription.cancel();
           await Simulator.endSimulation();

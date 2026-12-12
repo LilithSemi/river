@@ -136,7 +136,6 @@ class RiverICache extends BridgeModule {
     final nEntries = numLines * lineWords;
     final ramLatency = HarborRegisterFile.blockRamReadLatency(target) ?? 1;
     final dataRam = HarborRegisterFile(
-      useXilinxSdp72: true,
       numEntries: nEntries,
       dataWidth: xlen,
       numReadPorts: dualPort ? 2 : 1,

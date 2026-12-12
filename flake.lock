@@ -21,6 +21,37 @@
         "url": "https://git.lilithsemi.com/LilithSemi/asix"
       }
     },
+    "finix": {
+      "locked": {
+        "lastModified": 1794665663,
+        "narHash": "sha256-2kEyZSM4ujwxtKP5F7o8OEP4cm+VDSqDRkIu0cXlku0=",
+        "owner": "finix-community",
+        "repo": "finix",
+        "rev": "6fac8aad0b8d806e97bfe28bedf81a86c70b50ed",
+        "type": "github"
+      },
+      "original": {
+        "owner": "finix-community",
+        "repo": "finix",
+        "type": "github"
+      }
+    },
+    "flake-compat": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1767039857,
+        "narHash": "sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns=",
+        "owner": "NixOS",
+        "repo": "flake-compat",
+        "rev": "5edf11c44bc78a0d334f6334cdaf7d60d732daab",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "flake-compat",
+        "type": "github"
+      }
+    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": [
@@ -100,6 +131,28 @@
         "url": "https://git.lilithsemi.com/LilithSemi/harbor"
       }
     },
+    "mixos": {
+      "inputs": {
+        "flake-compat": "flake-compat",
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "pyproject-nix": "pyproject-nix"
+      },
+      "locked": {
+        "lastModified": 1794511613,
+        "narHash": "sha256-gz3+U1iX2SDTWF03SkiVYav8SgzTMxJPDL4Ar/Yb8CE=",
+        "ref": "refs/heads/main",
+        "rev": "e8a7f03266af6e66b501eeb702ec61760541c49c",
+        "revCount": 422,
+        "type": "git",
+        "url": "https://codeberg.org/jmbaur/mixos"
+      },
+      "original": {
+        "type": "git",
+        "url": "https://codeberg.org/jmbaur/mixos"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1794106775,
@@ -148,12 +201,35 @@
         "type": "github"
       }
     },
+    "pyproject-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "mixos",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1793820880,
+        "narHash": "sha256-NUMabnvaL/0Ah9WM9pBMXEp+dQjMSYjezZ/fNjXouLQ=",
+        "owner": "pyproject-nix",
+        "repo": "pyproject.nix",
+        "rev": "d43f0e74444c1f266c640fc49ce6ce6fb69d33c3",
+        "type": "github"
+      },
+      "original": {
+        "owner": "pyproject-nix",
+        "repo": "pyproject.nix",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "asix": "asix",
+        "finix": "finix",
         "flake-parts": "flake-parts",
         "flakever": "flakever",
         "harbor": "harbor",
+        "mixos": "mixos",
         "nixpkgs": "nixpkgs",
         "openxc7": "openxc7",
         "treefmt-nix": "treefmt-nix_2",

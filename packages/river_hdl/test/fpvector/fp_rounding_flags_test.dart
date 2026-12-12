@@ -6,7 +6,7 @@ import 'package:river_hdl/src/core/iterative_fp_int.dart';
 import 'package:rohd/rohd.dart';
 import 'package:test/test.dart';
 
-void _arithmeticTests(int e, int m, bool narrow) {
+void _arithmeticTests(int e, int m, bool narrow, int productSplit) {
   final single = narrow || e == 8;
   final eb = single ? 8 : 11, mb = single ? 23 : 52;
   final bias = (1 << (eb - 1)) - 1;
@@ -41,6 +41,7 @@ void _arithmeticTests(int e, int m, bool narrow) {
           mul,
           Const(0),
           Const(narrow ? 1 : 0),
+          productSplit: productSplit > m ? (m + 1) ~/ 2 : productSplit,
           exponentWidth: e,
           mantissaWidth: m,
           rm: rounding,
@@ -286,12 +287,12 @@ void _integerTests(int e, int m, bool narrow) {
   });
 }
 
-void main() {
+void main({int productSplit = 0}) {
   tearDown(Simulator.reset);
   for (final shape in [(8, 23, false), (11, 52, false), (11, 52, true)]) {
     final (e, m, narrow) = shape;
     final single = narrow || e == 8;
-    _arithmeticTests(e, m, narrow);
+    _arithmeticTests(e, m, narrow, productSplit);
     _integerTests(e, m, narrow);
     group('sqrt e=$e m=$m narrow=$narrow', () {
       for (var mode = 0; mode < 5; mode++) {

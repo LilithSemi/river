@@ -15,7 +15,7 @@ import 'fma_reference.dart';
 /// fused multiply-add forms, at both precisions, because a single-precision
 /// operation widens into the double unit first. So the binary64 direction is
 /// the one that must be exact to the last bit.
-void main() {
+void main({int productSplit = 0}) {
   tearDown(() async {
     await Simulator.reset();
   });
@@ -58,6 +58,9 @@ void main() {
       selMul,
       selCvt,
       selSingle,
+      productSplit: productSplit > mantissaWidth
+          ? (mantissaWidth + 1) ~/ 2
+          : productSplit,
       exponentWidth: exponentWidth,
       mantissaWidth: mantissaWidth,
     );

@@ -10,6 +10,8 @@ import 'package:rohd_bridge/rohd_bridge.dart';
 import 'boards.dart';
 import 'core.dart';
 import 'core/debug_subsystem.dart';
+import 'dma_snoop_stage.dart';
+import 'time_crossing.dart';
 import 'usb_dfu_subsystem.dart';
 
 /// How the USB DFU subsystem is integrated.
@@ -28,7 +30,7 @@ enum UsbDfuMode {
 }
 
 /// Structured `key=val,...` params carried by a [Device] spec (e.g.
-/// `dram:0x...:arty-s7-x8:train=runtime,clockfreq=200000000`). Every field is
+/// `dram:0x...:arty-s7:train=runtime,clockfreq=200000000`). Every field is
 /// nullable: null means "not set", so genip falls back to the board default then
 /// a literal default.
 class DeviceParams {
@@ -55,6 +57,8 @@ class DeviceParams {
 
   /// DRAM clock-domain (CDC) frequency in Hz. Above the oscillator PLLs the
   /// `ddr` domain to a higher DLL-off / DLL-on rate than the core drives.
+  /// On an `sdram` device it moves the controller from the system clock to
+  /// its own PLL output at this frequency.
   final int? clockFreq;
 
   /// Separate oscillator (Hz) sourcing the DDR3 clock tree. When set genip mints
@@ -126,6 +130,20 @@ class DeviceParams {
   /// pin costs three registers plus its own interrupt logic.
   final int? pins;
 
+  // --- flash device ---
+
+  /// Base address of the flash write port, a 4 KiB register window. Absent
+  /// builds a read-only flash with no second slave port.
+  final int? ctrl;
+
+  /// Labels of the partitions the operating system sees as read-only, from
+  /// `ro=fsbl+vars`. Empty for `ro=none`. Null keeps the layout defaults.
+  final List<String>? readOnly;
+
+  /// Name of the clock domain of the device, from `clock=<name>`. Null is the
+  /// `sys` clock. The name must be a clock of [RiverGenIpConfig.clocks].
+  final String? clock;
+
   const DeviceParams({
     this.runtimeTrain,
     this.ctrlGear,
@@ -144,6 +162,9 @@ class DeviceParams {
     this.sampleFall,
     this.cdInverted,
     this.pins,
+    this.ctrl,
+    this.readOnly,
+    this.clock,
   });
 
   /// Accepted param keys (case-insensitive), for error messages. An unknown
@@ -169,6 +190,9 @@ class DeviceParams {
     'samplefall',
     'cd-inverted',
     'pins',
+    'ctrl',
+    'ro',
+    'clock',
   ];
 
   static bool _parseBool(String v) {
@@ -208,6 +232,9 @@ class DeviceParams {
     bool? dmaShared;
     bool? sampleFall;
     bool? cdInverted;
+    int? ctrl;
+    List<String>? readOnly;
+    String? clock;
     for (final pair in s.split(',')) {
       final eq = pair.indexOf('=');
       if (eq < 0) {
@@ -264,6 +291,15 @@ class DeviceParams {
           sampleFall = _parseBool(val);
         case 'cd-inverted':
           cdInverted = _parseBool(val);
+        case 'ctrl':
+          ctrl = int.parse(val);
+        case 'ro':
+          readOnly = val == 'none' ? const [] : val.split('+');
+        case 'clock':
+          if (!RiverGenIpConfig.clockNameRe.hasMatch(val)) {
+            throw FormatException('clock must be a clock name, got: $val');
+          }
+          clock = val;
         default:
           throw FormatException(
             'Unknown device param "$key"; accepted: ${_keys.join(', ')}',
@@ -288,6 +324,9 @@ class DeviceParams {
       sampleFall: sampleFall,
       cdInverted: cdInverted,
       pins: pins,
+      ctrl: ctrl,
+      readOnly: readOnly,
+      clock: clock,
     );
   }
 }
@@ -300,12 +339,16 @@ typedef DdrRegionParams = DeviceParams;
 /// sites. An FPGA reserves slot 0 for the config bitstream (master-SPI self-boot
 /// from flash); an ASIC has no fabric to configure, so the FSBL is the reset
 /// payload at offset 0.
+///
+/// [readOnly] names the partitions the operating system sees as read-only and
+/// replaces the default, which is `river-vars`. A label can drop its `river-`
+/// prefix. An unknown label throws.
 ({int fsblOffset, int firmwareOffset, List<HarborFlashPartition> partitions})
-flashLayout(Object? target, int flashSize) {
+flashLayout(Object? target, int flashSize, {List<String>? readOnly}) {
   // The uncompressed 7-series bitstream size is FIXED per device (the full
   // configuration memory), design-independent. Round the reserved slot up to
   // 1 MiB so the FSBL clears it.
-  const bitstreamBytes = <String, int>{'xc7s50': 2192012};
+  const bitstreamBytes = <String, int>{'xc7s50': 2192012, 'xc7k325t': 11443612};
   final isFpga = target is HarborFpgaTarget;
   final bitSlot = isFpga
       ? (((bitstreamBytes[target.device] ?? 0x300000) + 0xfffff) & ~0xfffff)
@@ -313,23 +356,65 @@ flashLayout(Object? target, int flashSize) {
   final fsblOffset = bitSlot;
   const fsblSize = 0x100000; // 1 MiB, generous for the XIP FSBL
   final firmwareOffset = fsblOffset + fsblSize;
+  const firmwareSize = 0x200000;
+  // The firmware keeps the EFI variables here. Two copies of the store and
+  // the keys for secure boot fit in four 64 KiB blocks.
+  final varsOffset = firmwareOffset + firmwareSize;
+  const varsSize = 0x40000;
+  if (varsOffset + varsSize > flashSize) {
+    throw ArgumentError.value(
+      flashSize,
+      'flashSize',
+      'too small for the partitions, which end at ${varsOffset + varsSize}',
+    );
+  }
+  final defaults = [
+    if (isFpga)
+      HarborFlashPartition(label: 'fpga-bitstream', offset: 0, size: bitSlot),
+    HarborFlashPartition(
+      label: 'river-fsbl',
+      offset: fsblOffset,
+      size: fsblSize,
+    ),
+    HarborFlashPartition(
+      label: 'river-firmware',
+      offset: firmwareOffset,
+      size: firmwareSize,
+    ),
+    HarborFlashPartition(
+      label: 'river-vars',
+      offset: varsOffset,
+      size: varsSize,
+      osReadOnly: true,
+    ),
+  ];
+  final labels = [for (final p in defaults) p.label];
+  final ro = <String>{};
+  for (final name in readOnly ?? const <String>[]) {
+    final label = labels.contains(name) ? name : 'river-$name';
+    if (!labels.contains(label)) {
+      throw ArgumentError.value(
+        name,
+        'readOnly',
+        'unknown flash partition, known: ${labels.join(', ')}',
+      );
+    }
+    ro.add(label);
+  }
   return (
     fsblOffset: fsblOffset,
     firmwareOffset: firmwareOffset,
-    partitions: [
-      if (isFpga)
-        HarborFlashPartition(label: 'fpga-bitstream', offset: 0, size: bitSlot),
-      HarborFlashPartition(
-        label: 'river-fsbl',
-        offset: fsblOffset,
-        size: fsblSize,
-      ),
-      HarborFlashPartition(
-        label: 'river-firmware',
-        offset: firmwareOffset,
-        size: flashSize - firmwareOffset,
-      ),
-    ],
+    partitions: readOnly == null
+        ? defaults
+        : [
+            for (final p in defaults)
+              HarborFlashPartition(
+                label: p.label,
+                offset: p.offset,
+                size: p.size,
+                osReadOnly: ro.contains(p.label),
+              ),
+          ],
   );
 }
 
@@ -459,6 +544,7 @@ class DeviceEntry {
     'flash': 'river,flash',
     'psram': 'river,psram',
     'dram': 'river,dram',
+    'sdram': 'river,sdram',
     'gpio': 'river,gpio',
   };
 
@@ -515,7 +601,7 @@ class Device {
   });
 
   /// Memory-backed types: they require a user-chosen size and address.
-  static const _memBacked = {'sram', 'flash', 'psram', 'dram'};
+  static const _memBacked = {'sram', 'flash', 'psram', 'dram', 'sdram'};
 
   /// Class-default window sizes for fixed MMIO peripherals.
   static const _defaultSizes = {
@@ -542,10 +628,11 @@ class Device {
   /// is compatible. Examples:
   /// - `uart:0x10000000:ns16550a` (addr + compat, the legacy device form)
   /// - `sram:0x08000000:64K` (addr + size, a legacy memory region)
-  /// - `dram:0x80000000:128M:arty-s7-x8:train=runtime` (addr+size+board+params)
+  /// - `dram:0x80000000:256M:arty-s7:train=runtime` (addr+size+board+params)
   /// - `debug-jtag` (type only, addressless)
   /// - `usb-dfu:0x0C000000:mode=software`
   /// - `flash-firmware:0x100000:path=weir.bin` (addr field is the flash offset)
+  /// - `uart:0x10000000:ns16550a,clock=periph` (compat, then params)
   static Device parse(String spec) {
     String? name;
     var rest = spec;
@@ -564,7 +651,21 @@ class Device {
     String? board;
     String? compatible;
     DeviceParams? params;
-    for (final tok in parts.skip(1)) {
+    // `word,key=val` in one part is a word and then the params. The word
+    // can have commas, as in `riscv,clint0`, and ends before the first `=`.
+    final tokens = <String>[];
+    for (final part in parts.skip(1)) {
+      final eq = part.indexOf('=');
+      final cut = eq < 0 ? -1 : part.lastIndexOf(',', eq);
+      if (cut > 0) {
+        tokens
+          ..add(part.substring(0, cut))
+          ..add(part.substring(cut + 1));
+      } else {
+        tokens.add(part);
+      }
+    }
+    for (final tok in tokens) {
       if (tok.contains('=')) {
         params = DeviceParams.parse(tok);
       } else if (_looksLikeSize(tok)) {
@@ -671,24 +772,37 @@ sealed class Target {
       case 'ice40':
       case 'spartan7':
         final isSpartan7 = parts[0] == 'spartan7';
-        if (parts.length != 3 && !(isSpartan7 && parts.length == 4)) {
+        final isEcp5 = parts[0] == 'ecp5';
+        if (parts.length != 3 &&
+            !((isSpartan7 || isEcp5) && parts.length == 4)) {
           throw FormatException(
             'FPGA target format: vendor:device:package'
-            '${isSpartan7 ? '[:lut6cost=N]' : ''}, got: $spec',
+            '${isSpartan7
+                ? '[:lut6cost=N]'
+                : isEcp5
+                ? '[:speed=N]'
+                : ''}, got: $spec',
           );
         }
         int? lut6Cost;
+        String? speedGrade;
         if (parts.length == 4) {
           const prefix = 'lut6cost=';
           final option = parts[3];
-          if (!isSpartan7 || !option.startsWith(prefix)) {
+          if (isEcp5 && option.startsWith('speed=')) {
+            speedGrade = option.substring('speed='.length);
+            if (!const ['6', '7', '8'].contains(speedGrade)) {
+              throw FormatException('ECP5 speed must be 6, 7, or 8: $option');
+            }
+          } else if (isSpartan7 && option.startsWith(prefix)) {
+            lut6Cost = int.tryParse(option.substring(prefix.length));
+            if (lut6Cost == null || lut6Cost <= 0) {
+              throw FormatException(
+                'lut6cost must be a positive integer: $option',
+              );
+            }
+          } else {
             throw FormatException('Unknown FPGA target option: $option');
-          }
-          lut6Cost = int.tryParse(option.substring(prefix.length));
-          if (lut6Cost == null || lut6Cost <= 0) {
-            throw FormatException(
-              'lut6cost must be a positive integer: $option',
-            );
           }
         }
         return FpgaTarget(
@@ -696,6 +810,7 @@ sealed class Target {
           device: parts[1],
           package: parts[2],
           xilinxLut6Cost: lut6Cost,
+          speedGrade: speedGrade,
         );
       case 'sky130':
         return AsicTarget(
@@ -727,6 +842,9 @@ class FpgaTarget extends Target {
   final String device;
   final String package;
 
+  /// Explicit ECP5 timing grade; null retains the generic target default.
+  final String? speedGrade;
+
   /// Optional ABC9 LUT6 area cost for the openXC7 Xilinx synthesis flow.
   ///
   /// Null leaves Harbor's default Xilinx mapping unchanged. Only Spartan-7
@@ -738,6 +856,7 @@ class FpgaTarget extends Target {
     required this.device,
     required this.package,
     this.xilinxLut6Cost,
+    this.speedGrade,
   }) : assert(
          xilinxLut6Cost == null || (vendor == 'spartan7' && xilinxLut6Cost > 0),
        );
@@ -755,6 +874,7 @@ class FpgaTarget extends Target {
         return HarborFpgaTarget.ecp5(
           device: device,
           package: package,
+          speedGrade: speedGrade ?? '6',
           frequency: frequency,
           pinMap: pins,
           extraConstraints: extraConstraints,
@@ -956,6 +1076,10 @@ class RiverGenIpConfig {
   final String interconnect;
   final int clockFrequency;
 
+  /// The clocks other than `sys`, as name to frequency in Hz. A device uses
+  /// one with `clock=<name>`. `fabric` optionally sets the AXI fabric clock.
+  final Map<String, int> clocks;
+
   /// The oscillator frequency as given on the command line. Null means "not
   /// set", so [oscFrequency] takes the board's own figure.
   final int? oscFrequencyOverride;
@@ -1004,6 +1128,8 @@ class RiverGenIpConfig {
     required this.cores,
     this.interconnect = 'wishbone',
     this.clockFrequency = 48000000,
+    this.clocks = const {},
+    this.bootImage,
     this.oscFrequencyOverride,
     this.devices = const [],
     this.target,
@@ -1015,6 +1141,106 @@ class RiverGenIpConfig {
     this.enableMmu = true,
     this.ddrSingleWord = false,
   });
+
+  /// A program image for the boot ROM, in place of a built-in boot program.
+  /// A test uses it to run its own code on a generated SoC.
+  final List<int>? bootImage;
+
+  // --- Clocks ---
+
+  /// The form of a clock name.
+  static final clockNameRe = RegExp(r'^[a-z][a-z0-9_]*$');
+
+  /// Clock names that genip makes itself.
+  static const _reservedClocks = {'mem', 'usb', 'core', 'bus'};
+
+  /// Device types that accept `clock=<name>`.
+  static const _clockedTypes = {'uart', 'sdio', 'clint'};
+
+  /// Parses `--clock name=hz` values. Returns the frequency of `sys`, or null
+  /// when the list does not set it, and the other clocks.
+  static ({int? sys, Map<String, int> clocks}) parseClocks(
+    Iterable<String> specs,
+  ) {
+    int? sys;
+    final clocks = <String, int>{};
+    for (final spec in specs) {
+      final eq = spec.indexOf('=');
+      final name = eq < 0 ? '' : spec.substring(0, eq).trim();
+      final hz = eq < 0 ? null : int.tryParse(spec.substring(eq + 1).trim());
+      if (!clockNameRe.hasMatch(name) || hz == null || hz <= 0) {
+        throw FormatException('Clock format: name=hz, got: $spec');
+      }
+      if (_reservedClocks.contains(name)) {
+        throw FormatException(
+          'Clock name "$name" is reserved '
+          '(reserved: ${_reservedClocks.join(', ')})',
+        );
+      }
+      if (name == 'sys' ? sys != null : clocks.containsKey(name)) {
+        throw FormatException('Clock "$name" is defined twice');
+      }
+      if (name == 'sys') {
+        sys = hz;
+      } else {
+        clocks[name] = hz;
+      }
+    }
+    return (sys: sys, clocks: clocks);
+  }
+
+  /// The clock domain of a device with [params], or null for `sys`.
+  String? clockDomainOf(DeviceParams? params) {
+    final name = params?.clock;
+    return name == null || name == 'sys' ? null : name;
+  }
+
+  /// The frequency in Hz of the clock of a device with [params].
+  int clockHzOf(DeviceParams? params) {
+    final name = clockDomainOf(params);
+    return name == null ? clockFrequency : clocks[name]!;
+  }
+
+  /// The clock of the first UART. A boot program makes its divisor from it.
+  int get uartClockFrequency => clockHzOf(_firstDeviceOfType('uart')?.params);
+
+  /// The rate of mtime. The CLINT adds one for each cycle of its clock.
+  int get timebaseFrequency => clockHzOf(_firstDeviceOfType('clint')?.params);
+
+  /// The clocks other than `sys` that a device uses, in the order of [clocks].
+  List<String> get usedClocks => [
+    for (final name in clocks.keys)
+      if (name == 'fabric' ||
+          devices.any((d) => clockDomainOf(d.params) == name))
+        name,
+  ];
+
+  void _validateClocks() {
+    for (final name in clocks.keys) {
+      if (name == 'sys' ||
+          _reservedClocks.contains(name) ||
+          !clockNameRe.hasMatch(name)) {
+        throw ArgumentError('Clock name "$name" is not legal');
+      }
+    }
+    for (final d in devices) {
+      final name = d.params?.clock;
+      if (name == null) continue;
+      if (!_clockedTypes.contains(d.type)) {
+        throw ArgumentError(
+          'Device "${d.name}": type "${d.type}" does not take clock=. '
+          'Types that take it: ${_clockedTypes.join(', ')}.',
+        );
+      }
+      if (name != 'sys' && !clocks.containsKey(name)) {
+        throw ArgumentError(
+          'Device "${d.name}": clock "$name" is not defined. '
+          'Defined clocks: ${['sys', ...clocks.keys].join(', ')}. '
+          'Add --clock $name=<Hz>.',
+        );
+      }
+    }
+  }
 
   // --- Typed views over the unified [devices] list ---
 
@@ -1152,6 +1378,17 @@ class RiverGenIpConfig {
     return null;
   }
 
+  /// Frequency of the `mem` clock domain of the SDR SDRAM: the first `sdram`
+  /// device that sets `clockfreq`. Null keeps the SDRAM on the system clock.
+  int? get sdramClockFrequency {
+    for (final d in devices) {
+      if (d.type == 'sdram' && d.params?.clockFreq != null) {
+        return d.params!.clockFreq;
+      }
+    }
+    return null;
+  }
+
   /// Separate DDR3 oscillator (mints the shared `ddr_osc` pin): the first `dram`
   /// device that sets one.
   int? get ddrOscFrequency {
@@ -1233,17 +1470,35 @@ class RiverGenIpConfig {
   /// idempotent RAM and bypasses unknown regions, so a platform describing no
   /// PMAs would silently bypass its caches.
   ///
-  /// Flash is readable and executable but not writable, so a D-cache can read
-  /// and XIP out of it without allocating a writable line over it.
+  /// Flash is readable and executable but not writable, and it is not
+  /// cacheable, so each access is one beat at the flash controller.
   /// Pseudo-devices are deliberately absent: `flash-firmware` names an offset
   /// INSIDE a flash region, so emitting a window for it would overlap.
   HarborPmaConfig buildPmaConfig() {
     final regions = <HarborPmaRegion>[
       for (final m in memories)
         if (m.type == 'flash')
-          HarborPmaRegion(start: m.address, size: m.size, writable: false)
+          // The flash controller has a register port, which takes one beat
+          // for each request and refuses a burst. A cache line refill is a
+          // burst, so the XIP window must not be cacheable.
+          HarborPmaRegion(
+            start: m.address,
+            size: m.size,
+            memoryType: HarborPmaMemoryType.io,
+            writable: false,
+          )
         else
           HarborPmaRegion.memory(start: m.address, size: m.size),
+      for (final m in memories)
+        if (m.type == 'flash' && m.ddrParams?.ctrl != null)
+          // The flash write port, a 4 KiB register window.
+          HarborPmaRegion.io(
+            start: m.ddrParams!.ctrl!,
+            size: 0x1000,
+            accessWidths: mxlen == RiscVMxlen.rv64
+                ? const [1, 2, 4, 8]
+                : const [1, 2, 4],
+          ),
       for (final d in mmioDevices)
         HarborPmaRegion.io(
           start: d.address,
@@ -1289,24 +1544,54 @@ class RiverGenIpConfig {
       throw UnsupportedError('Unknown core model: $coreModel');
     }
 
+    final resetVector =
+        (maskromPath != null ||
+            bootProgram != null ||
+            bootImage != null ||
+            usbDfu ||
+            flashFirmware != null ||
+            flashFirmwarePath != null)
+        ? bootRomBase
+        : (memories.isNotEmpty ? memories.first.address : 0);
+    // Use the ECP5 RAM output register for the full core.
+    if (coreModel == 'rc1-f' &&
+        effectiveTarget is FpgaTarget &&
+        (effectiveTarget as FpgaTarget).vendor == 'ecp5') {
+      return RiverCoreConfigV1.full(
+        hartId: hartId,
+        mmu: mmu,
+        interrupts: [],
+        clock: clock,
+        resetVector: resetVector,
+        regfileReadLatency: 2,
+      );
+    }
     return factory(
       hartId: hartId,
       mmu: mmu,
       interrupts: [],
       clock: clock,
-      resetVector:
-          (maskromPath != null ||
-              bootProgram != null ||
-              usbDfu ||
-              flashFirmware != null ||
-              flashFirmwarePath != null)
-          ? bootRomBase
-          : (memories.isNotEmpty ? memories.first.address : 0),
+      resetVector: resetVector,
     );
   }
 
-  WishboneConfig buildBusConfig() => WishboneConfig(
-    addressWidth: mxlen.size,
+  int get busAddressWidth {
+    var top = BigInt.from(bootRomBase + 0x10000);
+    for (final device in devices) {
+      if (device.address == null || device.type == 'flash-firmware') continue;
+      final end =
+          BigInt.from(device.address!) + BigInt.from(device.effectiveSize);
+      if (end > top) top = end;
+    }
+    final needed = (top - BigInt.one).bitLength;
+    if (needed > mxlen.size) {
+      throw ArgumentError('device map exceeds the core address width');
+    }
+    return needed < 32 ? 32 : needed;
+  }
+
+  WishboneConfig buildBusConfig({bool fullAddress = false}) => WishboneConfig(
+    addressWidth: fullAddress ? mxlen.size : busAddressWidth,
     dataWidth: mxlen.size,
     selWidth: mxlen.size ~/ 8,
     // The core raises an access fault from ERR, so the fabric must carry it.
@@ -1500,6 +1785,7 @@ class RiverGenIpConfig {
   }
 
   Future<HarborSoC> buildSoC() async {
+    _validateClocks();
     _validateDdrClockAgreement();
     // Single-oscillator Xilinx DDR3 (e.g. the Arty S7, one 100 MHz R2 osc): a
     // second PLL on the raw clock pin cannot share the pin's one dedicated
@@ -1531,6 +1817,9 @@ class RiverGenIpConfig {
         .where((m) => m.ddrBoard != null)
         .map((m) => m.ddrParams?.ctrlGear ?? 1)
         .fold<int>(1, (a, b) => b > a ? b : a);
+    final ddrAlignedDiv = memories
+        .where((m) => m.ddrBoard != null)
+        .any((m) => _ddr3AlignedDiv(m.ddrBoard!.config));
     final xilinxDdr3Tree = useDdr3TreeCoreClk
         ? XilinxDdr3TreeSpec(
             sourceHz: oscFrequency,
@@ -1538,6 +1827,7 @@ class RiverGenIpConfig {
             coreClkHz: clockFrequency,
             dqsPhaseDeg: 180.0,
             ddrGearRatio: ddrGearRatio,
+            alignedDqClkDiv: ddrAlignedDiv,
           )
         : null;
     final coreClock = HarborClockConfig(
@@ -1548,7 +1838,11 @@ class RiverGenIpConfig {
     final coreConfigs = cores.indexed
         .map((e) => buildCoreConfig(coreClock, e.$2, hartId: e.$1))
         .toList();
-    final busConfig = buildBusConfig();
+    final busConfig = buildBusConfig(
+      fullAddress: coreConfigs.any(
+        (c) => c.executionMode != ExecutionMode.inOrder,
+      ),
+    );
     final target = buildTarget();
 
     // The PLIC context plan: one context per privilege level that claims
@@ -1566,11 +1860,8 @@ class RiverGenIpConfig {
       ],
     ];
 
-    // Every board-backed `dram` device provides its own clocking (the DDR3
-    // clock tree, Xilinx MMCM or ECP5 EHXPLLL, built inline per device below),
-    // so the core/fabric always rides a standalone `sys` domain (shared with
-    // the DDR tree's spare CLKOUT only in the single-oscillator Xilinx case
-    // above). The ECP5 tree never shares `sys`'s PLL.
+    // Every board-backed `dram` device provides its own DDR clock tree. The
+    // core uses `sys`; `fabric` can use a separate generated clock.
 
     final soc = HarborSoC(
       name: name,
@@ -1578,6 +1869,8 @@ class RiverGenIpConfig {
       manufacturer: 'Lilith Semiconductor',
       compatible: 'lilith,${name.replaceAll('_', '-')}',
       fabricKind: fabricKind,
+      fabricClockDomain: 'bus',
+      localResetDomains: const {'bus'},
       acpiOemId: 'LILSMI',
       acpiOemTableId: 'RIVER',
       interruptContexts: interruptContexts,
@@ -1596,9 +1889,8 @@ class RiverGenIpConfig {
               isaBase: e.$2.isa.dtIsaBase,
               isaExtensions: e.$2.isa.dtIsaExtensions,
               clockFrequency: clockFrequency,
-              // The CLINT ticks mtime once per bus clock, so the timer's
-              // timebase equals the SoC clock.
-              timebaseFrequency: clockFrequency,
+              // The CLINT adds one to mtime for each cycle of its own clock.
+              timebaseFrequency: timebaseFrequency,
               mmu: e.$2.mmu.hasPaging ? 'riscv,sv39' : null,
             ),
           )
@@ -1617,7 +1909,9 @@ class RiverGenIpConfig {
           name: 'sys',
           rate: HarborFixedClockRate(clockFrequency),
           sourceFrequency: oscFrequency,
-          providedByDdr3Tree: useDdr3TreeCoreClk,
+          source: useDdr3TreeCoreClk
+              ? HarborClockSource.ddr3Core
+              : HarborClockSource.pll,
         ),
         // USB full-speed domain: the RAW oscillator, passed straight through
         // (isPrimary). The 48 MHz osc is already the SoC `clk`, handed to the USB
@@ -1629,8 +1923,58 @@ class RiverGenIpConfig {
             rate: HarborFixedClockRate(oscFrequency),
             isPrimary: true,
           ),
+        // SDRAM domain: a second PLL on the oscillator, with its own lock and
+        // reset. A sim build has no SDRAM clock, its memory model runs on the
+        // bus clock.
+        if (sdramClockFrequency != null && target is HarborFpgaTarget)
+          HarborClockConfig(
+            name: 'mem',
+            rate: HarborFixedClockRate(sdramClockFrequency!),
+            sourceFrequency: oscFrequency,
+          ),
+        // One domain for each named clock that a device uses.
+        for (final name in usedClocks)
+          HarborClockConfig(
+            name: name,
+            rate: HarborFixedClockRate(clocks[name]!),
+            sourceFrequency: oscFrequency,
+          ),
       ],
     );
+
+    if (board?.name == 'ulx3s-85f' &&
+        target is HarborFpgaTarget &&
+        target.vendor == HarborFpgaVendor.ecp5 &&
+        pins.any((pin) => pin.externalName == 'wifi_en' && !pin.isDevicePin)) {
+      // The ULX3S bring-up configuration holds the onboard ESP32 in reset.
+      soc.addOutput('wifi_en') <= Const(0);
+    }
+
+    final sourceDomain = soc.clockDomain('sys')!;
+    final fabricSourceDomain = clocks.containsKey('fabric')
+        ? soc.clockDomain('fabric')!
+        : sourceDomain;
+    for (final domainName in ['bus', 'core']) {
+      final clockSource = domainName == 'bus'
+          ? fabricSourceDomain
+          : sourceDomain;
+      final frequency = domainName == 'bus'
+          ? (clocks['fabric'] ?? clockFrequency)
+          : clockFrequency;
+      final gate = HarborTargetClockBuffer(
+        clockSource.bufferInput ?? clockSource.clk,
+        target: target ?? const HarborSimTarget(),
+        name: '${domainName}_gate',
+      );
+      soc.addClockDomainFromNet(
+        HarborClockConfig.fixed(name: domainName, frequency: frequency),
+        gate.clockBufferOutput,
+        locked: clockSource.locked ?? Const(1),
+        phaseAlignedWith: domainName == 'bus' && clocks.containsKey('fabric')
+            ? 'fabric'
+            : 'sys',
+      );
+    }
 
     // The CLINT (if present) drives each hart's machine timer/software interrupt
     // lines. The core is built before the peripherals, so make a net per hart
@@ -1652,6 +1996,19 @@ class RiverGenIpConfig {
     // S extension. An S-mode OS claims from its OWN PLIC context, so this is a
     // second line and not a copy of the machine one.
     final coreSeiNets = <int, Logic>{};
+
+    // A DMA master writes main memory behind the core, so the data cache of
+    // the core needs a snoop. The core is built first, so these nets carry
+    // the line invalidates to it from the stage built after the peripherals.
+    bool isDmaMaster(DeviceEntry dev) =>
+        dev.type == 'sdio' || (dev.type == 'spi' && (dev.params?.dma ?? false));
+    final hasDmaMaster = mmioDevices.any(isDmaMaster);
+    final invalValidNet = hasDmaMaster ? Logic(name: 'dma_inval_valid') : null;
+    final invalAddrNet = hasDmaMaster
+        ? Logic(name: 'dma_inval_addr', width: busConfig.addressWidth)
+        : null;
+    final invalHoldNet = hasDmaMaster ? Logic(name: 'dma_inval_hold') : null;
+    final snoopCores = <RiverCore>[];
 
     RiverCore? debugCore;
     var hartIndex = 0;
@@ -1678,9 +2035,18 @@ class RiverGenIpConfig {
           coreSeiNets[coreConfig.hartId] = seiNet;
         }
       }
+      final resetBranchSource =
+          target is HarborFpgaTarget &&
+              (target.vendor == HarborFpgaVendor.ecp5 ||
+                  target.vendor == HarborFpgaVendor.openXc7)
+          ? soc.resetBranchSource('core')
+          : null;
       final core = RiverCore(
         coreConfig,
-        busConfig: busConfig,
+        busConfig: buildBusConfig(fullAddress: true),
+        physicalAddressWidth: busConfig.addressWidth,
+        resetAssert: resetBranchSource?.hold,
+        resetRelease: resetBranchSource?.release,
         target: target,
         withDebug: enableDebug,
         debugTriggers: enableDebug ? debugTriggers : 0,
@@ -1691,8 +2057,13 @@ class RiverGenIpConfig {
         swPending: swNet,
         timeIn: timeNet,
         fabricKind: fabricKind,
+        crossFabricClock: clocks.containsKey('fabric'),
+        invalValid: invalValidNet,
+        invalAddr: invalAddrNet?.zeroExtend(coreConfig.mxlen.size),
+        invalHold: invalHoldNet,
       );
-      soc.addMaster(core, busInterfaceName: 'dataBus');
+      if (core.hasDataSnoop) snoopCores.add(core);
+      soc.addMaster(core, busInterfaceName: 'dataBus', clockDomainName: 'core');
       debugCore ??= core;
       hartIndex++;
     }
@@ -1700,9 +2071,11 @@ class RiverGenIpConfig {
     // Boot ROM. The hello-world demo bakes the application directly into the
     // ROM (skip cache-as-RAM: the core runs from ROM and uses SRAM directly).
     // Otherwise a maskrom path requests the copy/training bootstrap.
-    if (bootProgram != null) {
+    if (bootProgram != null || bootImage != null) {
       final primaryConfig = coreConfigs.first;
-      final bootBin = await _buildBootProgram(primaryConfig);
+      final bootBin = bootImage != null
+          ? Uint8List.fromList(bootImage!)
+          : await _buildBootProgram(primaryConfig);
       soc.addPeripheral(
         HarborMaskRom(
           fabricKind: fabricKind,
@@ -1741,6 +2114,12 @@ class RiverGenIpConfig {
       );
     }
 
+    // A display scans its framebuffer from the sdram through a port of the
+    // sdram, so the sdram must know of the display when it is built.
+    final displayDevice = mmioDevices
+        .where((d) => d.type == 'display')
+        .firstOrNull;
+    HarborSdram? scanoutSdram;
     for (var i = 0; i < memories.length; i++) {
       final mem = memories[i];
       final board = mem.ddrBoard;
@@ -1760,7 +2139,6 @@ class RiverGenIpConfig {
             busDataWidth: busConfig.dataWidth,
             target: target,
             ckPeriodPs: 1250,
-            runtimeTrainable: false,
             simExternalMem: true,
             name: '${mem.type}_$i',
           );
@@ -1813,17 +2191,17 @@ class RiverGenIpConfig {
           );
           final ddr = HarborDdr3(
             protocol: fabricKind,
-            config: board.config,
+            board: _ddr3Board(
+              board.config,
+              ecp5: true,
+              tCkPs: (1.0e6 / tree.ddrCkMhz).round(),
+              runtimeTrain: mem.ddrParams?.runtimeTrain ?? false,
+            ),
             baseAddress: mem.address,
             clockHz: (tree.controllerClkMhz * 1.0e6).round(),
             busAddressWidth: busConfig.addressWidth,
             busDataWidth: busConfig.dataWidth,
             target: target,
-            // Match the DDR3 CK the tree actually solves, the same formula
-            // the Xilinx branch below uses.
-            ckPeriodPs: (1.0e6 / tree.ddrCkMhz).round(),
-            // train=runtime exposes the knob-ABI window for the FSBL engine.
-            runtimeTrainable: mem.ddrParams?.runtimeTrain ?? false,
             name: '${mem.type}_$i',
           );
           soc.addPeripheral(ddr);
@@ -1843,9 +2221,7 @@ class RiverGenIpConfig {
           }
           ddr.input('ddr_reset').srcConnection! <= sysDomainForDdr.reset;
           ddr.input('ddr_ck_fast').srcConnection! <= tree.ddrCk;
-          ddr.input('ddr_ck90_fast').srcConnection! <= tree.ddrCk90;
-          ddr.input('ddr_ck_dqs_fast').srcConnection! <= tree.ddrCkDqs;
-          ddr.input('ddr_idelay_ref').srcConnection! <= tree.idelayRef;
+          ddr.input('ddr_locked').srcConnection! <= tree.locked;
           // ECP5 DQS is true differential (SSTL135D_I on the _p site only),
           // so there is no sdram_dqs_n pad here. The Xilinx branch below adds
           // it back for its pseudo-differential pair.
@@ -1915,30 +2291,33 @@ class RiverGenIpConfig {
               idelayRefHz: idelayRefHz,
               dqsPhaseDeg: dqsPhaseDeg,
               ddrGearRatio: ddrGear,
+              alignedDqClkDiv: _ddr3AlignedDiv(board.config),
               name: 'ddr3clk',
             );
         // Controller clock = ctrl83 (CK/4). All DRAM us/ns timing counters derive
         // from this rate. The sequencer is told CK = ctrl83 * 4 (ckCyclesPerTick=4)
         // so the CK-relative JEDEC latencies + MR CL/CWL compute against the true
         // DDR CK.
-        final ctrlHz = tree.controllerMhz.round() * 1000000;
+        if (ddrGear != 1) {
+          throw ArgumentError(
+            'ctrlgear=$ddrGear: the DDR3 controller has no gearbox',
+          );
+        }
+        final ctrlHz = (tree.controllerMhz * 1e6).round();
         final ddr = HarborDdr3(
           protocol: fabricKind,
-          config: board.config,
+          board: _ddr3Board(
+            board.config,
+            ecp5: false,
+            tCkPs: (1e6 / tree.ddrCkMhz).round(),
+            runtimeTrain: mem.ddrParams?.runtimeTrain ?? false,
+          ),
           baseAddress: mem.address,
           clockHz: ctrlHz,
           busAddressWidth: busConfig.addressWidth,
           busDataWidth: busConfig.dataWidth,
           target: target,
-          // Match the DDR3 CK the tree actually solves (set clockfreq=
-          // 300000000 on the device for the proven 300 MHz x16 point).
-          ckPeriodPs: (1e6 / tree.ddrCkMhz).round(),
-          // ctrlgear=2: run the controller logic on the tree's CK/8 clock
-          // (controllerClkPeriodPs = CK*4*gear -> the AC-timing counts are
-          // CK/8-correct) and interpose the fabric gearbox.
-          controllerGearRatio: ddrGear,
-          // train=runtime exposes the knob-ABI window for the FSBL engine.
-          runtimeTrainable: mem.ddrParams?.runtimeTrain ?? false,
+          ddrCkMhz: tree.ddrCkMhz,
           outstanding: fabricKind == HarborFabricKind.wishbone
               ? null
               : mem.ddrParams?.outstanding,
@@ -1954,13 +2333,7 @@ class RiverGenIpConfig {
             BusAddressRange(ddr.trainBase, HarborDdr3.trainWindowSize),
           );
         }
-        // gearRatio 1: single clock (ddr_clk = CK/4). gearRatio 2: the
-        // controller runs on CK/8 (tree.controllerClk = CLKOUT5) and the
-        // SERDES/PHY + gearbox on CK/4 (tree.controller) via ddr_serdes_clk.
         ddr.input('ddr_clk').srcConnection! <= tree.controllerClk;
-        if (ddrGear > 1) {
-          ddr.input('ddr_serdes_clk').srcConnection! <= tree.controller;
-        }
         final sysDomainForDdr = soc.clockDomain('sys');
         if (sysDomainForDdr == null) {
           throw StateError('DDR3 needs the sys clock domain for ddr_reset');
@@ -1968,7 +2341,6 @@ class RiverGenIpConfig {
         ddr.input('ddr_reset').srcConnection! <= sysDomainForDdr.reset;
         ddr.input('ddr_ck_fast').srcConnection! <= tree.ddrCk;
         ddr.input('ddr_ck90_fast').srcConnection! <= tree.ddrCk90;
-        ddr.input('ddr_ck_dqs_fast').srcConnection! <= tree.ddrCkDqs;
         ddr.input('ddr_idelay_ref').srcConnection! <= tree.idelayRef;
         final padPorts = [...DdrBoard.padPorts, 'sdram_dqs_n'];
         for (final pad in padPorts) {
@@ -1982,8 +2354,20 @@ class RiverGenIpConfig {
         // Target-aware partition map (fpga-bitstream on FPGA + river-fsbl +
         // river-firmware): the FSBL reads its firmware offset from this and
         // Linux exposes each as /dev/mtdN.
-        final flashParts = flashLayout(target, mem.size).partitions;
-        final spiConfig = mem.size == 16 * 1024 * 1024
+        final flashParts = flashLayout(
+          target,
+          mem.size,
+          readOnly: mem.ddrParams?.readOnly,
+        ).partitions;
+        // The quad enable method differs between vendors, so each board
+        // names its part.
+        final spiConfig = mem.board == 'ulx3s'
+            ? HarborSpiFlashConfig.is25lp128(partitions: flashParts)
+            : mem.board == 'arty-s7'
+            ? HarborSpiFlashConfig.s25fl128s(partitions: flashParts)
+            : (mem.board == 'orangecrab' || mem.board == 'orangecrab-r01')
+            ? HarborSpiFlashConfig.gd25q128(partitions: flashParts)
+            : mem.size == 16 * 1024 * 1024
             ? HarborSpiFlashConfig.w25q128(partitions: flashParts)
             : HarborSpiFlashConfig(
                 size: mem.size,
@@ -2007,6 +2391,7 @@ class RiverGenIpConfig {
           fabricKind: fabricKind,
           config: spiConfig,
           baseAddress: mem.address,
+          clockHz: clockFrequency,
           busAddressWidth: busConfig.addressWidth,
           busDataWidth: busConfig.dataWidth,
           useUsrmclk: isEcp5,
@@ -2014,6 +2399,7 @@ class RiverGenIpConfig {
           // Standalone FPGA builds have no external pad ring, so the controller
           // owns the bidirectional IO pad (one inout spi_io + internal tristate).
           ownPads: isEcp5 || isXilinx,
+          cpuPortBase: mem.ddrParams?.ctrl,
           name: '${mem.type}_$i',
         );
         soc.addPeripheral(flash);
@@ -2068,6 +2454,71 @@ class RiverGenIpConfig {
         for (final pin in ['spi_clk', 'spi_cs_n', ...ioPins]) {
           soc.exposePin(psram, pin, externalName: '$prefix$pin');
         }
+      } else if (mem.type == 'sdram') {
+        // Single data rate sdram, the ULX3S part. By default the controller
+        // runs on the system clock, so sdram_clk has the same frequency as
+        // the core. With clockfreq= it runs on the `mem` domain and the bus
+        // port crosses to it.
+        const sdramConfig = HarborSdramConfig.as4c16m16sb6();
+        if (mem.size != sdramConfig.sizeBytes) {
+          throw ArgumentError(
+            'sdram size ${mem.size} does not match the ${sdramConfig.part} '
+            'part (${sdramConfig.sizeBytes} bytes)',
+          );
+        }
+        final sysDomain = soc.clockDomain('sys');
+        if (sysDomain == null) {
+          throw StateError('sdram needs the sys clock domain');
+        }
+        final sdramHz = mem.ddrParams?.clockFreq;
+        if (sdramHz != null && sdramHz != sdramClockFrequency) {
+          throw ArgumentError(
+            'sdram devices must agree on clockfreq, they share one clock',
+          );
+        }
+        final sdram = HarborSdram(
+          protocol: fabricKind,
+          config: sdramConfig,
+          baseAddress: mem.address,
+          clockHz: sdramHz ?? clockFrequency,
+          busClockSync: sdramHz == null,
+          busAddressWidth: busConfig.addressWidth,
+          busDataWidth: busConfig.dataWidth,
+          scanoutPorts: displayDevice == null ? 0 : 1,
+          scanoutLine: displayDevice == null
+              ? null
+              : HarborScanoutLine.forMode(
+                  timing: _displayTiming,
+                  formats: const [HarborPixelFormat.rgb565],
+                  pixelClockHz: _displayPixelHz,
+                  sdramClockHz: sdramHz ?? clockFrequency,
+                ),
+          target: target,
+          name: '${mem.type}_$i',
+        );
+        soc.addPeripheral(sdram);
+        scanoutSdram ??= sdram;
+        final memDomain = soc.clockDomain('mem');
+        if (sdramHz != null && memDomain != null) {
+          // The phy makes sdram_clk from mem_clk, and the controller
+          // synchronises the release of mem_reset to mem_clk.
+          sdram.input('mem_clk').srcConnection! <= memDomain.clk;
+          sdram.input('mem_reset').srcConnection! <= memDomain.reset;
+        }
+        for (final pad in const [
+          'sdram_clk',
+          'sdram_cke',
+          'sdram_cs_n',
+          'sdram_ras_n',
+          'sdram_cas_n',
+          'sdram_we_n',
+          'sdram_ba',
+          'sdram_addr',
+          'sdram_dqm',
+          'sdram_dq',
+        ]) {
+          soc.exposePin(sdram, pad, externalName: pad);
+        }
       } else {
         soc.addPeripheral(
           HarborSram(
@@ -2085,6 +2536,27 @@ class RiverGenIpConfig {
 
     final peripheralsByName = <String, BridgeModule>{};
     for (final dev in mmioDevices) {
+      if (dev.type == 'display') {
+        final sdram = scanoutSdram;
+        if (sdram == null) {
+          throw ArgumentError(
+            'Device "${dev.name}": a display needs an sdram memory to scan',
+          );
+        }
+        // The firmware allocates the framebuffer and turns the display on,
+        // so the device tree has no fixed framebuffer.
+        peripheralsByName[dev.name] = soc.addScanoutDisplay(
+          sdram: sdram,
+          timing: _displayTiming,
+          pixelClockHz: _displayPixelHz,
+          framebuffer: HarborFramebufferPlacement.firmware,
+          baseAddress: dev.address,
+          busAddressWidth: busConfig.addressWidth,
+          busDataWidth: busConfig.dataWidth,
+          name: dev.name,
+        );
+        continue;
+      }
       final peripheral = _createPeripheral(
         dev,
         busConfig,
@@ -2092,7 +2564,10 @@ class RiverGenIpConfig {
         plicContexts: interruptContexts.length,
       );
       if (peripheral != null) {
-        soc.addPeripheral(peripheral);
+        soc.addPeripheral(
+          peripheral,
+          clockDomainName: clockDomainOf(dev.params),
+        );
         peripheralsByName[dev.name] = peripheral;
       }
     }
@@ -2104,10 +2579,30 @@ class RiverGenIpConfig {
     if (hasClint && coreTimerNets.isNotEmpty) {
       final clintDev = mmioDevices.firstWhere((d) => d.type == 'clint');
       final clint = peripheralsByName[clintDev.name]!;
-      for (var h = 0; h < coreTimerNets.length; h++) {
-        coreTimerNets[h] <= clint.output('timer_irq_$h');
-        coreSwNets[h] <= clint.output('sw_irq_$h');
-        coreTimeNets[h] <= clint.output('mtime_val');
+      final clintDomain =
+          clintDev.params?.clock ??
+          (clocks.containsKey('fabric') ? 'fabric' : 'sys');
+      if (clintDomain == 'sys') {
+        for (var h = 0; h < coreTimerNets.length; h++) {
+          coreTimerNets[h] <= clint.output('timer_irq_$h');
+          coreSwNets[h] <= clint.output('sw_irq_$h');
+          coreTimeNets[h] <= clint.output('mtime_val');
+        }
+      } else {
+        // The CLINT runs outside the core clock. Cross its levels and mtime.
+        final time = _crossTime(
+          soc,
+          clint,
+          soc.clockDomain(clintDomain)!,
+          soc.clockDomain('core')!,
+        );
+        for (var h = 0; h < coreTimerNets.length; h++) {
+          coreTimerNets[h] <=
+              _syncToCore(soc, clint.output('timer_irq_$h'), 'timer_irq_$h');
+          coreSwNets[h] <=
+              _syncToCore(soc, clint.output('sw_irq_$h'), 'sw_irq_$h');
+          coreTimeNets[h] <= time;
+        }
       }
     }
 
@@ -2118,28 +2613,76 @@ class RiverGenIpConfig {
     // keeps the placer from stretching a die-crossing combinational route
     // through the core's decode region (routing-congestion relief). The DMA is
     // throughput-bound, so the two extra latency cycles do not matter.
-    for (final dev in mmioDevices) {
+    //
+    // With a core that has a snoop port, each DMA master goes through a snoop
+    // stage first, and the stage is the master on the fabric.
+    if (snoopCores.length > 1) {
+      throw ArgumentError(
+        'A DMA master needs a snoop for the data cache of each core, and '
+        'the snoop serves one core only.',
+      );
+    }
+    final snoopCore = snoopCores.firstOrNull;
+    final dmaDevices = mmioDevices.where(isDmaMaster).toList();
+    RiverDmaSnoopStage? snoopStage;
+    if (snoopCore != null) {
+      snoopStage = RiverDmaSnoopStage(
+        ports: {
+          for (final dev in dmaDevices)
+            dev.name: peripheralsByName[dev.name]!.interface('dma').interface,
+        },
+        lineSize: snoopCore.config.l1cache!.d!.lineSize,
+        addressWidth: busConfig.addressWidth,
+      );
+      invalValidNet! <= snoopStage.output('inval_valid');
+      invalAddrNet! <= snoopStage.output('inval_addr');
+      invalHoldNet! <= snoopStage.output('inval_hold');
+      snoopStage.input('inval_busy').srcConnection! <=
+          snoopCore.output('inval_busy');
+      snoopStage.input('fill_line').srcConnection! <=
+          snoopCore.output('fill_line').getRange(0, busConfig.addressWidth);
+    }
+    // The DMA masters must reach main memory. With the ranges the fabric
+    // build fails when a master has no route to it.
+    var mainMemory = [
+      for (final m in memories)
+        if (m.type == 'dram' || m.type == 'sdram')
+          BusAddressRange(m.address, m.size),
+    ];
+    if (mainMemory.isEmpty) {
+      mainMemory = [
+        for (final m in memories)
+          if (m.type == 'sram' || m.type == 'psram')
+            BusAddressRange(m.address, m.size),
+      ];
+    }
+    for (final dev in dmaDevices) {
       final sdio = dev.type == 'sdio';
-      if (sdio || (dev.type == 'spi' && (dev.params?.dma ?? false))) {
-        final master = peripheralsByName[dev.name]!;
-        soc.addMaster(
-          master,
-          busInterfaceName: 'dma',
-          pipeline: true,
-          // The SDIO ADMA is a memory master. Its outstanding depth comes from
-          // the controller so the fabric sizes the leg to match.
-          memory: sdio ? true : null,
-          outstanding: sdio ? (dev.params?.outstanding ?? dmaOutstanding) : null,
-          // Put the DMA master on its OWN fabric channel, physically off the
-          // primary arbiter. Its wide 64-bit leg was the delta xc7s50 routing
-          // hotspot (it smeared the crossbar's arbitration mux through the
-          // core's decode region); on its own channel it meets the CPU fabric
-          // only at a converge arbiter in front of DRAM. Also the Linux
-          // topology: DMA traffic never stalls the CPU's primary fabric.
-          // With dmashared, the separate channel plus its converge arbiter is
-          // itself the routing hotspot on a small device, so share the primary
-          // crossbar instead (the topology that provably closes on xc7s50).
-          channel: (dev.params?.dmaShared ?? false) ? 'primary' : 'dma',
+      final master = peripheralsByName[dev.name]!;
+      soc.addMaster(
+        snoopStage ?? master,
+        busInterfaceName: snoopStage == null ? 'dma' : '${dev.name}_down',
+        targetRanges: mainMemory.isEmpty ? null : mainMemory,
+        pipeline: true,
+        // The SDIO ADMA is a memory master. Its outstanding depth comes from
+        // the controller so the fabric sizes the leg to match.
+        memory: sdio ? true : null,
+        outstanding: sdio ? (dev.params?.outstanding ?? dmaOutstanding) : null,
+        // Put the DMA master on its OWN fabric channel, physically off the
+        // primary arbiter. Its wide 64-bit leg was the delta xc7s50 routing
+        // hotspot (it smeared the crossbar's arbitration mux through the
+        // core's decode region); on its own channel it meets the CPU fabric
+        // only at a converge arbiter in front of DRAM. Also the Linux
+        // topology: DMA traffic never stalls the CPU's primary fabric.
+        // With dmashared, the separate channel plus its converge arbiter is
+        // itself the routing hotspot on a small device, so share the primary
+        // crossbar instead (the topology that provably closes on xc7s50).
+        channel: (dev.params?.dmaShared ?? false) ? 'primary' : 'dma',
+      );
+      if (snoopStage != null) {
+        connectInterfaces(
+          master.interface('dma'),
+          snoopStage.interface('${dev.name}_up'),
         );
       }
     }
@@ -2237,7 +2780,7 @@ class RiverGenIpConfig {
       if (hasPlic) {
         final routing = HarborInterruptRouting.forSoC(soc);
         if (routing != null) {
-          routing.connectSoCSources(soc);
+          _connectInterruptSources(soc, routing);
           // Each context output goes to the core input for the cause it drives.
           // The list is the same one the device tree turns into
           // `interrupts-extended`, so a context an OS is told to claim from is
@@ -2251,7 +2794,11 @@ class RiverGenIpConfig {
                       ? coreExtNets[entry.hartId]
                       : null);
             if (line == null) continue;
-            line <= routing.hartInterrupt(ctx);
+            final pending = routing.hartInterrupt(ctx);
+            line <=
+                (clocks.containsKey('fabric')
+                    ? _syncToCore(soc, pending, 'plic_hart_irq_$ctx')
+                    : pending);
             driven.add(line);
           }
           // Anything the plan did not reach is tied low rather than left
@@ -2281,7 +2828,7 @@ class RiverGenIpConfig {
       // far from the cause, so name the real problem here instead.
       var dmaSlaves = {
         for (final p in soc.peripherals)
-          if (p.name.startsWith('dram')) p.name,
+          if (p.name.startsWith('dram') || p.name.startsWith('sdram')) p.name,
       };
       if (dmaSlaves.isEmpty) {
         dmaSlaves = {
@@ -2319,6 +2866,84 @@ class RiverGenIpConfig {
     }
 
     return soc;
+  }
+
+  /// Returns [level], a level in another clock domain, after a synchroniser
+  /// of two flops on the fabric clock.
+  Logic _syncToFabric(HarborSoC soc, Logic level, String name) {
+    final (clk, reset) = soc.defaultClock;
+    final sync = soc.addSubModule(HarborCdcSync(name: '${name}_sync'));
+    sync.input('async_in').srcConnection! <= level;
+    sync.input('dst_clk').srcConnection! <= clk;
+    sync.input('dst_reset').srcConnection! <= reset;
+    return sync.syncOut;
+  }
+
+  /// Returns mtime of [clint] on the core clock.
+  Logic _crossTime(
+    HarborSoC soc,
+    BridgeModule clint,
+    HarborClockDomain source,
+    HarborClockDomain destination,
+  ) {
+    final cross = soc.addSubModule(RiverTimeCrossing(name: 'mtime_cross'));
+    cross.input('src_clk').srcConnection! <= source.clk;
+    cross.input('src_reset').srcConnection! <= source.reset;
+    cross.input('src_time').srcConnection! <= clint.output('mtime_val');
+    cross.input('dst_clk').srcConnection! <= destination.clk;
+    cross.input('dst_reset').srcConnection! <= destination.reset;
+    return cross.output('dst_time');
+  }
+
+  Logic _syncToCore(HarborSoC soc, Logic level, String name) {
+    final domain = soc.clockDomain('core')!;
+    final sync = soc.addSubModule(HarborCdcSync(name: '${name}_core_sync'));
+    sync.input('async_in').srcConnection! <= level;
+    sync.input('dst_clk').srcConnection! <= domain.clk;
+    sync.input('dst_reset').srcConnection! <= domain.reset;
+    return sync.syncOut;
+  }
+
+  /// Connects each interrupt source to the interrupt controller. A source on
+  /// a clock other than the fabric clock goes through a synchroniser.
+  void _connectInterruptSources(HarborSoC soc, HarborInterruptRouting routing) {
+    final crossed = {
+      for (final dev in mmioDevices)
+        if (clockDomainOf(dev.params) != null &&
+            clockDomainOf(dev.params) != 'fabric')
+          dev.name,
+    };
+    final plic = routing.plic;
+    if (crossed.isEmpty || plic == null) {
+      routing.connectSoCSources(soc);
+      return;
+    }
+    final sources = <int, BridgeModule>{};
+    soc.interruptAssignments().forEach((module, index) {
+      if (index < 1 || index >= plic.sources) {
+        throw StateError(
+          'Interrupt source $index of ${module.name} is not in the range of '
+          'the controller, 1 to ${plic.sources - 1}',
+        );
+      }
+      sources[index] = module;
+    });
+    for (var i = 0; i < plic.sources; i++) {
+      final source = sources[i];
+      final Logic line;
+      if (source == null) {
+        line = Const(0);
+      } else if (crossed.contains(source.name)) {
+        line = _syncToFabric(
+          soc,
+          source.output('interrupt'),
+          '${source.name}_irq',
+        );
+      } else {
+        line = source.output('interrupt');
+      }
+      plic.input('src_irq_$i').srcConnection! <= line;
+    }
   }
 
   /// Wire the JTAG debug subsystem as a second fabric master: connect its
@@ -2463,6 +3088,14 @@ class RiverGenIpConfig {
     soc.exposePin(dfu, 'usb_pullup', externalName: 'usb_pullup');
   }
 
+  /// The mode of a `display` device. The ULX3S sdram has the bandwidth for
+  /// this mode at 16 bits a pixel next to the core.
+  static const _displayTiming = HarborDisplayTiming.vga640x480();
+
+  /// The pixel clock of the display. A PLL makes this rate exactly from the
+  /// 25 MHz oscillator, and a monitor accepts it for the 25.175 MHz mode.
+  static const _displayPixelHz = 25000000;
+
   BridgeModule? _createPeripheral(
     DeviceEntry dev,
     WishboneConfig busConfig, {
@@ -2470,14 +3103,21 @@ class RiverGenIpConfig {
     // Number of PLIC contexts, from the SoC's one context plan. See buildSoC.
     int plicContexts = 1,
   }) {
+    final domain = clockDomainOf(dev.params);
+    final offFabric = domain != null && domain != 'fabric';
     switch (dev.type) {
       case 'uart':
         return HarborUart(
           fabricKind: fabricKind,
           baseAddress: dev.address,
-          clockFrequency: clockFrequency,
+          clockFrequency: clockHzOf(dev.params),
           busAddressWidth: busConfig.addressWidth,
           busDataWidth: busConfig.dataWidth,
+          // An AXI4 read has no byte strobes, so each register needs its own
+          // word there.
+          regShift: fabricKind == HarborFabricKind.axi4 ? 2 : 0,
+          crossFabricClock: offFabric,
+          name: dev.name,
         );
       case 'clint':
         return HarborClint(
@@ -2485,6 +3125,7 @@ class RiverGenIpConfig {
           baseAddress: dev.address,
           busAddressWidth: busConfig.addressWidth,
           busDataWidth: busConfig.dataWidth,
+          crossFabricClock: offFabric,
         );
       case 'plic':
         // Size the PLIC to the SoC's actual interrupt sources, not the 32-source
@@ -2497,7 +3138,8 @@ class RiverGenIpConfig {
           baseAddress: dev.address,
           busAddressWidth: busConfig.addressWidth,
           busDataWidth: busConfig.dataWidth,
-          sources: mmioDevices.length + 1,
+          // The unit ID block has no interrupt.
+          sources: mmioDevices.where((d) => d.type != 'unit-id').length + 1,
           // One context per privilege level that claims: M and S per hart. An
           // S-mode OS needs its own enable/threshold/claim block, which is what
           // the Linux PLIC driver looks for.
@@ -2555,23 +3197,44 @@ class RiverGenIpConfig {
           // fiddly to drive from a host model), matching the ROHD SD oracle.
           ownPads: target is! HarborSimTarget,
           fabricKind: fabricKind,
+          crossFabricClock: offFabric,
           dmaOutstanding: dev.params?.outstanding ?? dmaOutstanding,
           dmaAddressWidth: busConfig.addressWidth,
           dmaDataWidth: busConfig.dataWidth,
           busAddressWidth: busConfig.addressWidth,
           busDataWidth: busConfig.dataWidth,
-          // Drop CYC after EVERY DDR write beat (not every 16) on a DDR SoC. The
-          // ADMA otherwise holds CYC across a burst; the DRAM CDC bridge wedges
-          // on back-to-back held-CYC transactions on silicon (it needs CYC to
-          // drop between transactions, the same hazard l1_cache guards the CPU
-          // against). One beat per bus grant gives the CDC that guarantee.
+          // On a Wishbone DDR SoC the DRAM CDC bridge wedges on back-to-back
+          // held-CYC transactions, so the ADMA drops CYC after every beat. The
+          // AXI4 path to the DDR3 port takes bursts.
           dmaBurstBeats:
               (dev.params?.dma ?? false) &&
+                  fabricKind != HarborFabricKind.axi4 &&
                   memories.any((m) => m.ddrBoard != null)
               ? 1
               : 16,
           name: dev.name,
         );
+      case 'unit-id':
+        // The unique identifier of the FPGA. Only some targets have a source,
+        // and a build must not name a serial number that it cannot read.
+        final unit = target == null
+            ? null
+            : HarborUnitId.fromTarget(
+                baseAddress: dev.address,
+                target: target,
+                busClockHz: clockFrequency,
+                fabricKind: fabricKind,
+                busAddressWidth: busConfig.addressWidth,
+                busDataWidth: busConfig.dataWidth,
+                name: dev.name.replaceAll('-', '_'),
+              );
+        if (unit == null) {
+          throw ArgumentError(
+            'Device "${dev.name}": the target has no unit ID source. '
+            'Only a Xilinx 7-series target has one (the device DNA).',
+          );
+        }
+        return unit;
       default:
         // A device type the parser accepts but no case builds would otherwise
         // vanish silently: no RTL, no device-tree node, no bus window, and no
@@ -2673,7 +3336,7 @@ class RiverGenIpConfig {
           isa: coreConfig.isa,
           uartBase: uart.address,
           flashBase: flash.address,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
         );
         await fw.build();
         return Uint8List.fromList(fw.generateBinary());
@@ -2716,7 +3379,7 @@ class RiverGenIpConfig {
           isa: coreConfig.isa,
           uartBase: uart.address,
           ramBase: ram.address,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
           // Stream the banner continuously so bring-up can dial in the UART
           // baud without racing a one-shot that fires the instant the FPGA
           // configures (before a terminal is attached).
@@ -2731,14 +3394,14 @@ class RiverGenIpConfig {
           isa: coreConfig.isa,
           uartBase: uart.address,
           romBase: coreConfig.resetVector,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
         );
       case 'monitor':
         program = RiverSerialMonitor(
           isa: coreConfig.isa,
           uartBase: uart.address,
           ramBase: ram.address,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
         );
       case 'ddrtest':
         // Isolates the DDR array from the FSBL/main: the maskrom runs the proven
@@ -2753,7 +3416,7 @@ class RiverGenIpConfig {
           isa: coreConfig.isa,
           uartBase: uart.address,
           dramBase: dram.address,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
           // Loop the verdict: FPGA reconfig glitches the first UART bytes on
           // hardware, so a one-shot print is unreadable. Streaming repeats
           // gives a clean read once the line settles.
@@ -2774,7 +3437,7 @@ class RiverGenIpConfig {
           isa: coreConfig.isa,
           uartBase: uart.address,
           dramBase: dram.address,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
         );
       case 'dramexec':
         // Proves the core can FETCH+EXECUTE from DRAM, not just load/store: prints
@@ -2798,7 +3461,7 @@ class RiverGenIpConfig {
             isa: coreConfig.isa,
             uartBase: uart.address,
             ramBase: dram.address + 0x10000,
-            clockHz: clockFrequency,
+            clockHz: uartClockFrequency,
             message: 'DRAM EXEC OK\r\n',
             loop: true,
           );
@@ -2809,7 +3472,7 @@ class RiverGenIpConfig {
           isa: coreConfig.isa,
           uartBase: uart.address,
           dramBase: dram.address,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
           stubBytes: dxBytes,
         );
       case 'dramping':
@@ -2830,7 +3493,7 @@ class RiverGenIpConfig {
           isa: coreConfig.isa,
           uartBase: uart.address,
           dramBase: dram.address,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
           stubBytes: dpStub.generateBinary(),
         );
       case 'dramstress':
@@ -2865,7 +3528,7 @@ class RiverGenIpConfig {
           isa: coreConfig.isa,
           uartBase: uart.address,
           dramBase: dram.address,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
           stubBytes: dsStub.generateBinary(),
         );
       case 'hexdump':
@@ -2881,7 +3544,7 @@ class RiverGenIpConfig {
           isa: coreConfig.isa,
           uartBase: uart.address,
           flashBase: flash.address,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
           regions: [
             HexdumpRegion(
               base: flash.address,
@@ -2913,7 +3576,7 @@ class RiverGenIpConfig {
           isa: coreConfig.isa,
           uartBase: uart.address,
           flashBase: flash.address,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
         );
         await fw.build();
         final firmware = fw.generateBinary();
@@ -2923,7 +3586,7 @@ class RiverGenIpConfig {
           flashSource: flash.address + flashFirmwareOffset,
           copyDest: sram.address,
           copyWords: (firmware.length + 3) >> 2,
-          clockHz: clockFrequency,
+          clockHz: uartClockFrequency,
         );
       case 'xipboot':
         // creek "maskrom -> FSBL in XIP -> Weir in DDR" boot with NO SRAM: run
@@ -2976,7 +3639,12 @@ class RiverGenIpConfig {
             bootMode: RiverBootMode.xipLaunch,
             bootMessage: banner,
             uartBase: uart.address,
-            uartDivisor: (clockFrequency ~/ 115200).clamp(1, 0xffff),
+            // The UART counts 16 clocks for each bit.
+            uartDivisor: (uartClockFrequency / (16 * 115200)).round().clamp(
+              1,
+              0xffff,
+            ),
+            uartRegShift: fabricKind == HarborFabricKind.axi4 ? 2 : 0,
           ),
         );
       default:
@@ -3027,3 +3695,39 @@ int _parseSize(String s) {
   }
   return int.parse(s);
 }
+
+/// The Harbor DDR3 board for [config]. A part with a Harbor preset gets the
+/// preset board, so its PHY settings come from Harbor.
+HarborDdr3Board _ddr3Board(
+  HarborDdrConfig config, {
+  required bool ecp5,
+  required int tCkPs,
+  required bool runtimeTrain,
+}) {
+  if (config == const HarborDdrConfig.artyS7()) {
+    return HarborDdr3Board.artyS7(tCkPs: tCkPs, runtimeTrain: runtimeTrain);
+  }
+  if (config == const HarborDdrConfig.orangeCrab()) {
+    return HarborDdr3Board.orangeCrab(tCkPs: tCkPs, runtimeTrain: runtimeTrain);
+  }
+  if (config == const HarborDdrConfig.kc705()) {
+    return HarborDdr3Board.kc705(tCkPs: tCkPs, runtimeTrain: runtimeTrain);
+  }
+  return HarborDdr3Board.generic(
+    config,
+    ecp5: ecp5,
+    tCkPs: tCkPs,
+    runtimeTrain: runtimeTrain,
+  );
+}
+
+/// True when the Harbor board for [config] clocks DQ and DM with the aligned
+/// CLKDIV, so the Xilinx DDR3 clock tree must build it.
+bool _ddr3AlignedDiv(HarborDdrConfig config) =>
+    _ddr3Board(
+      config,
+      ecp5: false,
+      tCkPs: config.tCkPs,
+      runtimeTrain: false,
+    ).xilinx?.alignedDqClkDiv ??
+    false;

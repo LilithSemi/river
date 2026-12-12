@@ -4,9 +4,8 @@ import '../../river_base.dart';
 /// V1 core tier definitions.
 ///
 /// Each tier fixes its ISA, supervisor/user support, pipeline personality
-/// (execution mode + issue width), and cache geometry. These properties are not
-/// overridable. To experiment with a different pipeline configuration, define
-/// a new tier rather than punching a hole through an existing one.
+/// (execution mode, stage count, and issue width), and cache geometry.
+/// Define a new tier to experiment with a different pipeline configuration.
 class RiverCoreConfigV1 extends RiverCoreConfig {
   /// Fixed split L1 for the cache-bearing RC1 tiers: direct-mapped with
   /// single-word lines, so each miss is one paced memory read rather than a
@@ -14,10 +13,15 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
   static HarborL1CacheConfig _rc1L1() =>
       HarborL1CacheConfig.split(iSize: 64, dSize: 256, ways: 1, lineSize: 8);
 
-  /// Application-tier caches retain single-word fills while using block RAM
-  /// for 4 KiB of instructions and 4 KiB of data.
-  static HarborL1CacheConfig _rc1ApplicationL1() =>
-      HarborL1CacheConfig.split(iSize: 4096, dSize: 4096, ways: 1, lineSize: 8);
+  /// Application-tier caches: 16 KiB of instructions and 16 KiB of data in
+  /// block RAM, with 32 byte lines. A miss fills its line with one burst of
+  /// four words.
+  static HarborL1CacheConfig _rc1ApplicationL1() => HarborL1CacheConfig.split(
+    iSize: 16384,
+    dSize: 16384,
+    ways: 1,
+    lineSize: 32,
+  );
 
   /// RC1.n - River Core V1 nano (RV32IC), in-order single-issue, MCU tier
   /// (e.g. iCESugar up5k). Lean and FPGA-friendly.
@@ -35,6 +39,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          hasSupervisor: false,
          hasUser: false,
          type: RiverCoreType.mcu,
+         pipelineStages: RiverPipelineStages.single,
          executionMode: ExecutionMode.inOrder,
          issueWidth: IssueWidth.single,
          // MCU tier: no L1 cache, area-first. Microcode datapath (ROM + one
@@ -66,6 +71,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
            rv32i,
          ],
          type: RiverCoreType.general,
+         pipelineStages: RiverPipelineStages.double,
          executionMode: ExecutionMode.inOrder,
          issueWidth: IssueWidth.single,
        );
@@ -96,6 +102,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
            rv32i,
          ],
          type: RiverCoreType.general,
+         pipelineStages: RiverPipelineStages.three,
          executionMode: ExecutionMode.inOrder,
          issueWidth: IssueWidth.single,
          // Split L1 (see [_rc1L1]) is part of this tier: single-word fills mean
@@ -110,8 +117,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
        );
 
   /// RC1.f - River Core V1 full (RV64GC_Zicsr_Zifencei), in-order single-issue,
-  /// the RV64 application tier with hardware floating point (G = IMAFD). Same
-  /// scalar personality as [small]; adds F/D. See docs/core/design.md.
+  /// the RV64 application tier with hardware floating point (G = IMAFD)
+  /// and a five-stage pipeline profile. See docs/core/design.md.
   RiverCoreConfigV1.full({
     super.vendorId = 0,
     super.archId = riverArchId,
@@ -148,6 +155,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
            rv32i,
          ],
          type: RiverCoreType.general,
+         pipelineStages: RiverPipelineStages.five,
          executionMode: ExecutionMode.inOrder,
          issueWidth: IssueWidth.single,
          // Four performance counters, which is enough to watch the instruction
@@ -155,10 +163,9 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          // and minstret beside them, one run gives the cycles per instruction
          // and where those cycles went.
          hpmCounters: 4,
-         // Same scalar personality as [small] (+ F/D), with larger fixed
-         // L1 caches and the same microcode datapath: the shared
-         // ALU keeps area near ~12k (+ FPU) instead of the ~21k-LUT static
-         // fabric, and it lets yosys synthesize (the static exec unit's giant
+         // Larger fixed L1 caches and the same microcode datapath as [small].
+         // The shared ALU keeps area near ~12k (+ FPU) instead of the
+         // ~21k-LUT static fabric, and it lets yosys synthesize (the static exec unit's giant
          // FSM does not converge). The decoder is logic, which takes two cycles
          // where the ROM search takes five.
          microcodeMode: MicrocodeMode.execOnly,
@@ -166,8 +173,14 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          // step otherwise costs three cycles (enable low, wait, work), which
          // measures as 15 of the 31 cycles an addi takes.
          microcodePrefetch: true,
+         // No operation has more than 10 rows.
+         microcodeSlotRows: 16,
          fetchAhead: true,
          fastRestart: true,
+         // Linux user programs touch many pages. With one entry, most cache
+         // misses also walk the page table.
+         fetchTlbEntries: 8,
+         dataTlbEntries: 16,
          isolateOrdinaryFence: true,
        );
 
@@ -209,6 +222,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
            rvZbs,
          ],
          type: RiverCoreType.general,
+         pipelineStages: RiverPipelineStages.five,
          // This tier is meant to be microcoded like [full], differing only by
          // being superscalar and out of order. It is not yet: adding
          // `microcodeMode: MicrocodeMode.full` here elaborates but decodes

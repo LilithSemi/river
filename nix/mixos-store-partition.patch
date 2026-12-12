@@ -1,0 +1,45 @@
+--- a/src/init.zig	2026-11-15 23:22:23.848573681 -0800
++++ b/src/init.zig	2026-11-15 23:22:23.858573864 -0800
+@@ -117,6 +117,28 @@
+ 
+ const store_image_path = "/mixos.erofs";
+ 
++/// Names the block device that holds the store. With it, the image in the
++/// initrd is not used and no part of the store is held in memory.
++const store_device_param = cmdline.prefix ++ "store";
++
++/// Returns when `path` can be opened. The node of a partition on a card or a
++/// disk appears some time after the kernel starts.
++fn waitForStoreDevice(io: std.Io, path: []const u8) !void {
++    var attempt: usize = 0;
++    while (true) : (attempt += 1) {
++        if (std.Io.Dir.cwd().openFile(io, path, .{})) |device| {
++            device.close(io);
++            return;
++        } else |err| switch (err) {
++            error.FileNotFound => {},
++            else => return err,
++        }
++        if (attempt % 50 == 0) log.info("waiting for the store on {s}", .{path});
++        const pause: system.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
++        _ = system.nanosleep(&pause, null);
++    }
++}
++
+ pub const manifest_path = "/.manifest.json";
+ 
+ pub const active_manifest_path = "/run/mixos/manifest.json";
+@@ -834,7 +856,12 @@
+             };
+         }
+ 
+-        const store_blockdev = try createStoreLoopback(init.io, allocator, store_fd, store_image_path);
++        var store_param_buf: [cmdline.max_len]u8 = undefined;
++        const store_device = cmdline.param(init.io, store_device_param, &store_param_buf) orelse "";
++        const store_blockdev = if (store_device.len > 0) blk: {
++            try waitForStoreDevice(init.io, store_device);
++            break :blk store_device;
++        } else try createStoreLoopback(init.io, allocator, store_fd, store_image_path);
+ 
+         // The loopback device took its own reference to the memfd, so ours has
+         // done its job. Letting it go now means the image is held by exactly

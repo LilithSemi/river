@@ -87,8 +87,22 @@ void main() {
           32: 0x00128313,
           36: 0x0000006f,
         };
+        var lastScratchRead = false;
+        var scratchReadStarts = 0;
         Future<void> tick() async {
           await clk.nextNegedge;
+          final scratchRead =
+              dm.regRead.value.toBool() && dm.regAddr.value.toInt() == 0x340;
+          if (scratchRead && !lastScratchRead) {
+            scratchReadStarts++;
+            expect(
+              core.output('debug_reg_ready').value.toInt(),
+              0,
+              reason:
+                  'a CSR read must sample after its request, not while idle',
+            );
+          }
+          lastScratchRead = scratchRead;
           if (ack.value.toBool()) {
             ack.inject(0);
             return;
@@ -164,6 +178,12 @@ void main() {
           await waitHalted();
           await reg(0x1005, 0x55);
           expect(await reg(0x1005), 0x55);
+          await reg(0x340, 0x4321);
+          expect(await reg(0x340), 0x4321);
+          // The address remains unchanged between these commands. A response
+          // sampled while idle must not acknowledge the next command.
+          expect(await reg(0x340), 0x4321);
+          expect(scratchReadStarts, 2);
           await reg(0x7b1, 32);
           expect(await reg(0x7b1), 32);
           await access(0x10, 0x40000001);

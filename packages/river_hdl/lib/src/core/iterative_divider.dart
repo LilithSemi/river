@@ -74,7 +74,7 @@ class IterativeDivider extends Module {
     Sequential(clk, [
       If(
         reset,
-        then: [state < sIdle, cnt < 0, rem < 0, quot < 0, divsr < 0],
+        then: [state < sIdle, cnt < 0, rem < 0, quot < 0],
         orElse: [
           Case(state, [
             CaseItem(Const(sIdle, width: 2), [

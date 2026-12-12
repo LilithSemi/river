@@ -196,6 +196,51 @@ in
     );
   };
 
+  # Radiona ULX3S with the LFE5U-85F (CABGA381, 25 MHz oscillator). The 32 MiB
+  # SDR SDRAM runs on the system clock. Linux is on the SD card, whose slot
+  # has no card detect line on this board, so the detect input reads a
+  # pulled up pad that is not connected.
+  delta-v1-ulx3s = {
+    # The heap placer leaves a design that does not route on this part. The
+    # static placer routes in ten minutes at 36 MHz against the 25 MHz clock.
+    placer = "static";
+    seed = 5;
+    ip = river-hdl.mkSoC (
+      delta-v1-base
+      // {
+        target = "ecp5:lfe5u-85f:CABGA381:speed=8";
+        board = "ulx3s-85f";
+        interconnect = "axi";
+        clockFreq = 25000000;
+        oscFreq = 25000000;
+        memories = [
+          "0x20000000:16M:flash:ulx3s"
+          "0x08000000:64K:sram"
+          "0x80000000:32M:sdram"
+        ];
+        devices = delta-v1-base.devices ++ [
+          "sdio:0x10001000:dma=true,samplefall=true"
+        ];
+        bootProgram = "xipboot";
+        pins = [
+          "clk=G2"
+          "uart_tx=uart@tx:L4"
+          "uart_rx=uart@rx:M1 LVCMOS33 PULLMODE=UP"
+          # The PWR button, active low. The pad needs the pull up, an ECP5 pad
+          # pulls down by default and that holds the SoC in reset.
+          "reset_n=D6 LVCMOS33 PULLMODE=UP"
+          "sdio_sd_clk=H2"
+          "sdio_sd_cmd=J1 LVCMOS33 PULLMODE=UP"
+          "sdio_sd_dat0=J3 LVCMOS33 PULLMODE=UP"
+          "sdio_sd_dat1=H1 LVCMOS33 PULLMODE=UP"
+          "sdio_sd_dat2=K1 LVCMOS33 PULLMODE=UP"
+          "sdio_sd_dat3=K2 LVCMOS33 PULLMODE=UP"
+          "sdio_sd_cd=N5 LVCMOS33 PULLMODE=UP"
+        ];
+      }
+    );
+  };
+
   creek-v1-sky130 = {
     ip = river-hdl.mkSoC (
       creek-v1-base

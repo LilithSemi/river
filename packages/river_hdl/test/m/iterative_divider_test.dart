@@ -92,6 +92,48 @@ void main() {
     Simulator.reset();
   });
 
+  for (final width in [32, 64]) {
+    test('width=$width reset at every division phase', () async {
+      final h = await _Harness.make(width);
+      final value = (BigInt.one << width) - BigInt.one;
+      Future<void> tick() async {
+        await h.clk.nextPosedge;
+        await h.clk.nextNegedge;
+      }
+
+      await h.clk.nextNegedge;
+      for (var phase = 0; phase <= width + 1; phase++) {
+        h.dividend.inject(LogicValue.ofBigInt(value, width));
+        h.divisor.inject(LogicValue.ofInt(3, width));
+        h.start.inject(1);
+        for (var i = 0; i < phase; i++) {
+          await tick();
+        }
+        h.reset.inject(1);
+        h.divisor.inject(LogicValue.ofInt(5, width));
+        await tick();
+        expect(h.dut.busy.value.toBool(), isFalse);
+        expect(h.dut.done.value.toBool(), isFalse);
+        expect(h.dut.quotient.value.toBigInt(), BigInt.zero);
+        expect(h.dut.remainder.value.toBigInt(), BigInt.zero);
+        h.reset.inject(0);
+        await tick();
+        expect(h.dut.busy.value.toBool(), isTrue);
+        for (var i = 0; i < width; i++) {
+          await tick();
+          expect(h.dut.done.value.toBool(), i == width - 1);
+        }
+        expect(h.dut.quotient.value.toBigInt(), value ~/ BigInt.from(5));
+        expect(h.dut.remainder.value.toBigInt(), value % BigInt.from(5));
+        await tick();
+        expect(h.dut.done.value.toBool(), isTrue);
+        expect(h.dut.quotient.value.toBigInt(), value ~/ BigInt.from(5));
+        h.start.inject(0);
+        await tick();
+      }
+    });
+  }
+
   test('width=8 exhaustive-ish (edge a x edge/all b)', () async {
     final h = await _Harness.make(8);
     const aVals = [0, 1, 2, 7, 99, 127, 128, 200, 254, 255];

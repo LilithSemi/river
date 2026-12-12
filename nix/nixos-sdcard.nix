@@ -22,28 +22,20 @@
   ...
 }:
 let
-  # Force a kernel option off, overriding the NixOS common-config default, and
-  # tolerate kconfig keeping it on if something still selects it (so a stray
-  # dependency never fails the build).
-  off = lib.mkForce (lib.kernel.option lib.kernel.no);
-
   # systemd-boot EFI binary for the target arch, and the EFI removable-media
   # fallback name Weir's boot manager loads.
   efiArch = "riscv64";
   sdbootEfi = "${pkgs.systemd}/lib/systemd/boot/efi/systemd-boot${efiArch}.efi";
 
   kernelPath = "${config.system.build.kernel}/${config.system.boot.loader.kernelFile}";
-  initrdPath = "${config.system.build.initialRamdisk}/${config.system.boot.loader.initrdFile}";
   toplevel = config.system.build.toplevel;
 
   rootPartLabel = "nixos";
 
-  # The systemd-boot loader entry. Root is mounted from the initrd's baked-in
-  # fileSystems config; init= points at this generation's stage-2.
+  # The systemd-boot loader entry. init= points at stage 2 of this generation.
   loaderEntry = pkgs.writeText "nixos.conf" ''
     title NixOS
     linux /EFI/nixos/kernel.efi
-    initrd /EFI/nixos/initrd
     options init=${toplevel}/init ${lib.concatStringsSep " " config.boot.kernelParams}
   '';
   loaderConf = pkgs.writeText "loader.conf" ''
@@ -53,71 +45,13 @@ let
 in
 {
   imports = [
+    ./sdcard-kernel.nix
     # minimal, not base: base is the installer/rescue profile (testdisk, vim,
     # pciutils, usbutils, nvme-cli, cryptsetup, w3m, ...) and enables btrfs/zfs/
     # xfs/ntfs/cifs support, dragging in those tools AND kernel modules. minimal
     # strips all of it: empty default packages, docs off, extra services off.
     "${modulesPath}/profiles/minimal.nix"
     "${modulesPath}/image/repart.nix"
-  ];
-
-  # This board boots to a serial root login off the SD and does nothing else, so
-  # strip the kernel to that. Disable the big subsystems it has no hardware or use
-  # for: display, sound, USB, wireless/Bluetooth, media, virtualisation, RDMA. The
-  # RISC-V core + PLIC/CLINT timer + ns16550a serial + SPI + MMC/SD + ext4 +
-  # initramfs (kept by the modules below and the in-tree defaults) still build.
-  # NET core stays (systemd needs AF_UNIX/loopback); only the driver bloat goes.
-  boot.kernelPatches = [
-    {
-      name = "delta-minimal";
-      patch = null;
-      structuredExtraConfig = {
-        DRM = off; # no display of any kind (serial console only)
-        FB = off;
-        SOUND = off; # no audio hardware
-        USB_SUPPORT = off; # no USB on the delta bring-up
-        WLAN = off; # no radios
-        BT = off;
-        NFC = off;
-        MEDIA_SUPPORT = off; # no capture/tuner hardware
-        VIRTUALIZATION = off; # not a hypervisor or KVM guest
-        INFINIBAND = off; # no RDMA fabric
-        CAN = off; # niche buses this board lacks
-        HAMRADIO = off;
-        # Drop DWARF debug info: it bloats every module (and the vmlinux), which
-        # inflates the initrd and the on-SD closure. No effect on the stripped
-        # Image, but a big cut to /lib/modules. Switch the debug-info CHOICE to
-        # "none" (DEBUG_INFO is selected by it, so setting DEBUG_INFO=n alone
-        # would be forced back on).
-        DEBUG_INFO_NONE = lib.mkForce lib.kernel.yes;
-        # The NixOS kernel intermediate config also selects the toolchain
-        # default choice; disable that competing choice explicitly.
-        DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT = off;
-        # River RC1 cores do NO unaligned access in hardware: every misaligned
-        # load/store/AMO traps and is emulated (Weir in M-mode). The default
-        # RISCV_PROBE_UNALIGNED_ACCESS benchmarks unaligned speed at boot by
-        # hammering unaligned copies (check_unaligned_access), which on this core
-        # is thousands of trap-and-emulate round trips and takes HOURS. Assume
-        # emulated and skip the boot probe entirely.
-        RISCV_EMULATED_UNALIGNED_ACCESS = lib.mkForce lib.kernel.yes;
-        RISCV_PROBE_UNALIGNED_ACCESS = off;
-        # Timer tick rate. The default 250 Hz gives the whole timer path 4 ms.
-        # On this core that is far too little: the path is an interrupt entry, an
-        # SBI round trip into M-mode firmware and back, timer processing,
-        # softirqs and irqtime accounting, on an in-order core with no branch
-        # prediction and a 256-byte L1 D-cache. Measured on hardware at 20 MHz,
-        # mtimecmp fell 16 ms behind mtime and the kernel livelocked in a timer
-        # interrupt storm, servicing ticks and never making forward progress.
-        # 100 Hz gives 10 ms, which is 2.5x the budget for no hardware change.
-        HZ_250 = off;
-        HZ_100 = lib.mkForce lib.kernel.yes;
-        HZ = lib.mkForce (lib.kernel.freeform "100");
-        # Full dynticks does considerably more work per tick than NO_HZ_IDLE and
-        # targets many-core low-latency systems. This is a single hart.
-        NO_HZ_FULL = off;
-        NO_HZ_IDLE = lib.mkForce lib.kernel.yes;
-      };
-    }
   ];
 
   # Serial console on the ns16550a; no framebuffer on this SoC.
@@ -128,14 +62,12 @@ in
   # reach the port behind the other coldplug events, so the getty fails its
   # dependency and no login appears. 5 minutes gives udev room to catch up.
   boot.kernelParams = [
-    # Route the earliest kernel output (before the ns16550 driver binds) through
-    # the SBI console, i.e. Weir's ecall putchar. Without it a panic during early
-    # boot writes to a console that does not exist yet and looks like a silent
-    # hang. keep_bootcon leaves it active through the ttyS0 handoff.
-    "earlycon=sbi"
-    "keep_bootcon"
-    "console=ttyS0,115200n8"
     "systemd.default_device_timeout_sec=300"
+    "root=PARTLABEL=${rootPartLabel}"
+    "rootfstype=ext4"
+    "rootwait"
+    # The ESP is not mounted after boot, so nothing checks it.
+    "systemd.gpt_auto=0"
   ];
   boot.consoleLogLevel = lib.mkDefault 7;
 
@@ -143,42 +75,58 @@ in
   # activation-time bootloader installer runs.
   boot.loader.grub.enable = false;
 
-  # Don't pull NixOS's default initrd module set (USB HID, ehci/ohci/xhci, ahci,
-  # ata_piix, floppy, common NICs, ...). This board is serial + SD-over-SPI only,
-  # none of that hardware exists, and several of those modules no longer build
-  # once the kernel strip above disables USB/etc. (a requested-but-missing module
-  # fails modules-shrunk). We list exactly what stage-1 needs below.
-  boot.initrd.includeDefaultModules = false;
+  # The initrd unpacks for tens of minutes on this core, so there is none.
+  # The kernel mounts the root partition and starts stage 2.
+  boot.initrd.enable = false;
+  # With no initrd the SD host driver must be in the kernel image. The source
+  # is the same file that harbor-kmod builds as a module.
+  boot.kernelPackages = pkgs.linuxPackages.extend (
+    _final: prev: {
+      kernel = prev.kernel.overrideAttrs (old: {
+        postPatch = (old.postPatch or "") + ''
+          cp ${pkgs.linuxPackages.harbor-kmod.src}/sdio/harbor_sdio.c drivers/mmc/host/
+          echo 'obj-$(CONFIG_MMC) += harbor_sdio.o' >> drivers/mmc/host/Makefile
+        '';
+      });
+    }
+  );
+  boot.blacklistedKernelModules = [ "harbor_sdio" ];
 
-  # Stage-1 must reach the SD to mount root: the Harbor SPI controller driver
-  # (out-of-tree, via hardware.river's harbor-kmod) plus the in-tree SD-over-SPI
-  # + block + ext4 stack.
-  boot.initrd.kernelModules = [
-    "harbor_spi"
-    "harbor_sdio"
-    "mmc_spi"
-    "mmc_block"
-    "ext4"
-  ];
-  boot.initrd.availableKernelModules = [
-    "harbor_spi"
-    "harbor_sdio"
-    "mmc_spi"
-    "mmc_block"
-  ];
+  # systemd stops its generators after the default timeout, and 90 seconds is
+  # too short on this core. This is a build option of systemd.
+  systemd.package = pkgs.systemd.overrideAttrs (old: {
+    mesonFlags = old.mesonFlags ++ [ (lib.mesonOption "default-timeout-sec" "900") ];
+  });
 
   fileSystems."/" = {
+    noCheck = true;
     device = "/dev/disk/by-partlabel/${rootPartLabel}";
     fsType = "ext4";
   };
 
   # Keep the closure small for a 256 MiB board bring-up.
   documentation.enable = lib.mkDefault false;
+  # The installer tools pull in bcachefs-tools, which does not cross compile
+  # to riscv64, and this image is never used to install.
+  system.disableInstallerTools = true;
+
+  services.lvm.enable = false;
+  boot.bcache.enable = false;
+  # The console is the serial port. No keymap and no console font.
+  console.enable = false;
   documentation.nixos.enable = lib.mkDefault false;
   system.stateVersion = lib.mkDefault "24.11";
-  # This preconfigured ext4 image does not need installer hardware discovery.
-  # Its bcachefs tooling currently fails to cross-compile for RISC-V.
-  system.tools.nixos-generate-config.enable = lib.mkDefault false;
+
+  # Services that cost many instructions at boot and do nothing on a board
+  # with a serial console and no network device.
+  networking.firewall.enable = false;
+  networking.useDHCP = false;
+  services.timesyncd.enable = false;
+  systemd.oomd.enable = false;
+  services.nscd.enable = false;
+  system.nssModules = lib.mkForce [ ];
+  # A login session starts a second systemd for the user.
+  security.pam.services.login.startSession = lib.mkForce false;
 
   # A root login on the serial console so we can see it came up.
   users.users.root.initialPassword = lib.mkDefault "root";
@@ -189,6 +137,9 @@ in
   # the partition type arch-neutral - "root" would tag it for the BUILD host's
   # arch when cross-compiling. Root is found by its GPT partition label.
   image.repart = {
+    # A Nix store is many small files and links. The default inode count
+    # for a file system this small runs out.
+    mkfsOptions.ext4 = [ "-i 4096" ];
     enable = true;
     name = "${config.system.name}-nixos-sdcard";
     partitions = {
@@ -197,7 +148,6 @@ in
           "/EFI/BOOT/BOOTRISCV64.EFI".source = sdbootEfi;
           "/EFI/systemd/systemd-boot${efiArch}.efi".source = sdbootEfi;
           "/EFI/nixos/kernel.efi".source = kernelPath;
-          "/EFI/nixos/initrd".source = initrdPath;
           "/loader/loader.conf".source = loaderConf;
           "/loader/entries/nixos.conf".source = loaderEntry;
         };

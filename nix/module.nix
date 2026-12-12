@@ -51,7 +51,18 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    boot.extraModulePackages = [ config.boot.kernelPackages.harbor-kmod ];
+    # nixpkgs merges one certificate for each external module into the module
+    # tree. harbor-kmod installs its modules by hand and makes no certificate,
+    # so sign the modules here after the strip step.
+    boot.extraModulePackages = [
+      (config.boot.kernelPackages.harbor-kmod.overrideAttrs (old: {
+        postFixup = (old.postFixup or "") + ''
+          for module in $out/lib/modules/*/extra/harbor/*.ko; do
+            ${lib.getExe pkgs.buildPackages.kmodigest} "$module"
+          done
+        '';
+      }))
+    ];
 
     system.build.river-firmware = weirFirmware;
   };

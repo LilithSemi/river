@@ -78,6 +78,48 @@ void main() {
   int read(RiscVCsrFile csrs, int addr) =>
       csrs.getData(LogicValue.ofInt(addr, 12))!.toInt();
 
+  test('counter inhibit, write priority and full-width rollover', () async {
+    final h = await build();
+    final maximum = (BigInt.one << 64) - BigInt.one;
+    h.retire.inject(1);
+
+    Future<void> write(int address, Object value) async {
+      h.csrWrite.addr.inject(address);
+      h.csrWrite.data.inject(value);
+      h.csrWrite.en.inject(1);
+      await h.clk.nextPosedge;
+      h.csrWrite.en.inject(0);
+    }
+
+    await write(0x320, 5);
+    await write(mcycle, maximum);
+    await write(minstret, maximum);
+    for (var i = 0; i < 4; i++) {
+      await h.clk.nextPosedge;
+    }
+    for (final address in [mcycle, minstret]) {
+      expect(
+        h.csrs.getData(LogicValue.ofInt(address, 12))!.toBigInt(),
+        maximum,
+      );
+    }
+
+    await write(0x320, 0);
+    await h.clk.nextPosedge;
+    expect(read(h.csrs, mcycle), 0);
+    expect(read(h.csrs, minstret), 0);
+    await h.clk.nextPosedge;
+    expect(read(h.csrs, mcycle), 1);
+    expect(read(h.csrs, minstret), 1);
+
+    await write(minstret, maximum);
+    expect(h.csrs.getData(LogicValue.ofInt(minstret, 12))!.toBigInt(), maximum);
+    await h.clk.nextPosedge;
+    expect(read(h.csrs, minstret), 0);
+    await Simulator.endSimulation();
+    await Simulator.simulationEnded;
+  });
+
   test('mcycle advances by one per clock, not one per two clocks', () async {
     final h = await build();
 

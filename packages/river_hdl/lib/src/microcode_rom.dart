@@ -174,11 +174,33 @@ class MicrocodeRom {
   final List<RiscVOperation> operations;
   final Map<OperationDecodePattern, RiscVOperation> map;
 
-  MicrocodeRom(this.isa, {List<MicroOpEncoding> encodings = const []})
-    : operations = isa.allOperations,
-      map = _buildDecodeMap(isa.allOperations) {
+  /// The rows each operation has in the ROM, a power of two, or null for a
+  /// ROM with no gaps. With a value, the index of an operation has zeros in
+  /// its low bits, so the address of a row is the index with the step in
+  /// those bits and needs no adder.
+  final int? slotRows;
+
+  MicrocodeRom(
+    this.isa, {
+    List<MicroOpEncoding> encodings = const [],
+    this.slotRows,
+  }) : operations = isa.allOperations,
+       map = _buildDecodeMap(isa.allOperations, slotRows) {
     if (encodings.isNotEmpty) mopEncodings = encodings;
+    final slot = slotRows;
+    if (slot == null) return;
+    // The sequencer stops one step after the last row and reads two rows
+    // ahead of its step.
+    final most = operations
+        .map((op) => op.microcode.length + 1)
+        .fold(0, (a, b) => a > b ? a : b);
+    if (slot & (slot - 1) != 0 || slot < most + 3) {
+      throw ArgumentError('slotRows $slot does not hold $most rows.');
+    }
   }
+
+  static int _rowsOf(RiscVOperation op, int? slotRows) =>
+      slotRows ?? op.microcode.length + 1;
 
   int get patternWidth {
     final opIdxBits = opIndexWidth;
@@ -195,16 +217,20 @@ class MicrocodeRom {
 
   int mopIndexWidth(RiscVMxlen mxlen) => encodedMops(mxlen).length.bitLength;
 
-  List<BigInt> encodedMops(RiscVMxlen mxlen) => operations
-      .map((op) => _encodeMops(op, mxlen))
-      .fold([], (a, b) => [...a, ...b]);
+  List<BigInt> encodedMops(RiscVMxlen mxlen) => [
+    for (final op in operations) ...[
+      ..._encodeMops(op, mxlen),
+      for (var i = op.microcode.length + 1; i < _rowsOf(op, slotRows); i++)
+        BigInt.zero,
+    ],
+  ];
 
   Map<int, OperationDecodePattern> get decodeLookup {
     final result = <int, OperationDecodePattern>{};
     var i = 0;
     for (final e in map.entries) {
       result[i] = e.key.copyWith(opIndex: i);
-      i += e.value.microcode.length + 1;
+      i += _rowsOf(e.value, slotRows);
     }
     return result;
   }
@@ -338,6 +364,7 @@ class MicrocodeRom {
 
   static Map<OperationDecodePattern, RiscVOperation> _buildDecodeMap(
     List<RiscVOperation> operations,
+    int? slotRows,
   ) {
     // Build format name → index mapping
     final formatNames = <String>[];
@@ -352,7 +379,7 @@ class MicrocodeRom {
       final typeIndex = formatNames.indexOf(instrType(op));
       final pattern = _buildDecodePattern(op, i, typeIndex);
       result[pattern] = op;
-      i += op.microcode.length + 1;
+      i += _rowsOf(op, slotRows);
     }
     return result;
   }
@@ -493,7 +520,7 @@ class MicrocodeRom {
     var i = 0;
     for (final op in map.values) {
       result[i] = op;
-      i += op.microcode.length + 1;
+      i += _rowsOf(op, slotRows);
     }
     return result;
   }
@@ -507,7 +534,7 @@ class MicrocodeRom {
     var i = 0;
     for (final op in map.values) {
       result[i] = (ops: op.microcode);
-      i += op.microcode.length + 1;
+      i += _rowsOf(op, slotRows);
     }
     return result;
   }

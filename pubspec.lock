@@ -125,8 +125,8 @@ packages:
     dependency: "direct overridden"
     description:
       path: "packages/harbor"
-      ref: "7877f17144f983237f863f157756a128ac455c7c"
-      resolved-ref: "7877f17144f983237f863f157756a128ac455c7c"
+      ref: "637b15e2667084b204129ec42088a1f5edbe0584"
+      resolved-ref: "637b15e2667084b204129ec42088a1f5edbe0584"
       url: "https://git.lilithsemi.com/LilithSemi/harbor"
     source: git
     version: "0.0.1"

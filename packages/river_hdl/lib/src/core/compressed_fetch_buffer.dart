@@ -1,4 +1,5 @@
 import 'package:rohd/rohd.dart';
+
 import '../data_port.dart';
 import 'instruction_aligner.dart';
 
@@ -48,12 +49,17 @@ class CompressedFetchBuffer extends Module {
     Logic? consume0,
     Logic? consume1,
     Logic? fault,
+    Logic? accessFault,
+    bool preciseInOrder = false,
+    bool continuousRequests = false,
+    int? cacheLineBytes,
     this.depth = 4,
     super.name = 'compressed_fetch_buffer',
   }) : super(definitionName: 'CompressedFetchBuffer') {
+    final minDepth = preciseInOrder && memRead.data.width == 64 ? 2 : 4;
     assert(
-      depth >= 4 && (depth & (depth - 1)) == 0,
-      'word FIFO depth must be a power of two >= 4 (got $depth)',
+      depth >= minDepth && (depth & (depth - 1)) == 0,
+      'word FIFO depth must be a power of two >= $minDepth (got $depth)',
     );
     clk = addInput('clk', clk);
     reset = addInput('reset', reset);
@@ -69,6 +75,9 @@ class CompressedFetchBuffer extends Module {
     consume0 = addInput('consume0', consume0 ?? Const(0));
     consume1 = addInput('consume1', consume1 ?? Const(0));
     fault = addInput('fault', fault ?? Const(0));
+    final accessFaultIn = preciseInOrder
+        ? addInput('accessFault', accessFault ?? Const(0))
+        : Const(0);
 
     memRead = memRead.clone()
       ..connectIO(
@@ -82,12 +91,17 @@ class CompressedFetchBuffer extends Module {
     addOutput('instr0', width: 32);
     addOutput('pc0', width: w);
     addOutput('valid0');
+    if (preciseInOrder) addOutput('next_request_on_done');
     addOutput('compressed0');
     addOutput('instr1', width: 32);
     addOutput('pc1', width: w);
     addOutput('valid1');
     addOutput('compressed1');
     addOutput('fetch_fault');
+    if (preciseInOrder) {
+      addOutput('fetch_access_fault');
+      addOutput('fetch_fault_tval', width: w);
+    }
 
     final dataW = memRead.data.width;
     final wordBytes = dataW ~/ 8;
@@ -119,6 +133,8 @@ class CompressedFetchBuffer extends Module {
     // (the exec stage traps and resteers). While set the head slot is presented
     // as a valid bubble carrying fetch_fault.
     final faulted = Logic(name: 'faulted');
+    final faultAddress = Logic(name: 'faultAddress', width: w);
+    final faultIsAccess = Logic(name: 'faultIsAccess');
 
     Logic wordAtRel(int rel) {
       // wordArr[(head + rel) mod depth]
@@ -130,10 +146,13 @@ class CompressedFetchBuffer extends Module {
       return r;
     }
 
-    // 4-halfword (64-bit) window starting at headOff. Concatenate the first
-    // three buffered words (enough to cover headOff+4 halfwords at any width)
-    // and barrel-shift right by headOff halfwords.
-    final cat = [wordAtRel(2), wordAtRel(1), wordAtRel(0)].swizzle();
+    // Two 64-bit words cover the four-halfword window at any head offset.
+    // Other configurations retain the original three-word window.
+    final cat = [
+      if (depth > 2) wordAtRel(2),
+      wordAtRel(1),
+      wordAtRel(0),
+    ].swizzle();
     // Shift right by headOff halfwords (headOff*16 bits).
     final shiftAmt = (headOff.zeroExtend(cat.width) << 4).named(
       'win_shift_amt',
@@ -168,16 +187,21 @@ class CompressedFetchBuffer extends Module {
     // resolves cleanly in one cycle, valid0 high so it reaches exec, and
     // fetch_fault set so exec raises the instruction page fault at pc0 (headPc,
     // the faulting PC). No second lane on a fault.
-    instr0 <= mux(faulted, Const(0x13, width: 32), aligner.instr0);
+    final faultAtHead = preciseInOrder ? faulted & ~aligner.valid0 : faulted;
+    instr0 <= mux(faultAtHead, Const(0x13, width: 32), aligner.instr0);
     pc0 <= headPc;
-    valid0 <= (aligner.valid0 | faulted) & enable;
-    compressed0 <= mux(faulted, Const(0), aligner.compressed0);
+    valid0 <= (aligner.valid0 | faultAtHead) & enable;
+    compressed0 <= mux(faultAtHead, Const(0), aligner.compressed0);
     instr1 <= aligner.instr1;
     // pc1 = headPc + size0*2.
     pc1 <= headPc + (aligner.size0.zeroExtend(w) << 1);
-    valid1 <= aligner.valid1 & ~faulted & enable;
+    valid1 <= aligner.valid1 & ~faultAtHead & enable;
     compressed1 <= aligner.compressed1;
-    fetchFault <= faulted & enable;
+    fetchFault <= faultAtHead & enable;
+    if (preciseInOrder) {
+      output('fetch_access_fault') <= fetchFault & faultIsAccess;
+      output('fetch_fault_tval') <= faultAddress;
+    }
 
     // -- Consume / advance -------------------------------------------------
     final c0 = (consume0 & aligner.valid0 & enable & ~redirect).named('c0');
@@ -225,6 +249,92 @@ class CompressedFetchBuffer extends Module {
       fetchPc + Const(wordBytes, width: w),
       fetchPc,
     ).named('n_fetch_pc');
+
+    if (preciseInOrder) {
+      final requestPc = Logic(name: 'requestPc', width: w);
+      final response = reading & memRead.done;
+      // Keep spare requests within the current line until its tail is near
+      // the FIFO head. A straddling instruction can still fetch the next line.
+      Logic withinLine(Logic address) =>
+          cacheLineBytes == null || cacheLineBytes <= wordBytes
+          ? Const(1)
+          : address.getRange(0, (cacheLineBytes - 1).bitLength).or();
+      final nextAddress = fetchPc + wordBytes;
+      final nextLineReady = withinLine(nextAddress) | wordCount.eq(0);
+      final requestLineReady = withinLine(fetchPc) | wordCount.lt(2);
+      // Reserve one FIFO entry for the next outstanding word.
+      // A relaunch stays in the page of requestPc, so the page bits of the
+      // address come from that register and the TLB lookup skips the adder.
+      final pageSplit = w > 12;
+      final pageEnd = pageSplit
+          ? fetchPc.getRange((wordBytes - 1).bitLength, 12).and()
+          : Const(0);
+      final relaunch = continuousRequests
+          ? produce & ~wordCount.eq(depth - 1) & nextLineReady & ~pageEnd
+          : Const(0);
+      memRead.en <= reading;
+      output('next_request_on_done') <= relaunch;
+      final offsetAddr = mux(relaunch, nFetchPc, requestPc);
+      memRead.addr <= (pageSplit
+          ? [requestPc.getRange(12), offsetAddr.getRange(0, 12)].concat()
+          : offsetAddr);
+      Sequential(clk, reset: reset, [
+        If(
+          redirect | ~started,
+          then: [
+            head < 0,
+            tail < 0,
+            headOff < mux(redirect, redirectPc, pc).slice(offW, 1),
+            headPc < mux(redirect, redirectPc, pc),
+            fetchPc < (mux(redirect, redirectPc, pc) & alignMask),
+            started < 1,
+            faulted < 0,
+            discard < (reading & ~response),
+            reading < (reading & ~response),
+          ],
+          orElse: [
+            head < head + wordsPopped.zeroExtend(ptrBits + 1),
+            headOff < newHeadOff.slice(offW - 1, 0),
+            headPc < headPc + (consumed.zeroExtend(w) << 1),
+            If(
+              response,
+              then: [
+                reading < relaunch,
+                If(relaunch, then: [requestPc < nFetchPc]),
+                discard < 0,
+                If(
+                  ~discard & ~memRead.valid & (fault | accessFaultIn),
+                  then: [
+                    faulted < 1,
+                    faultAddress < mux(wordCount.or(), requestPc, headPc),
+                    faultIsAccess < accessFaultIn,
+                  ],
+                ),
+                If(
+                  produce,
+                  then: [
+                    for (var i = 0; i < depth; i++)
+                      If(
+                        tailIdx.eq(Const(i, width: ptrBits)),
+                        then: [wordArr[i] < memRead.data],
+                      ),
+                    tail < tail + 1,
+                    fetchPc < nFetchPc,
+                  ],
+                ),
+              ],
+              orElse: [
+                If(
+                  enable & ~reading & ~faulted & ~fifoFull & requestLineReady,
+                  then: [requestPc < fetchPc, reading < 1],
+                ),
+              ],
+            ),
+          ],
+        ),
+      ]);
+      return;
+    }
 
     Sequential(clk, [
       If(

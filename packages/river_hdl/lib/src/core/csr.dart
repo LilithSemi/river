@@ -2,7 +2,9 @@ import 'package:rohd/rohd.dart';
 import 'package:rohd_hcl/rohd_hcl.dart' hide DataPortInterface, DataPortGroup;
 import 'package:rohd_hcl/rohd_hcl.dart' as hcl show DataPortInterface;
 import 'package:river/river.dart';
+
 import '../data_port.dart';
+import 'hpm_event_pipeline.dart';
 
 class RiscVMstatusCsr extends CsrConfig {
   // mstatus holds the WHOLE status state of the hart. sstatus is only a
@@ -265,6 +267,10 @@ class RiscVCsrFile extends Module {
   // The live machine-timer value (CLINT mtime), read out for the `time` CSR
   // (rdtime). Null when the SoC has no CLINT, in which case `time` is not added.
   Logic? _timeIn;
+  Logic? _readAddressNext;
+  Logic? _readAddressBypass;
+  Logic? _writeAddressNext;
+  Logic? _writeAddressBypass;
 
   // The PLIC supervisor-external interrupt line. Null when the SoC has no
   // supervisor-external context. See mip.SEIP below.
@@ -353,6 +359,10 @@ class RiscVCsrFile extends Module {
     Logic? returnFromM,
     Logic? virtInput,
     Logic? trapToVS,
+    Logic? readAddressNext,
+    Logic? readAddressBypass,
+    Logic? writeAddressNext,
+    Logic? writeAddressBypass,
     required DataPortInterface csrRead,
     required DataPortInterface csrWrite,
     super.name = 'riscv_csr_file',
@@ -365,6 +375,29 @@ class RiscVCsrFile extends Module {
     this.clk = addInput('clk', clk);
     this.reset = addInput('reset', reset);
     this.mode = addInput('mode', mode, width: 3);
+    if (readAddressNext != null) {
+      _readAddressNext = addInput(
+        'readAddressNext',
+        readAddressNext,
+        width: 12,
+      );
+      _readAddressBypass = addInput(
+        'readAddressBypass',
+        readAddressBypass ?? Const(0),
+      );
+    }
+
+    if (writeAddressNext != null) {
+      _writeAddressNext = addInput(
+        'writeAddressNext',
+        writeAddressNext,
+        width: 12,
+      );
+      _writeAddressBypass = addInput(
+        'writeAddressBypass',
+        writeAddressBypass ?? Const(0),
+      );
+    }
 
     if (externalPending != null) {
       externalPending = addInput(
@@ -555,9 +588,11 @@ class RiscVCsrFile extends Module {
       if (hasFcsr) ...[1, 2, 3],
     ];
 
-    for (var n = CsrAddress.hpmFirst + hpmCounters;
-        n <= CsrAddress.hpmLast;
-        n++) {
+    for (
+      var n = CsrAddress.hpmFirst + hpmCounters;
+      n <= CsrAddress.hpmLast;
+      n++
+    ) {
       _hpmZeroAddrs
         ..add(CsrAddress.mhpmcounter(n))
         ..add(CsrAddress.mhpmevent(n));
@@ -1176,9 +1211,11 @@ class RiscVCsrFile extends Module {
       ),
 
       // The performance counters that exist, and the event selector of each.
-      for (var n = CsrAddress.hpmFirst;
-          n < CsrAddress.hpmFirst + hpmCounters;
-          n++) ...[
+      for (
+        var n = CsrAddress.hpmFirst;
+        n < CsrAddress.hpmFirst + hpmCounters;
+        n++
+      ) ...[
         CsrInstanceConfig(
           arch: CounterCsr('mhpmcounter$n'),
           addr: CsrAddress.mhpmcounter(n),
@@ -1804,8 +1841,12 @@ class RiscVCsrFile extends Module {
 
     final isHpmZeroRd = hpmZeroHit(rdAddr12, 'rd');
     final isHpmZeroWr = hpmZeroHit(wrAddr12, 'wr');
-    final rdFp = hasFcsr ? rdAddr12.gte(1) & rdAddr12.lte(3) : Const(0);
-    final wrFp = hasFcsr ? wrAddr12.gte(1) & wrAddr12.lte(3) : Const(0);
+    final rdFp = hasFcsr
+        ? rdAddr12.getRange(2, 12).eq(0) & rdAddr12.getRange(0, 2).neq(0)
+        : Const(0);
+    final wrFp = hasFcsr
+        ? wrAddr12.getRange(2, 12).eq(0) & wrAddr12.getRange(0, 2).neq(0)
+        : Const(0);
     final fpEnabled = _statusRead(_mstatusRaw).slice(14, 13).neq(0);
     final rdLegal =
         (~rdFp | fpEnabled) &
@@ -1819,45 +1860,75 @@ class RiscVCsrFile extends Module {
     // list, readWrite regs only), so it implies _addrExists. Dropping the
     // redundant existence term removes the _addrExists OR-tree from
     // write-legality (area diet). Read-legality still uses _addrExists.
-    final wrLegal =
+    final wrPermitted =
         (~wrFp | fpEnabled) &
         _privOk(wrAddr12) &
         _satpOk(wrAddr12) &
         _stimecmpOk(wrAddr12) &
-        _stateenOk(wrAddr12) &
-        (_isFrontdoorWritable(wrAddr12) | isHpmZeroWr);
+        _stateenOk(wrAddr12);
+    final writeAddressKnown = (_isFrontdoorWritable(wrAddr12) | isHpmZeroWr)
+        .named('writeAddressKnown');
+    Logic selectedWriteKnown = writeAddressKnown;
+    if (_writeAddressNext != null) {
+      final writeAddressKnownQ = Logic(name: 'writeAddressKnownQ');
+      Sequential(clk, [
+        writeAddressKnownQ <
+            (_isFrontdoorWritable(_writeAddressNext!) |
+                hpmZeroHit(_writeAddressNext!, 'nextWr')),
+      ]);
+      selectedWriteKnown = mux(
+        _writeAddressBypass! | (_virtInput ?? Const(0)),
+        writeAddressKnown,
+        writeAddressKnownQ,
+      );
+    }
+    final wrLegal = wrPermitted & selectedWriteKnown;
 
-    _fdRead.addr <= aliasAddr(rdAddr12, 'rd', readAliases);
+    final physicalRead = aliasAddr(rdAddr12, 'rd', readAliases);
+    if (_readAddressNext == null) {
+      _fdRead.addr <= physicalRead;
+    } else {
+      // The executor supplies its exact next address, including reset/idle.
+      // Capture translation at the same edge as that address. Debug reads and
+      // virtual redirects retain the live architectural-address path.
+      final physicalReadQ = Logic(name: 'csrPhysicalReadQ', width: 12);
+      Sequential(clk, [
+        physicalReadQ < aliasAddr(_readAddressNext!, 'nextRd', readAliases),
+      ]);
+      _fdRead.addr <=
+          mux(
+            _readAddressBypass! | (_virtInput ?? Const(0)),
+            physicalRead,
+            physicalReadQ,
+          );
+    }
     _fdRead.en <= csrRead.en & rdLegal & ~rdFp;
     // An aliased S read gets the whole M register back, so narrow it to what
     // that S CSR is allowed to show. A plain `csrr mip` also has to show the
     // PLIC SEIP line, which the register itself does not hold.
-    var rdData = _mipWithSei(_fdRead.data);
-    rdData = mux<Logic>(
-      rdAddr12.eq(Const(CsrAddress.mip.address, width: 12)).named('csrIsMipRd'),
-      rdData,
-      _fdRead.data,
-    );
-    // `csrr mstatus` shows the derived FS and SD bits. The sstatus alias picks
-    // them up in _aliasReadData, below the alias loop that follows.
-    rdData = mux<Logic>(
-      rdAddr12
-          .eq(Const(CsrAddress.mstatus.address, width: 12))
-          .named('csrIsMstatusRd'),
-      _statusRead(_fdRead.data),
-      rdData,
-    );
-    for (final e in aliases.entries) {
-      rdData = mux<Logic>(
-        aliasHit(rdAddr12, e.key, 'rdMask'),
-        _aliasReadData(e.key, _fdRead.data),
-        rdData,
-      );
-    }
+    final readCases = <({Logic hit, Logic data})>[
+      (
+        hit: rdAddr12
+            .eq(Const(CsrAddress.mip.address, width: 12))
+            .named('csrIsMipRd'),
+        data: _mipWithSei(_fdRead.data),
+      ),
+      (
+        hit: rdAddr12
+            .eq(Const(CsrAddress.mstatus.address, width: 12))
+            .named('csrIsMstatusRd'),
+        data: _statusRead(_fdRead.data),
+      ),
+      for (final e in aliases.entries)
+        (
+          hit: aliasHit(rdAddr12, e.key, 'rdMask'),
+          data: _aliasReadData(e.key, _fdRead.data),
+        ),
+    ];
     if (hasFcsr) {
-      rdData = mux<Logic>(
-        rdFp,
-        mux<Logic>(
+      readCases.add((
+        hit: rdFp,
+        data: mux<Logic>(
           rdAddr12.eq(1),
           _fcsr!.slice(4, 0).zeroExtend(mxlen.size),
           mux<Logic>(
@@ -1866,8 +1937,7 @@ class RiscVCsrFile extends Module {
             _fcsr!.zeroExtend(mxlen.size),
           ),
         ),
-        rdData,
-      );
+      ));
       final softwareWrite = csrWrite.en & wrLegal & wrFp;
       final softwareData = mux<Logic>(
         wrAddr12.eq(1),
@@ -1903,10 +1973,17 @@ class RiscVCsrFile extends Module {
     // `time` (rdtime) returns the live CLINT mtime, not a stored register, so the
     // OS clocksource tracks the same counter its timer events compare against.
     if (_timeIn != null) {
-      rdData = mux<Logic>(isTimeRd, _timeIn!.getRange(0, mxlen.size), rdData);
+      readCases.add((hit: isTimeRd, data: _timeIn!.getRange(0, mxlen.size)));
     }
     if (_hpmZeroAddrs.isNotEmpty) {
-      rdData = mux<Logic>(isHpmZeroRd, Const(0, width: mxlen.size), rdData);
+      readCases.add((hit: isHpmZeroRd, data: Const(0, width: mxlen.size)));
+    }
+    Logic maskRead(Logic value, Logic hit) =>
+        value & [for (var i = 0; i < value.width; i++) hit].swizzle();
+    final readOverride = readCases.map((e) => e.hit).reduce((a, b) => a | b);
+    var rdData = maskRead(_fdRead.data, ~readOverride);
+    for (final e in readCases) {
+      rdData |= maskRead(e.data, e.hit);
     }
     csrRead.data <= rdData;
     csrRead.done <= csrRead.en;
@@ -1919,7 +1996,9 @@ class RiscVCsrFile extends Module {
 
     // An absent counter has no register behind it, so the write must not reach
     // the block. It still reports valid, so software sees the write accepted.
-    _fdWrite.en <= csrWrite.en & wrLegal & ~wrFp & ~isHpmZeroWr;
+    // Each register selects its own writable address. Keep the global address
+    // check on the response, outside the shared register-write enable.
+    _fdWrite.en <= csrWrite.en & wrPermitted & ~wrFp & ~isHpmZeroWr;
     csrWrite.done <= csrWrite.en;
     csrWrite.valid <= csrWrite.en & wrLegal;
   }
@@ -1940,9 +2019,11 @@ class RiscVCsrFile extends Module {
       _minstretBd!.wrData!.put(0);
     }
 
-    for (var n = CsrAddress.hpmFirst;
-        n < CsrAddress.hpmFirst + hpmCounters;
-        n++) {
+    for (
+      var n = CsrAddress.hpmFirst;
+      n < CsrAddress.hpmFirst + hpmCounters;
+      n++
+    ) {
       final bd = _csrTop.getBackdoorPortsByAddr(0, CsrAddress.mhpmcounter(n));
       _hpmCounterBd.add(bd);
       if (bd.hasWrite) {
@@ -1996,12 +2077,12 @@ class RiscVCsrFile extends Module {
       if (bd == null || !bd.hasWrite) return;
       final swWrite = swWriteTo(addr).named('${label}SwWrite');
       final acc = Logic(name: '${label}Acc', width: xlen);
-      final gated = mux<Logic>(
-        inhibit[inhibitBit],
-        Const(0, width: xlen),
-        step,
-      ).named('${label}Step');
-      final next = (acc + gated).named('${label}Next');
+      final advance =
+          (step.width == 1 ? ~inhibit[inhibitBit] & step : ~inhibit[inhibitBit])
+              .named('${label}Step');
+      final incremented =
+          acc + (step.width == 1 ? Const(1, width: xlen) : step);
+      final next = mux<Logic>(advance, incremented, acc).named('${label}Next');
       Sequential(clk, [
         If(swWrite, then: [acc < _fdWrite.data], orElse: [acc < next]),
       ], reset: reset);
@@ -2012,14 +2093,14 @@ class RiscVCsrFile extends Module {
     wireOne(
       _mcycleBd,
       CsrAddress.mcycle.address,
-      Const(1, width: xlen),
+      Const(1),
       'mcycle',
       inhibitBit: 0,
     );
     wireOne(
       _minstretBd,
       CsrAddress.minstret.address,
-      (_retireIn ?? Const(0)).zeroExtend(xlen),
+      _retireIn ?? Const(0),
       'minstret',
       inhibitBit: 2,
     );
@@ -2028,33 +2109,37 @@ class RiscVCsrFile extends Module {
     // selects. An event the core does not drive leaves the counter at zero, so
     // software can tell which events a part supports by selecting one and
     // reading the counter back.
+    final selectors = [
+      for (var i = 0; i < _hpmCounterBd.length; i++)
+        _csrTop
+            .getBackdoorPortsByAddr(
+              0,
+              CsrAddress.mhpmevent(CsrAddress.hpmFirst + i),
+            )
+            .rdData!
+            .getRange(0, RiscVHpmEvent.selectorWidth)
+            .named('mhpmevent${CsrAddress.hpmFirst + i}Sel'),
+    ];
+    final eventPipeline = selectors.isEmpty
+        ? null
+        : RiverHpmEventPipeline(
+            clk,
+            reset,
+            events: {
+              for (final entry in _hpmEventIn.entries)
+                entry.key.selector: entry.value,
+            },
+            selectors: selectors,
+          );
     for (var i = 0; i < _hpmCounterBd.length; i++) {
       final n = CsrAddress.hpmFirst + i;
-      final sel = _csrTop
-          .getBackdoorPortsByAddr(0, CsrAddress.mhpmevent(n))
-          .rdData!
-          .getRange(0, RiscVHpmEvent.selectorWidth)
-          .named('mhpmevent${n}Sel');
-      // Events differ in width, because some are counts, so every arm of the
-      // mux is widened to the same size before it is selected.
-      final eventWidth = _hpmEventIn.values.fold(
-        1,
-        (w, e) => e.width > w ? e.width : w,
-      );
-      Logic step = Const(0, width: eventWidth);
-      for (final entry in _hpmEventIn.entries) {
-        step = mux<Logic>(
-          sel.eq(
-            Const(entry.key.selector, width: RiscVHpmEvent.selectorWidth),
-          ),
-          entry.value.zeroExtend(eventWidth),
-          step,
-        );
-      }
+      // Events and selectors are sampled together. The count still arrives
+      // one cycle late, with selection moved past the event register boundary.
+      final stepHeld = eventPipeline!.count(i);
       wireOne(
         _hpmCounterBd[i],
         CsrAddress.mhpmcounter(n),
-        step.zeroExtend(xlen).named('mhpmcounter${n}Step'),
+        stepHeld.zeroExtend(xlen).named('mhpmcounter${n}Step'),
         'mhpmcounter$n',
         inhibitBit: n,
       );
@@ -2247,9 +2332,11 @@ class RiscVCsrFile extends Module {
   /// reserved and reads zero.
   int get _countinhibitWriteMask {
     var mask = 0x5;
-    for (var n = CsrAddress.hpmFirst;
-        n < CsrAddress.hpmFirst + hpmCounters;
-        n++) {
+    for (
+      var n = CsrAddress.hpmFirst;
+      n < CsrAddress.hpmFirst + hpmCounters;
+      n++
+    ) {
       mask |= 1 << n;
     }
     return mask;
@@ -2264,9 +2351,11 @@ class RiscVCsrFile extends Module {
   /// must trap so that firmware can emulate it.
   int get _counterenWriteMask {
     var mask = _timeIn == null ? 0x5 : 0x7;
-    for (var n = CsrAddress.hpmFirst;
-        n < CsrAddress.hpmFirst + hpmCounters;
-        n++) {
+    for (
+      var n = CsrAddress.hpmFirst;
+      n < CsrAddress.hpmFirst + hpmCounters;
+      n++
+    ) {
       mask |= 1 << n;
     }
     return mask;
@@ -2282,9 +2371,11 @@ class RiscVCsrFile extends Module {
     if (hasUser) ...{
       CsrAddress.cycle.address: CsrAddress.mcycle.address,
       CsrAddress.instret.address: CsrAddress.minstret.address,
-      for (var n = CsrAddress.hpmFirst;
-          n < CsrAddress.hpmFirst + hpmCounters;
-          n++)
+      for (
+        var n = CsrAddress.hpmFirst;
+        n < CsrAddress.hpmFirst + hpmCounters;
+        n++
+      )
         CsrAddress.hpmcounter(n): CsrAddress.mhpmcounter(n),
     },
   };

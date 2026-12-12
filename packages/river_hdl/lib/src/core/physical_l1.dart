@@ -1,6 +1,59 @@
 import 'package:river/river.dart';
 import 'package:rohd/rohd.dart';
 
+/// High when [addr] is in a device region of [pma].
+///
+/// A device on a bus with no read strobes finds the register of a read from
+/// the address, so an access to a device must keep its byte address on the
+/// bus. An access to memory keeps the word address.
+Logic riverDeviceAddress(Logic addr, HarborPmaConfig pma) {
+  Logic hit = Const(0);
+  for (final region in pma.regions) {
+    if (region.memoryType != HarborPmaMemoryType.io || region.size <= 0) {
+      continue;
+    }
+    hit = hit | riverAddressInRange(addr, region.start, region.size);
+  }
+  return hit;
+}
+
+/// True when [addr] is one of the [size] bytes from [start].
+///
+/// The range is split into blocks that are a power of two in size and
+/// aligned to that size. Each block is an equality test on the upper address
+/// bits, so the result has no carry chain. A range that needs many blocks
+/// uses two magnitude compares.
+Logic riverAddressInRange(Logic addr, int start, int size) {
+  final blocks = <(int, int)>[];
+  var base = start;
+  var left = size;
+  while (left > 0 && blocks.length <= 8) {
+    var bits = left.bitLength - 1;
+    while (bits > 0 && base & ((1 << bits) - 1) != 0) {
+      bits--;
+    }
+    blocks.add((base, bits));
+    base += 1 << bits;
+    left -= 1 << bits;
+  }
+  if (left > 0) {
+    final last = BigInt.from(start) + BigInt.from(size - 1);
+    return addr.gte(Const(start, width: addr.width)) &
+        addr.lte(Const(last, width: addr.width));
+  }
+  Logic hit = Const(0);
+  for (final (blockBase, bits) in blocks) {
+    hit =
+        hit |
+        (bits >= addr.width
+            ? Const(1)
+            : addr
+                  .getRange(bits, addr.width)
+                  .eq(Const(blockBase >> bits, width: addr.width - bits)));
+  }
+  return hit;
+}
+
 /// Serialized physical-memory stage. Translation and permission checks happen
 /// upstream. Walks bypass allocation; walker writes invalidate D-cache copies
 /// of page tables (including hardware A/D updates).
@@ -8,6 +61,15 @@ import 'package:rohd/rohd.dart';
 /// Hold request metadata until a response. PMAs gate line allocation, not the
 /// architectural permission/fault policy for bypassed requests. Reset must
 /// reset the external bus backend as well; flush preserves accepted bus work.
+///
+/// A line refill is one burst on the bus side. `cyc` stays high for the
+/// burst, `addr` is the address of the current beat and `len` is the beat
+/// count minus one. Each beat ends with `ack` or `error`. After an error the
+/// stage drops `cyc` and fails the remaining beats itself.
+///
+/// With the three invalidate inputs the data cache has a snoop port for the
+/// masters that write memory behind the core. See [HarborDmaSnoop]. The
+/// stage then has the outputs `inval_busy` and `fill_line` for the snoop.
 class RiverPhysicalL1 extends Module {
   RiverPhysicalL1(
     Logic clk,
@@ -26,6 +88,9 @@ class RiverPhysicalL1 extends Module {
     required HarborL1CacheConfig config,
     required HarborPmaConfig pma,
     HarborDeviceTarget? target,
+    Logic? invalValid,
+    Logic? invalAddr,
+    Logic? invalHold,
   }) {
     final xlen = addr.width;
     final laneBits = (xlen ~/ 8 - 1).bitLength;
@@ -85,10 +150,13 @@ class RiverPhysicalL1 extends Module {
             BigInt.from(region.start) +
             BigInt.from(region.size) -
             BigInt.from(bytes);
+        // A region made of whole lines holds the line of each address in it.
         allowed =
             allowed |
-            (base.gte(Const(region.start, width: xlen)) &
-                base.lte(Const(last, width: xlen)));
+            (region.start % bytes == 0 && region.size % bytes == 0
+                ? riverAddressInRange(addr, region.start, region.size)
+                : base.gte(Const(region.start, width: xlen)) &
+                      base.lte(Const(last, width: xlen)));
       }
       return allowed;
     }
@@ -111,6 +179,13 @@ class RiverPhysicalL1 extends Module {
     final busWrite = Logic(name: 'memoryWrite');
     final busData = Logic(name: 'memoryData', width: xlen);
     final busSize = Logic(name: 'memorySize', width: 3);
+    final busLen = Logic(name: 'memoryLen', width: harborL1MemLenWidth);
+    // The request is a bypassed access to a device region.
+    final busDevice = Logic(name: 'memoryDevice');
+    final beat = Logic(name: 'memoryBeat', width: harborL1MemLenWidth);
+    final last = Logic(name: 'memoryLast');
+    // An earlier beat of this burst had an error, so the bus cycle is over.
+    final aborted = Logic(name: 'memoryAborted');
     // Owner survives flushes while an accepted external operation drains.
     final owner = Logic(name: 'memoryOwner', width: 2);
     final iDone = done & owner.eq(1);
@@ -131,6 +206,7 @@ class RiverPhysicalL1 extends Module {
       icache.input('flush').srcConnection! <= flush;
       icache.input('mem_done').srcConnection! <= iDone;
       icache.input('mem_valid').srcConnection! <= success;
+      icache.input('mem_last').srcConnection! <= last;
       icache.input('mem_fault').srcConnection! <= Const(0);
       icache.input('mem_rdata').srcConnection! <= result;
     }
@@ -139,6 +215,10 @@ class RiverPhysicalL1 extends Module {
       xlen: xlen,
       reqAddrBits: xlen,
       cacheableBase: 0,
+      // Translation and the PMA check come before this stage, so one way
+      // can be larger than a page.
+      physicalAddresses: true,
+      snoop: invalValid != null,
       memFaultIn: Const(0),
       target: target,
     );
@@ -149,9 +229,24 @@ class RiverPhysicalL1 extends Module {
     dcache.input('req_write').srcConnection! <= write;
     dcache.input('req_data').srcConnection! <= data;
     dcache.input('req_size').srcConnection! <= size;
-    dcache.input('flush').srcConnection! <= flush | (valid & bypass & write);
+    if (invalValid != null) {
+      dcache.invalValid.srcConnection! <= addInput('inval_valid', invalValid);
+      dcache.invalAddr.srcConnection! <=
+          addInput('inval_addr', invalAddr!, width: xlen);
+      dcache.invalHold.srcConnection! <= addInput('inval_hold', invalHold!);
+      addOutput('inval_busy') <= dcache.invalBusy;
+      addOutput('fill_line', width: xlen) <= dcache.fillLine;
+      // A store to a line that the cache can hold goes through the cache,
+      // and the snoop drops the lines that other masters write. Only a page
+      // table write by the walker changes cached memory with no notice.
+      dcache.input('flush').srcConnection! <= flush | (valid & walk & write);
+    } else {
+      dcache.input('flush').srcConnection! <= flush | (valid & bypass & write);
+    }
+
     dcache.input('mem_done').srcConnection! <= dDone;
     dcache.input('mem_valid').srcConnection! <= success;
+    dcache.input('mem_last').srcConnection! <= last;
     // D-cache bypass responses are lane-zero; refill beats are aligned.
     dcache.input('mem_rdata').srcConnection! <=
         result >>>
@@ -176,6 +271,12 @@ class RiverPhysicalL1 extends Module {
       Const(laneBits, width: 3),
       mux<Logic>(dEn, dcache.memSize, size),
     );
+    final requestLen = mux<Logic>(
+      iEn,
+      icache?.memLen ?? Const(0, width: harborL1MemLenWidth),
+      mux<Logic>(dEn, dcache.memLen, Const(0, width: harborL1MemLenWidth)),
+    );
+    final lastBeat = beat.eq(busLen);
     Sequential(clk, [
       If(
         reset,
@@ -189,27 +290,50 @@ class RiverPhysicalL1 extends Module {
           busWrite < 0,
           busData < 0,
           busSize < 0,
+          busDevice < 0,
+          busLen < 0,
+          beat < 0,
+          last < 0,
+          aborted < 0,
         ],
         orElse: [
           done < 0,
           If(
             active,
             then: [
+              // One response for each beat. The owner stays until the last.
               If(
-                ack | error,
-                then: [active < 0, done < 1, success < ~error, result < rdata],
+                aborted | ack | error,
+                then: [
+                  done < 1,
+                  success < ~error & ~aborted,
+                  result < rdata,
+                  last < lastBeat,
+                  If(
+                    lastBeat,
+                    then: [active < 0, aborted < 0],
+                    orElse: [
+                      beat < beat + 1,
+                      busAddr < busAddr + (xlen ~/ 8),
+                      If(error, then: [aborted < 1]),
+                    ],
+                  ),
+                ],
               ),
             ],
             orElse: [
-              // Completion bubble lets a refill advance or a bypass withdraw.
+              // Completion bubble lets a refill end or a bypass withdraw.
               If(
                 ~done & request,
                 then: [
                   active < 1,
+                  beat < 0,
+                  busLen < requestLen,
                   busAddr < requestAddr,
                   busWrite < requestWrite,
                   busData < requestData,
                   busSize < requestSize,
+                  busDevice < ~iEn & ~dEn & riverDeviceAddress(addr, pma),
                   owner <
                       mux<Logic>(
                         iEn,
@@ -228,20 +352,24 @@ class RiverPhysicalL1 extends Module {
     final dOk = dcache.respValid;
     final dErr = dcache.respFault;
     final bypassDone = done & owner.eq(0);
+    // Page walks and A/D writebacks bypass both caches.
+    addOutput('bypass_done') <= valid & bypassDone;
+    addOutput('bypass_ack') <= valid & bypassDone & success;
+    addOutput('bypass_data', width: xlen) <= result;
+    // Instruction, data, and bypass selections are mutually exclusive.
+    // Combine their responses in parallel so a cache hit does not pass
+    // through the other cache's select mux.
+    final responseI = valid & selectI;
+    final responseD = valid & selectD;
+    final responseBypass = bypassEn & bypassDone;
     addOutput('response_ack') <=
-        valid &
-            mux<Logic>(
-              selectI,
-              iOk,
-              mux<Logic>(selectD, dOk, bypassDone & success),
-            );
+        ((responseI & iOk) | (responseD & dOk) | (responseBypass & success));
     addOutput('response_error') <=
-        valid &
-            mux<Logic>(
-              selectI,
-              iErr,
-              mux<Logic>(selectD, dErr, bypassDone & ~success),
-            );
+        ((responseI & iErr) | (responseD & dErr) | (responseBypass & ~success));
+    addOutput('fetch_ack') <=
+        (responseI & iOk & ~iErr) | (fetch & responseBypass & success);
+    addOutput('data_ack') <=
+        (responseD & dOk) | (~fetch & responseBypass & success);
     // The upstream MMU still performs its existing lane extraction.
     final laneShift = [
       addr.getRange(0, laneBits),
@@ -263,7 +391,17 @@ class RiverPhysicalL1 extends Module {
     addOutput('perf_d_miss') <= dcache.perfMiss;
     addOutput('perf_d_stall') <= dcache.miss;
 
-    addOutput('cyc') <= active;
+    addOutput('cyc') <= active & ~aborted;
+    addOutput('len', width: harborL1MemLenWidth) <= busLen;
+    addOutput('last') <= lastBeat;
+    // The byte offset of a device access in its bus word, else 0.
+    addOutput('lane', width: laneBits) <=
+        mux(
+          busDevice,
+          busAddr.getRange(0, laneBits),
+          Const(0, width: laneBits),
+        );
+
     addOutput('we') <= busWrite;
     addOutput('addr', width: xlen) <=
         [busAddr.getRange(laneBits, xlen), Const(0, width: laneBits)].swizzle();

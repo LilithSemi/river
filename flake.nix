@@ -15,6 +15,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     openxc7.url = "github:openXC7/toolchain-nix";
+    finix.url = "github:finix-community/finix";
     weir = {
       url = "git+https://git.lilithsemi.com/LilithSemi/weir";
       inputs = {
@@ -31,6 +32,10 @@
         flakever.follows = "flakever";
         treefmt-nix.follows = "treefmt-nix";
       };
+    };
+    mixos = {
+      url = "git+https://codeberg.org/jmbaur/mixos";
+      inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
@@ -243,6 +248,72 @@
                   ];
                 }).config.system.build.image;
 
+              # The same SD image layout with a finix userspace: finit is PID 1
+              # and there is no systemd in the root file system (see
+              # nix/finix-sdcard.nix). finix takes a package set as an option.
+              mkFinixSdcard =
+                name: ip:
+                (inputs.finix.lib.finixSystem {
+                  inherit (inputs.nixpkgs) lib;
+                  modules = [
+                    ./nix/module.nix
+                    ./nix/finix-sdcard.nix
+                    (import ./nix/finix-etc.nix inputs.finix)
+                    (import ./nix/finix-wrappers.nix inputs.finix)
+                    {
+                      hardware.river = {
+                        enable = true;
+                        ipPackage = ip;
+                      };
+                      networking.hostName = name;
+                      nixpkgs.pkgs = import inputs.nixpkgs {
+                        localSystem = system;
+                        crossSystem = "riscv64-linux";
+                        overlays = [
+                          inputs.harbor.overlays.default
+                          inputs.weir.overlays.default
+                          (import ./nix/finix-overlay.nix inputs.finix.overlays.without-systemd)
+                        ];
+                      };
+                    }
+                  ];
+                }).config.system.build.image;
+
+              # The same SD image with a MixOS userspace (see
+              # nix/mixos-sdcard.nix). MixOS runs from its initrd, so the image
+              # has only the ESP.
+              mkMixosSdcard =
+                name:
+                (inputs.mixos.lib.mixosSystem {
+                  modules = [
+                    (import ./nix/mixos-sdcard.nix { inherit name; })
+                    {
+                      nixpkgs.pkgs = import inputs.nixpkgs {
+                        localSystem = system;
+                        crossSystem = "riscv64-linux";
+                        overlays = [
+                          inputs.harbor.overlays.default
+                          # A static busybox keeps glibc out of the initrd. Static
+                          # glibc code has store paths in its strings, so remove
+                          # all references from the binary.
+                          (final: prev: {
+                            busybox =
+                              if final.stdenv.hostPlatform.isRiscV then
+                                (prev.busybox.override { enableStatic = true; }).overrideAttrs (old: {
+                                  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ final.buildPackages.nukeReferences ];
+                                  postFixup = (old.postFixup or "") + ''
+                                    nuke-refs $out/bin/busybox
+                                  '';
+                                })
+                              else
+                                prev.busybox;
+                          })
+                        ];
+                      };
+                    }
+                  ];
+                }).config.system.build.image;
+
               mkDevicePackages =
                 name: cfg:
                 let
@@ -265,7 +336,9 @@
                   };
                 }
                 // lib.optionalAttrs (isFpga ip && isNixosCapable ip) {
+                  "${name}-mixos-sdcard" = mkMixosSdcard name;
                   "${name}-nixos-sdcard" = mkNixosSdcard name ip;
+                  "${name}-finix-sdcard" = mkFinixSdcard name ip;
                 }
                 // lib.optionalAttrs (isAsic ip) {
                   "${name}-tapeout" = tapeout;

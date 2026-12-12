@@ -54,11 +54,22 @@ const _kIterativeDivRem = {
   final bNaN = expB.eq(allOnes) & manB.neq(0);
   final bothZero = magA.eq(0) & magB.eq(0);
   final sameSign = sa.eq(sb);
-  // Share the magnitude relation. Building `gt` and `lt` as separate wide
-  // comparators costs two compare cones; equality is already needed for
-  // FEQ/FMIN/FMAX, so derive `gt` from less-than plus equality.
-  final magLt = magA.lt(magB);
-  final magEq = magA.eq(magB);
+  // Share the magnitude relation. Equality is already needed for floating
+  // comparisons, so derive greater-than from less-than and equality.
+  final parts = <({Logic lt, Logic eq})>[];
+  for (var low = 0; low < width - 1; low += 16) {
+    final high = low + 16 < width - 1 ? low + 16 : width - 1;
+    final aa = magA.getRange(low, high);
+    final bb = magB.getRange(low, high);
+    parts.add((lt: aa.lt(bb), eq: aa.eq(bb)));
+  }
+  Logic magLt = Const(0);
+  Logic higherEqual = Const(1);
+  for (final part in parts.reversed) {
+    magLt |= higherEqual & part.lt;
+    higherEqual &= part.eq;
+  }
+  final magEq = higherEqual;
   final magGt = ~(magLt | magEq);
   final ltMag = mux<Logic>(sa, magGt, magLt); // negative => reversed
   final lt = mux<Logic>(
@@ -102,7 +113,6 @@ fpBitOps(Logic a, Logic b, int w) {
   // Comparisons suppress their Boolean result for either NaN. FEQ is quiet;
   // FLT/FLE signal invalid even for a quiet NaN.
   final ltOrdered = cmp.ordered & cmp.lt;
-  final gtOrdered = cmp.ordered & ~(cmp.lt | cmp.eq);
   final expF = a.slice(w - 2, manBits);
   final manF = a.slice(manBits - 1, 0);
   final signBit = a[w - 1];
@@ -126,11 +136,21 @@ fpBitOps(Logic a, Logic b, int w) {
         (BigInt.one << (manBits - 1)),
     width: w,
   );
-  Logic minMax(Logic pickA) => mux<Logic>(
-    isNaN,
-    mux<Logic>(bNaN, quietNaN, b),
-    mux<Logic>(bNaN, a, mux<Logic>(pickA, a, b)),
-  );
+  Logic minMax(Logic pickA) {
+    // Resolve NaNs and ordering in the one-bit selects, keeping the wide
+    // operand path parallel. Exactly one of these three selects is active.
+    final takeA = ~isNaN & (bNaN | pickA);
+    final takeB = ~bNaN & (isNaN | ~pickA);
+    final bothNaN = isNaN & bNaN;
+    final zero = Const(0, width: w);
+    return mux<Logic>(takeA, a, zero) |
+        mux<Logic>(takeB, b, zero) |
+        mux<Logic>(bothNaN, quietNaN, zero);
+  }
+
+  // Min and max need a strict ordering for opposite signed zeros. Equal
+  // nonzero operands have identical bits, and minMax handles all NaNs.
+  final pickMinA = cmp.lt | (signBit & ~b[w - 1]);
   return (
     eq: cmp.ordered & cmp.eq,
     lt: ltOrdered,
@@ -138,8 +158,8 @@ fpBitOps(Logic a, Logic b, int w) {
     fsgnj: (a & magMask) | (b & signF),
     fsgnjn: (a & magMask) | ((~b) & signF),
     fsgnjx: (a & magMask) | ((a ^ b) & signF),
-    fmin: minMax(ltOrdered | (cmp.eq & signBit)),
-    fmax: minMax(gtOrdered | (cmp.eq & ~signBit)),
+    fmin: minMax(pickMinA),
+    fmax: minMax(~pickMinA),
     eqFlags: fpExceptionFlags(invalid: signaling),
     orderedCompareFlags: fpExceptionFlags(invalid: ~cmp.ordered),
     minMaxFlags: fpExceptionFlags(invalid: signaling),
@@ -197,19 +217,45 @@ Logic roundSatFpToInt({
       ),
     ),
   );
-  final rounded = (intMag.zeroExtend(65) + roundUp.zeroExtend(65)).slice(64, 0);
-  final magOvf = ovf | rounded[64];
+  // Compute both magnitudes before the sign/rounding-mode decision arrives.
+  // Keeping roundUp out of the carry chain shortens the operand-sign path.
+  final incremented = (intMag.zeroExtend(65) + Const(1, width: 65)).slice(
+    64,
+    0,
+  );
+  final rounded = mux<Logic>(roundUp, incremented, intMag.zeroExtend(65));
+  final magOvf = ovf | (roundUp & intMag.and());
   final rMag = rounded.slice(63, 0);
-  final neg = (~rMag + Const(1, width: 64)).slice(63, 0);
+  // -(m + 1) == ~m modulo 2^64. Select the negative form in parallel too,
+  // instead of following the rounding carry chain with a negation chain.
+  // intMag is a register, so a carry chain negate is the short form.
+  final neg = mux<Logic>(
+    roundUp,
+    ~intMag,
+    (~intMag + Const(1, width: 64)).slice(63, 0),
+  );
   final special = isNaN | isInf;
+  // Evaluate range boundaries before rounding. Incrementing crosses a limit
+  // only at that limit, so roundUp enters after the wide reductions instead
+  // of selecting every magnitude bit before a second reduction tree.
+  // Overflow is checked alongside every consumer of these predicates.
+  final aboveWsPos =
+      intMag.getRange(31, 64).or() | (roundUp & intMag.getRange(0, 31).and());
+  final aboveWu =
+      intMag.getRange(32, 64).or() | (roundUp & intMag.getRange(0, 32).and());
+  final aboveWsNeg =
+      intMag.getRange(32, 64).or() |
+      (intMag[31] & (intMag.getRange(0, 31).or() | roundUp));
+  final aboveLsPos = intMag[63] | (roundUp & intMag.getRange(0, 63).and());
+  final aboveLsNeg = intMag[63] & (intMag.getRange(0, 63).or() | roundUp);
   // W signed (sign-extended to xlen)
   final wsPos = mux<Logic>(
-    magOvf | rMag.gt(Const(0x7FFFFFFF, width: 64)),
+    magOvf | aboveWsPos,
     Const(0x7FFFFFFF, width: 32),
     rMag.slice(31, 0),
   );
   final wsNeg = mux<Logic>(
-    magOvf | rMag.gt(Const(0x80000000, width: 64)),
+    magOvf | aboveWsNeg,
     Const(0x80000000, width: 32),
     neg.slice(31, 0),
   );
@@ -228,7 +274,7 @@ Logic roundSatFpToInt({
   ).signExtend(mxlen.size);
   // W unsigned (sign-extended to xlen)
   final wuPos = mux<Logic>(
-    magOvf | rMag.gt(Const(0xFFFFFFFF, width: 64)),
+    magOvf | aboveWu,
     Const(0xFFFFFFFF, width: 32),
     rMag.slice(31, 0),
   );
@@ -244,8 +290,8 @@ Logic roundSatFpToInt({
   // L signed
   final c63 = Const(BigInt.parse('7FFFFFFFFFFFFFFF', radix: 16), width: 64);
   final c63n = Const(BigInt.parse('8000000000000000', radix: 16), width: 64);
-  final lsPos = mux<Logic>(magOvf | rMag.gt(c63), c63, rMag);
-  final lsNeg = mux<Logic>(magOvf | rMag.gt(c63n), c63n, neg);
+  final lsPos = mux<Logic>(magOvf | aboveLsPos, c63, rMag);
+  final lsNeg = mux<Logic>(magOvf | aboveLsNeg, c63n, neg);
   final ls = mux<Logic>(
     special,
     mux<Logic>(isNaN, c63, mux<Logic>(signBit, c63n, c63)),
@@ -260,19 +306,16 @@ Logic roundSatFpToInt({
   if (flagsOut != null) {
     // Test the rounded magnitude, not merely the source sign: a negative
     // fraction rounding to unsigned zero is valid. Invalid suppresses NX.
-    final signedLimit = mux<Logic>(
+    final signedOutOfRange = mux<Logic>(
       isL,
-      mux<Logic>(signBit, c63n, c63),
-      mux<Logic>(
-        signBit,
-        Const(0x80000000, width: 64),
-        Const(0x7fffffff, width: 64),
-      ),
+      mux<Logic>(signBit, aboveLsNeg, aboveLsPos),
+      mux<Logic>(signBit, aboveWsNeg, aboveWsPos),
     );
+    // The wrapped-to-zero increment is already invalid through magOvf.
     final unsignedRange =
-        (signBit & rMag.or()) | (~isL & rMag.gt(Const(0xffffffff, width: 64)));
+        (signBit & (intMag.or() | roundUp)) | (~isL & aboveWu);
     final invalid =
-        special | magOvf | mux<Logic>(uns, unsignedRange, rMag.gt(signedLimit));
+        special | magOvf | mux<Logic>(uns, unsignedRange, signedOutOfRange);
     flagsOut <=
         [invalid, Const(0, width: 3), ~invalid & (roundBit | sticky)].swizzle();
   }
@@ -335,9 +378,21 @@ Logic computeTrapVectorPcTop(
   final vecOffset = (causeCode << 2)
       .zeroExtend(mxlen.size)
       .named('tvecOffset$suffix');
+  final parts = <Logic>[];
+  Logic carry = Const(0);
+  for (var lo = 0; lo < mxlen.size; lo += 16) {
+    final hi = (lo + 16).clamp(0, mxlen.size);
+    final width = hi - lo;
+    final sum =
+        base.getRange(lo, hi).zeroExtend(width + 1) +
+        vecOffset.getRange(lo, hi).zeroExtend(width + 1);
+    final low = sum.getRange(0, width);
+    parts.add(lo == 0 ? low : low + carry.zeroExtend(width));
+    carry = sum[width] | (low.and() & carry);
+  }
   return mux<Logic>(
     isVectored & trapInterrupt,
-    base + vecOffset,
+    parts.reversed.toList().swizzle(),
     base,
   ).named('tvecPc$suffix');
 }
@@ -362,6 +417,7 @@ abstract class ExecutionUnit extends Module {
   // on creek+DFU 25F, wins on creek_weir DDR rv64 25F). Re-measure post-pack per
   // config before flipping.
   final bool useIterativeMul;
+  final bool usePrefixNegate;
   // Zvfh = half-precision (SEW=16) vector FP. Derived from the ISA config so a
   // core without it never elaborates the FP16 lane units (8 adders + 8 mults at
   // VLEN=128).
@@ -392,6 +448,540 @@ abstract class ExecutionUnit extends Module {
 
   // Set while a register write goes out with no wait in its step.
   late final Logic _wrNoWait;
+  late final Logic _scPrepared;
+
+  // Set for the second cycle of an FP step, when its result is in a register.
+  late final Logic _fpSettle;
+
+  // The row register of the sequencer and its valid flag. They stay null when
+  // the row of a step comes from the ROM port or from the prefetch registers.
+  Logic? _mopRow;
+  Logic? _mopRowOk;
+  Logic? _mopRowLoad;
+
+  // The registered-row core separates branch comparison from retirement.
+  Logic? _branchReady;
+  Logic? _branchTaken;
+  List<Logic>? _mopFuncts;
+  Map<int, Logic>? _mopAluFuncts;
+  Logic? _mopFpArith;
+  Logic? _mopFpSqrt;
+  Logic? _mopFpIntCvt;
+  Logic? _mopFieldSelect;
+  Logic? _mopSourceSelect;
+  Logic? _mopPcSourceSelect;
+  Logic? _mopPcMode;
+  Logic? _mopFpDoublePrecision;
+  Logic? _mopFpSinglePrecision;
+  Logic? _mopWriteOffset;
+  Logic? _mopBaseSelect;
+  List<Logic>? _mopAluSelect;
+  late final bool _hasFloat = microcode.execLookup.values.any(
+    (op) => op.resources.any(
+      (r) => r is RfResource && r.regfile is RiscVFloatRegFile,
+    ),
+  );
+
+  Logic _selectMemoryBase(
+    Logic Function(int) isFunct,
+    Logic Function(int, String) field,
+  ) {
+    var base = field(AtomicMemoryMicroOp.funct, 'base');
+    for (final funct in [
+      StoreConditionalMicroOp.funct,
+      LoadReservedMicroOp.funct,
+      MemStoreMicroOp.funct,
+      MemLoadMicroOp.funct,
+    ]) {
+      base = mux(isFunct(funct), field(funct, 'base'), base);
+    }
+    if (_hasFloat && microcode.emittedFuncts.contains(FpuMicroOp.funct)) {
+      base = mux(isFunct(FpuMicroOp.funct), field(FpuMicroOp.funct, 'a'), base);
+    }
+    return base;
+  }
+
+  // Decode the incoming row before its register, alongside the row load.
+  // All row writers use this helper, including the explicit idle self-hold
+  // which must override an earlier fallback load in the same clock cycle.
+  List<Conditional> _loadMopRow(Logic row) {
+    final rowFunct = row.getRange(
+      MicroOp.functRange.start,
+      MicroOp.functRange.end + 1,
+    );
+    Logic rowField(int funct, String field) {
+      final range = kMicroOpTable
+          .firstWhere((mop) => mop.funct == funct)
+          .struct(mxlen)
+          .mapping[field]!;
+      return row.getRange(range.start, range.end + 1);
+    }
+
+    final writes = <Conditional>[
+      _mopRow! < row,
+      if (_mopFuncts != null)
+        for (var i = 0; i < _mopFuncts!.length; i++)
+          _mopFuncts![i] <
+              (identical(row, _mopRow)
+                  ? _mopFuncts![i]
+                  : rowFunct.eq(Const(i, width: rowFunct.width))),
+    ];
+    if (_mopFpDoublePrecision case final doublePrecision?) {
+      final singlePrecision = _mopFpSinglePrecision!;
+      final isFpu = rowFunct.eq(Const(FpuMicroOp.funct, width: rowFunct.width));
+      final isDouble = rowField(FpuMicroOp.funct, 'doublePrecision');
+      writes.addAll([
+        doublePrecision <
+            (identical(row, _mopRow) ? doublePrecision : isFpu & isDouble),
+        singlePrecision <
+            (identical(row, _mopRow) ? singlePrecision : isFpu & ~isDouble),
+      ]);
+    }
+    if (_mopPcMode case final mode?) {
+      final updatePc = rowFunct.eq(
+        Const(UpdatePCMicroOp.funct, width: rowFunct.width),
+      );
+      writes.add(
+        mode <
+            (identical(row, _mopRow)
+                ? mode
+                : [
+                    updatePc & rowField(UpdatePCMicroOp.funct, 'align'),
+                    updatePc & rowField(UpdatePCMicroOp.funct, 'absolute'),
+                  ].swizzle()),
+      );
+    }
+    if (_mopBaseSelect case final select?) {
+      if (identical(row, _mopRow)) {
+        writes.add(select < select);
+      } else {
+        final base = _selectMemoryBase(
+          (funct) => rowFunct.eq(Const(funct, width: rowFunct.width)),
+          rowField,
+        );
+        final choices = [
+          MicroOpField.rd,
+          MicroOpField.rs1,
+          MicroOpField.rs2,
+          MicroOpField.imm,
+          MicroOpField.pc,
+        ].map((code) => base.eq(Const(code, width: base.width))).toList();
+        writes.add(
+          select <
+              [
+                ...choices,
+                ~choices.reduce((a, b) => a | b),
+              ].reversed.toList().swizzle(),
+        );
+      }
+    }
+    if (_mopAluFuncts != null) {
+      final range = kMicroOpTable
+          .firstWhere((mop) => mop.funct == AluMicroOp.funct)
+          .struct(mxlen)
+          .mapping['alu']!;
+      final fn = row.getRange(range.start, range.end + 1);
+      for (final entry in _mopAluFuncts!.entries) {
+        writes.add(
+          entry.value <
+              (identical(row, _mopRow)
+                  ? entry.value
+                  : fn.eq(Const(entry.key, width: fn.width))),
+        );
+      }
+    }
+    if (_mopWriteOffset case final offset?) {
+      writes.add(
+        offset <
+            (identical(row, _mopRow)
+                ? offset
+                : mux(
+                    rowFunct.eq(
+                      Const(
+                        WriteLinkRegisterMicroOp.funct,
+                        width: rowFunct.width,
+                      ),
+                    ),
+                    rowField(
+                      WriteLinkRegisterMicroOp.funct,
+                      'pcOffset',
+                    ).zeroExtend(mxlen.size),
+                    rowField(
+                      WriteRegisterMicroOp.funct,
+                      'valueOffset',
+                    ).zeroExtend(mxlen.size),
+                  )),
+      );
+    }
+    Logic decodeSource(Logic selected) {
+      final choices = [
+        MicroOpSource.imm,
+        MicroOpSource.alu,
+        MicroOpSource.rs1,
+        MicroOpSource.rs2,
+        MicroOpSource.rd,
+      ].map((code) => selected.eq(Const(code, width: selected.width))).toList();
+      return [
+        ...choices,
+        ~choices.reduce((a, b) => a | b),
+      ].reversed.toList().swizzle();
+    }
+
+    if (_mopPcSourceSelect case final select?) {
+      writes.add(
+        select <
+            (identical(row, _mopRow)
+                ? select
+                : decodeSource(
+                    rowField(UpdatePCMicroOp.funct, 'offsetSource'),
+                  )),
+      );
+    }
+    if (_mopSourceSelect != null) {
+      var selected = rowField(WriteRegisterMicroOp.funct, 'source');
+      for (final choice in [
+        if (kMicroOpTable.any((mop) => mop.funct == ModifyLatchMicroOp.funct))
+          (ModifyLatchMicroOp.funct, 'source'),
+        if (kMicroOpTable.any((mop) => mop.funct == SetFieldMicroOpFunct.funct))
+          (SetFieldMicroOpFunct.funct, 'src'),
+        if (csrWrite != null) (WriteCsrMicroOp.funct, 'source'),
+      ]) {
+        selected = mux(
+          rowFunct.eq(Const(choice.$1, width: rowFunct.width)),
+          rowField(choice.$1, choice.$2),
+          selected,
+        );
+      }
+      writes.add(
+        _mopSourceSelect! <
+            (identical(row, _mopRow)
+                ? _mopSourceSelect!
+                : decodeSource(selected)),
+      );
+    }
+    if (_mopFieldSelect != null) {
+      Logic selectField(int funct, String field) {
+        final range = kMicroOpTable
+            .firstWhere((mop) => mop.funct == funct)
+            .struct(mxlen)
+            .mapping[field]!;
+        return row.getRange(range.start, range.end + 1);
+      }
+
+      final selected = mux<Logic>(
+        rowFunct.eq(Const(UpdatePCMicroOp.funct, width: rowFunct.width)),
+        selectField(UpdatePCMicroOp.funct, 'offsetField'),
+        selectField(CopyFieldMicroOp.funct, 'src'),
+      );
+      final choices = [
+        MicroOpField.rd,
+        MicroOpField.rs1,
+        MicroOpField.rs2,
+        MicroOpField.imm,
+        MicroOpField.pc,
+      ].map((code) => selected.eq(Const(code, width: selected.width))).toList();
+      writes.add(
+        _mopFieldSelect! <
+            (identical(row, _mopRow)
+                ? _mopFieldSelect!
+                : [
+                    ...choices,
+                    ~choices.reduce((a, b) => a | b),
+                  ].reversed.toList().swizzle()),
+      );
+    }
+    if (_mopAluSelect != null) {
+      final mapping = kMicroOpTable
+          .firstWhere((mop) => mop.funct == AluMicroOp.funct)
+          .struct(mxlen)
+          .mapping;
+      for (var side = 0; side < 2; side++) {
+        final range = mapping[side == 0 ? 'a' : 'b']!;
+        final selected = row.getRange(range.start, range.end + 1);
+        final choices =
+            [
+                  MicroOpField.rd,
+                  MicroOpField.rs1,
+                  MicroOpField.rs2,
+                  MicroOpField.imm,
+                  MicroOpField.pc,
+                ]
+                .map((code) => selected.eq(Const(code, width: selected.width)))
+                .toList();
+        final decoded = [
+          ...choices,
+          ~choices.reduce((a, b) => a | b),
+        ].reversed.toList().swizzle();
+        writes.add(
+          _mopAluSelect![side] <
+              (identical(row, _mopRow) ? _mopAluSelect![side] : decoded),
+        );
+      }
+    }
+    if (_mopFpArith == null) return writes;
+    if (identical(row, _mopRow)) {
+      return [
+        ...writes,
+        _mopFpArith! < _mopFpArith!,
+        _mopFpSqrt! < _mopFpSqrt!,
+        _mopFpIntCvt! < _mopFpIntCvt!,
+      ];
+    }
+    final range = kMicroOpTable
+        .firstWhere((mop) => mop.funct == FpuMicroOp.funct)
+        .struct(mxlen)
+        .mapping['fpuFunct']!;
+    final fn = row.getRange(range.start, range.end + 1);
+    Logic isFn(int value) => fn.eq(Const(value, width: fn.width));
+    final arith = [
+      MicroOpFpuFunct.fadd,
+      MicroOpFpuFunct.fsub,
+      MicroOpFpuFunct.fmul,
+      MicroOpFpuFunct.fdiv,
+      MicroOpFpuFunct.fcvtSD,
+      MicroOpFpuFunct.fcvtDS,
+      MicroOpFpuFunct.fmadd,
+      MicroOpFpuFunct.fmsub,
+      MicroOpFpuFunct.fnmsub,
+      MicroOpFpuFunct.fnmadd,
+    ].map(isFn).reduce((a, b) => a | b);
+    final intCvt = [
+      MicroOpFpuFunct.fcvtWS,
+      MicroOpFpuFunct.fcvtWD,
+      MicroOpFpuFunct.fcvtSW,
+      MicroOpFpuFunct.fcvtDW,
+    ].map(isFn).reduce((a, b) => a | b);
+    return [
+      ...writes,
+      _mopFpArith! < arith,
+      _mopFpSqrt! < isFn(MicroOpFpuFunct.fsqrt),
+      _mopFpIntCvt! < intCvt,
+    ];
+  }
+
+  // Where the row register finds the row of the next step, and of step 0.
+  ({Logic data, Logic ok})? _rowNext;
+  ({Logic data, Logic ok})? _rowFirst;
+
+  /// Sets the step with [set]. With a row register, [row] is the row of that
+  /// step, and it loads at the same clock edge.
+  Conditional _stepRow(Conditional set, ({Logic data, Logic ok})? row) =>
+      ConditionalGroup([
+        set,
+        _scPrepared < 0,
+        if (_branchReady != null) _branchReady! < 0,
+        if (row != null) ...[..._loadMopRow(row.data), _mopRowOk! < row.ok],
+      ]);
+
+  /// Moves the sequencer to the next step.
+  Conditional _stepNext(Logic mopStep) =>
+      _stepRow(mopStep < mopStep + 1, _rowNext);
+
+  // Share the wide row update across execution arms. The action tree retains
+  // the original statement order, including fallback, reset and idle overrides.
+  // Only the action is combinational; row and decode flags keep their old edge.
+  void _buildExecutionSequential(
+    Logic clk,
+    List<Conditional> body, {
+    Logic? clearReset,
+    Logic? clearEnable,
+    List<Logic> clearWords = const [],
+  }) {
+    if (clearWords.isNotEmpty) {
+      final original = body;
+      final selected = clearWords.toSet();
+      late List<Conditional> Function(List<Conditional>, Logic?, Logic?)
+      project;
+      Conditional? select(Conditional node, Logic? word, Logic? clear) {
+        bool wanted(Logic receiver) => word == null
+            ? !selected.contains(receiver)
+            : identical(receiver, word);
+        if (!node.receivers.any(wanted)) return null;
+        if (node is ConditionalAssign) return node;
+        if (node is If) {
+          Logic condition(Logic value) {
+            if (word == null) return value;
+            if (identical(value, clearReset)) return clear!;
+            if (identical(value, clearEnable)) return Const(1);
+            return value;
+          }
+
+          return If.block([
+            for (final arm in node.iffs)
+              if (arm is Else)
+                Else(project(arm.then, word, clear))
+              else
+                Iff(condition(arm.condition), project(arm.then, word, clear)),
+          ]);
+        }
+        if (node is Case) {
+          return Case(
+            node.expression,
+            [
+              for (final arm in node.items)
+                CaseItem(arm.value, project(arm.then, word, clear)),
+            ],
+            defaultItem: node.defaultItem == null
+                ? null
+                : project(node.defaultItem!, word, clear),
+            conditionalType: node.conditionalType,
+            exactMatch: node.exactMatch,
+          );
+        }
+        if (node is ConditionalGroup) {
+          return ConditionalGroup(project(node.conditionals, word, clear));
+        }
+        throw StateError('Unsupported clear partition: ${node.runtimeType}');
+      }
+
+      project = (nodes, word, clear) => [
+        for (final node in nodes)
+          if (select(node, word, clear) case final selected?) selected,
+      ];
+      // These words clear to zero both on reset and while execution is idle.
+      // Each word keeps its own update logic.
+      final idleClear = clearReset! | ~clearEnable!;
+      for (var i = 0; i < clearWords.length; i++) {
+        Sequential(clk, project(original, clearWords[i], idleClear));
+      }
+      body = project(original, null, null);
+    }
+    for (final entry in [
+      (port: csrRead, name: 'csrReadAddressNext'),
+      (port: csrWrite, name: 'csrWriteAddressNext'),
+    ]) {
+      final port = entry.port;
+      if (port == null) continue;
+      final address = port.addr;
+      final addressNext = addOutput(entry.name, width: address.width);
+      // Project the complete update tree, including reset and idle overrides.
+      late List<Conditional> Function(List<Conditional>) addressUpdates;
+      Conditional? selectAddress(Conditional node) {
+        if (!node.receivers.any((receiver) => identical(receiver, address))) {
+          return null;
+        }
+        if (node is ConditionalAssign) return addressNext < node.driver;
+        if (node is If) {
+          return If.block([
+            for (final arm in node.iffs)
+              if (arm is Else)
+                Else(addressUpdates(arm.then))
+              else
+                Iff(arm.condition, addressUpdates(arm.then)),
+          ]);
+        }
+        if (node is Case) {
+          return Case(
+            node.expression,
+            [
+              for (final arm in node.items)
+                CaseItem(arm.value, addressUpdates(arm.then)),
+            ],
+            defaultItem: node.defaultItem == null
+                ? null
+                : addressUpdates(node.defaultItem!),
+            conditionalType: node.conditionalType,
+            exactMatch: node.exactMatch,
+          );
+        }
+        if (node is ConditionalGroup) {
+          return ConditionalGroup(addressUpdates(node.conditionals));
+        }
+        throw StateError(
+          'Unsupported CSR address conditional: ${node.runtimeType}',
+        );
+      }
+
+      addressUpdates = (nodes) => [
+        for (final node in nodes)
+          if (selectAddress(node) case final selected?) selected,
+      ];
+      Combinational([addressNext < address, ...addressUpdates(body)]);
+    }
+    final row = _mopRow;
+    if (row == null) {
+      Sequential(clk, body);
+      return;
+    }
+    final rowRegisters = <Logic>{
+      row,
+      ...?_mopFuncts,
+      ...?_mopAluFuncts?.values,
+      if (_mopFpArith != null) _mopFpArith!,
+      if (_mopFpSqrt != null) _mopFpSqrt!,
+      if (_mopFpIntCvt != null) _mopFpIntCvt!,
+      if (_mopFieldSelect != null) _mopFieldSelect!,
+      if (_mopSourceSelect != null) _mopSourceSelect!,
+      if (_mopPcSourceSelect != null) _mopPcSourceSelect!,
+      if (_mopPcMode != null) _mopPcMode!,
+      if (_mopFpDoublePrecision != null) _mopFpDoublePrecision!,
+      if (_mopFpSinglePrecision != null) _mopFpSinglePrecision!,
+      if (_mopWriteOffset != null) _mopWriteOffset!,
+      if (_mopBaseSelect != null) _mopBaseSelect!,
+      ...?_mopAluSelect,
+    };
+    final action = Logic(name: 'mopRowAction', width: 2);
+    late List<Conditional> Function(List<Conditional>, bool) partition;
+    Conditional? select(Conditional node, bool actions) {
+      if (!node.receivers.any(rowRegisters.contains)) {
+        return actions ? null : node;
+      }
+      if (node is ConditionalAssign) {
+        if (!actions || !identical(node.receiver, row)) return null;
+        final driver = node.driver;
+        if (identical(driver, row)) return action < 0;
+        if (identical(driver, _mopRowLoad)) return action < 1;
+        if (driver is Const &&
+            driver.value.isValid &&
+            driver.value.toBigInt() == BigInt.zero) {
+          return action < 2;
+        }
+        throw StateError('Unsupported microcode row driver: ${driver.name}');
+      }
+      if (node is If) {
+        // Keep empty arms: a matching empty arm still blocks a later arm.
+        return If.block([
+          for (final arm in node.iffs)
+            if (arm is Else)
+              Else(partition(arm.then, actions))
+            else
+              Iff(arm.condition, partition(arm.then, actions)),
+        ]);
+      }
+      if (node is Case) {
+        return Case(
+          node.expression,
+          [
+            for (final arm in node.items)
+              CaseItem(arm.value, partition(arm.then, actions)),
+          ],
+          defaultItem: node.defaultItem == null
+              ? null
+              : partition(node.defaultItem!, actions),
+          conditionalType: node.conditionalType,
+          exactMatch: node.exactMatch,
+        );
+      }
+      if (node is ConditionalGroup) {
+        return ConditionalGroup(partition(node.conditionals, actions));
+      }
+      throw StateError('Unsupported row conditional: ${node.runtimeType}');
+    }
+
+    partition = (nodes, actions) => [
+      for (final node in nodes)
+        if (select(node, actions) case final selected?) selected,
+    ];
+    final actions = partition(body, true);
+    final remaining = partition(body, false);
+    Combinational([action < 0, ...actions]);
+    Sequential(clk, remaining);
+    Sequential(clk, [
+      If(action.eq(1), then: _loadMopRow(_mopRowLoad!)),
+      If(action.eq(2), then: _loadMopRow(Const(0, width: row.width))),
+    ]);
+  }
+
   late final Logic? interruptCause;
   late final Logic?
   virtIn; // V-bit: VS-mode access to an HS-only CSR -> cause 22
@@ -550,6 +1140,11 @@ abstract class ExecutionUnit extends Module {
   Logic? _idivDividend;
   Logic? _idivDivisor;
 
+  // With usePrefixNegate the operand registers hold raw values and these
+  // flags, and the negate runs after the registers.
+  Logic? _idivDividendNeg;
+  Logic? _idivDivisorNeg;
+
   // Shared multi-cycle iterative multiplier (M mul family), present when the ISA
   // has M. Replaces the single-cycle 64x64 partial-product tree (a large LUT4
   // cost on ECP5 25F): one chunk-multiply reused per cycle accumulates the 2*XLEN
@@ -598,6 +1193,14 @@ abstract class ExecutionUnit extends Module {
   };
 
   Logic _fpMoveToIntWord = Const(0), _fpMoveFromIntWord = Const(0);
+  late final Logic _factClk;
+  late final Logic _factReset;
+  late final Logic _factIndex;
+  late final bool _factRegistered;
+
+  /// The register for a fact that was built from [_factIndex].
+  Logic _fact(Logic tree) =>
+      _factRegistered ? flop(_factClk, tree, reset: _factReset) : tree;
   Logic _fpMoveResult(Logic value) {
     if (!_fpControlEnabled) return value;
     return mux<Logic>(
@@ -624,6 +1227,7 @@ abstract class ExecutionUnit extends Module {
   Logic get memGuest => output('memGuest');
   Logic get fence => output('fence');
   Logic get dataFence => output('dataFence');
+  Logic get xlateFence => output('xlateFence');
   Logic get interruptHold => output('interruptHold');
   Logic get counter => output('counter');
 
@@ -645,6 +1249,12 @@ abstract class ExecutionUnit extends Module {
     DataPortInterface rs2Read,
     DataPortInterface rdWrite, {
     DataPortInterface? microcodeRead,
+    int fpProductSplit = 0,
+    this.usePrefixNegate = false,
+    bool localIdleClear = false,
+    Logic? arithmeticReset,
+    Logic? fpArithmeticReset,
+    Logic? fpSqrtReset,
     this.hasSupervisor = false,
     this.hasUser = false,
     this.enableMisalignedLoads = false,
@@ -680,6 +1290,7 @@ abstract class ExecutionUnit extends Module {
     Logic? tvm,
     Logic? microcodeInvalidate,
     Logic? instrIndexEarly,
+    Logic? instrIndexNext,
     Logic? tw,
     Logic? fpEnabled,
     // Floating-point register ports. The FP register file belongs in the core
@@ -698,6 +1309,15 @@ abstract class ExecutionUnit extends Module {
     this.clk = clk = addInput('clk', clk);
 
     reset = addInput('reset', reset);
+    final arithmeticResetIn = arithmeticReset == null
+        ? reset
+        : addInput('arithmeticReset', arithmeticReset);
+    final fpArithmeticResetIn = fpArithmeticReset == null
+        ? arithmeticResetIn
+        : addInput('fpArithmeticReset', fpArithmeticReset);
+    final fpSqrtResetIn = fpSqrtReset == null
+        ? arithmeticResetIn
+        : addInput('fpSqrtReset', fpSqrtReset);
     enable = addInput('enable', enable);
 
     this.currentSp = addInput('currentSp', currentSp, width: mxlen.size);
@@ -742,6 +1362,34 @@ abstract class ExecutionUnit extends Module {
       instrIndex,
       width: microcode.opIndexWidth,
     );
+    // A fact about the instruction is a compare tree on its index. With the
+    // next value of the index, the tree feeds a register that loads with the
+    // index, so the tree and the wire from the decoder are not in the paths
+    // of an execute step.
+    _factClk = clk;
+    _factReset = reset;
+    _factRegistered = instrIndexNext != null;
+    _factIndex = instrIndexNext == null
+        ? instrIndex
+        : addInput(
+            'instrIndexNext',
+            instrIndexNext,
+            width: microcode.opIndexWidth,
+          );
+    // A copy of the index register for this unit. The register in the
+    // decoder is far from the logic here, and its wire was the start of the
+    // longest paths. The copy holds the inverse so synthesis keeps the two.
+    var rowIndex = indexEarly;
+    if (_factRegistered) {
+      final width = microcode.opIndexWidth;
+      instrIndex = ~flop(
+        clk,
+        ~_factIndex,
+        reset: reset,
+        resetValue: Const(1, width: width, fill: true),
+      );
+      rowIndex = instrIndex;
+    }
 
     const integerLoads = {
       'lb',
@@ -994,7 +1642,7 @@ abstract class ExecutionUnit extends Module {
       RiscVFpuFunct.fcvtDW,
     };
     for (final entry in microcode.execLookup.entries) {
-      final hit = instrIndex.eq(Const(entry.key, width: instrIndex.width));
+      final hit = _factIndex.eq(Const(entry.key, width: instrIndex.width));
       if (entry.value.mnemonic == 'fmv.x.w') {
         _fpMoveToIntWord = _fpMoveToIntWord | hit;
       }
@@ -1027,6 +1675,16 @@ abstract class ExecutionUnit extends Module {
       if (mnemonic == 'wfi') isWfi = isWfi | hit;
       if (vmFences.contains(mnemonic)) isVmFence = isVmFence | hit;
     }
+    _fpMoveToIntWord = _fact(_fpMoveToIntWord);
+    _fpMoveFromIntWord = _fact(_fpMoveFromIntWord);
+    fpInstruction = _fact(fpInstruction);
+    roundedInstruction = _fact(roundedInstruction);
+    fpUnimplemented = _fact(fpUnimplemented);
+    needsSupervisor = _fact(needsSupervisor);
+    needsMachine = _fact(needsMachine);
+    isSret = _fact(isSret);
+    isWfi = _fact(isWfi);
+    isVmFence = _fact(isVmFence);
     addOutput('done');
     addOutput('valid');
     addOutput('nextSp', width: mxlen.size);
@@ -1055,6 +1713,7 @@ abstract class ExecutionUnit extends Module {
     addOutput('memGuest');
     addOutput('fence');
     addOutput('dataFence');
+    addOutput('xlateFence');
     addOutput('interruptHold');
     addOutput('counter', width: counterWidth);
 
@@ -1070,14 +1729,42 @@ abstract class ExecutionUnit extends Module {
     // handshake. The sequencer drives a shadow port whose enable and address go
     // nowhere, because the read address here is combinational.
     var romPort = microcodeRead;
+    // Parts of the sequencer block that keep the row register.
+    final rowFallback = <Conditional>[];
+    final rowInvalidate = <Conditional>[];
     if (microcodeRead != null && microcodePrefetch) {
       final rom = microcodeRead;
       final aw = rom.addrWidth;
       // The early index starts the read of the first row a cycle sooner.
-      final wantAddr = (indexEarly.zeroExtend(aw) + mopStep.zeroExtend(aw))
-          .named('mopWantAddr');
-      final want1 = (wantAddr + 1).named('mopWantAddr1');
-      final want2 = (wantAddr + 2).named('mopWantAddr2');
+      // With a slot for each operation in the ROM, the low bits of the index
+      // are zero. The address of a row is then the index with the step in
+      // those bits, and two rows of one slot differ only there.
+      final slotRows = _factRegistered ? microcode.slotRows : null;
+      final stepBits = slotRows == null ? aw : slotRows.bitLength - 1;
+      final slotBase = rowIndex.zeroExtend(aw);
+      // Start fetching the slot header while the completed result waits.
+      final prefetchStep = slotRows == null
+          ? mopStep
+          : mux(done, Const(0, width: mopStep.width), mopStep);
+      final stepField = prefetchStep.zeroExtend(aw).slice(stepBits - 1, 0);
+      final wantAddr =
+          (slotRows == null
+                  ? slotBase + mopStep.zeroExtend(aw)
+                  : [slotBase.slice(aw - 1, stepBits), stepField].swizzle())
+              .named('mopWantAddr');
+      // The address of the row [n] steps after the current step.
+      Logic rowAhead(int n) => slotRows == null
+          ? wantAddr + n
+          : [slotBase.slice(aw - 1, stepBits), stepField + n].swizzle();
+      final want1 = rowAhead(1).named('mopWantAddr1');
+      final want2 = rowAhead(2).named('mopWantAddr2');
+      // With slots, a new index drops each row that the read-ahead holds, so
+      // each row it holds is in the slot of the current index.
+      final newIndex = slotRows == null ? null : ~_factIndex.eq(rowIndex);
+      final rowDrop = newIndex == null ? rowFlush : rowFlush | newIndex;
+      Logic sameRow(Logic a, Logic b) => slotRows == null
+          ? a.eq(b)
+          : a.slice(stepBits - 1, 0).eq(b.slice(stepBits - 1, 0));
       final addrQ = Logic(name: 'mopAddrQ', width: aw);
       final romPrimed = Logic(name: 'mopRomPrimed');
       final rowValid = [
@@ -1090,8 +1777,8 @@ abstract class ExecutionUnit extends Module {
         for (var b = 0; b < 2; b++)
           Logic(name: 'mopRowReg$b', width: rom.dataWidth),
       ];
-      Logic held(int b, Logic a) => rowValid[b] & rowAddr[b].eq(a);
-      Logic onBus(Logic a) => romPrimed & addrQ.eq(a);
+      Logic held(int b, Logic a) => rowValid[b] & sameRow(rowAddr[b], a);
+      Logic onBus(Logic a) => romPrimed & sameRow(addrQ, a);
       Logic avail(Logic a) => held(0, a) | held(1, a) | onBus(a);
       // A register that holds the row of this step or of the next step keeps
       // it. Any other content gives way to the row on the bus.
@@ -1112,27 +1799,117 @@ abstract class ExecutionUnit extends Module {
             capture[b],
             then: [rowValid[b] < 1, rowAddr[b] < addrQ, rowReg[b] < rom.data],
           ),
-          If(rowFlush, then: [rowValid[b] < 0]),
+          If(rowDrop, then: [rowValid[b] < 0]),
         ],
       ]);
       rom.en <= Const(1);
       // Read the first of this row and the two after it that is not in a
       // register or on the bus. With all three present, hold the bus.
+      final refillAddress = mux(
+        ~avail(wantAddr),
+        wantAddr,
+        mux(~avail(want1), want1, mux(~avail(want2), want2, addrQ)),
+      );
+      // The next index is available before the local index register updates.
+      // Read its header on the same edge that invalidates the old slot.
       rom.addr <=
-          mux(
-            ~avail(wantAddr),
-            wantAddr,
-            mux(~avail(want1), want1, mux(~avail(want2), want2, addrQ)),
-          );
-      final rowOk = mux(
-        wantAddr[0],
-        held(1, wantAddr),
-        held(0, wantAddr),
-      ).named('mopRowOk');
+          (newIndex == null
+              ? refillAddress
+              : mux(newIndex, _factIndex.zeroExtend(aw), refillAddress));
       final shadow = rom.clone();
-      shadow.data <= mux(wantAddr[0], rowReg[1], rowReg[0]);
-      shadow.done <= rowOk;
-      shadow.valid <= rowOk;
+      if (newIndex != null) {
+        // One register holds the row of the current step. Each change of the
+        // step loads the row of the new step at the same edge, so no select
+        // on the step is in front of a row field.
+        final mopRow = Logic(name: 'mopRow', width: rom.dataWidth);
+        final mopRowOk = Logic(name: 'mopRowOk');
+        _branchReady = Logic(name: 'branchReady');
+        _branchTaken = Logic(name: 'branchTaken');
+        ({Logic data, Logic ok}) rowAt(Logic a, String name) => (
+          data: mux(
+            held(0, a) | held(1, a),
+            mux(a[0], rowReg[1], rowReg[0]),
+            rom.data,
+          ).named('mopRow$name'),
+          ok: avail(a).named('mopRow${name}Ok'),
+        );
+        final rowNext = rowAt(want1, 'Next');
+        final rowFirst = rowAt(slotBase, 'First');
+        final rowNow = rowAt(wantAddr, 'Now');
+        // Each load takes the same data, so the step logic goes only to the
+        // load enable. A disabled unit goes to step 0. A valid row gives way
+        // to the next row, and a row that is not valid loads again.
+        final rowLoad = mux(
+          enable,
+          mux(mopRowOk, rowNext.data, rowNow.data),
+          rowFirst.data,
+        ).named('mopRowLoad');
+        _mopRowLoad = rowLoad;
+        _mopRow = mopRow;
+        _mopFieldSelect = Logic(name: 'mopFieldSelect', width: 6);
+        _mopSourceSelect = Logic(name: 'mopSourceSelect', width: 6);
+        _mopPcSourceSelect = Logic(name: 'mopPcSourceSelect', width: 6);
+        _mopPcMode = Logic(name: 'mopPcMode', width: 2);
+        _mopWriteOffset = Logic(name: 'mopWriteOffset', width: mxlen.size);
+        _mopBaseSelect = Logic(name: 'mopBaseSelect', width: 6);
+        _mopAluSelect = [
+          Logic(name: 'mopAluSelectA', width: 6),
+          Logic(name: 'mopAluSelectB', width: 6),
+        ];
+        _mopRowOk = mopRowOk;
+        _mopFuncts = List.generate(
+          1 << (MicroOp.functRange.end - MicroOp.functRange.start + 1),
+          (i) => Logic(name: 'mopIs$i'),
+        );
+        _mopAluFuncts = {
+          for (final fn in [
+            ...MicrocodeAlu.singleCycleFuncts,
+            MicroOpAluFunct.mul,
+            MicroOpAluFunct.mulw,
+            MicroOpAluFunct.mulh,
+            MicroOpAluFunct.mulhsu,
+            MicroOpAluFunct.mulhu,
+            MicroOpAluFunct.div,
+            MicroOpAluFunct.divu,
+            MicroOpAluFunct.divuw,
+            MicroOpAluFunct.divw,
+            MicroOpAluFunct.rem,
+            MicroOpAluFunct.remu,
+            MicroOpAluFunct.remuw,
+            MicroOpAluFunct.remw,
+          ])
+            fn: Logic(name: 'mopAluIs$fn'),
+        };
+        if (microcode.emittedFuncts.contains(FpuMicroOp.funct)) {
+          _mopFpDoublePrecision = Logic(name: 'mopFpDoublePrecision');
+          _mopFpSinglePrecision = Logic(name: 'mopFpSinglePrecision');
+          _mopFpArith = Logic(name: 'fpIsArith');
+          _mopFpSqrt = Logic(name: 'fpIsSqrt');
+          _mopFpIntCvt = Logic(name: 'fpIsIntCvt');
+        }
+        // A step from a row that is not valid loads the old row, so the
+        // fallback gets the new row one cycle later.
+        _rowNext = (data: rowLoad, ok: mopRowOk & rowNext.ok);
+        _rowFirst = (data: rowLoad, ok: rowFirst.ok);
+        // A step that found no row at its edge gets it here one cycle later.
+        rowFallback.add(
+          If(~mopRowOk, then: [..._loadMopRow(rowLoad), mopRowOk < rowNow.ok]),
+        );
+        // A new index or a ROM write makes the row stale.
+        rowInvalidate.add(If(rowDrop, then: [mopRowOk < 0, _branchReady! < 0]));
+        shadow.data <= mopRow;
+        shadow.done <= mopRowOk;
+        shadow.valid <= mopRowOk;
+      } else {
+        final rowOk = mux(
+          wantAddr[0],
+          held(1, wantAddr),
+          held(0, wantAddr),
+        ).named('mopRowOk');
+        shadow.data <= mux(wantAddr[0], rowReg[1], rowReg[0]);
+        shadow.done <= rowOk;
+        shadow.valid <= rowOk;
+      }
       romPort = shadow;
     }
     // An op with no datapath is illegal whatever the FP control state, so this
@@ -1169,6 +1946,8 @@ abstract class ExecutionUnit extends Module {
 
     final alu = Logic(name: 'aluState', width: mxlen.size);
     _wrNoWait = Logic(name: 'wrNoWait');
+    _scPrepared = Logic(name: 'scPrepared');
+    _fpSettle = Logic(name: 'fpSettle');
     final rs1 = Logic(name: 'rs1State', width: mxlen.size);
     final rs2 = Logic(name: 'rs2State', width: mxlen.size);
     // Third source latch, used by the fused multiply-add ops (rs3). Its FP read
@@ -1185,11 +1964,7 @@ abstract class ExecutionUnit extends Module {
     // Floating-point register file (F/D). Instantiated only when some handled
     // op reads/writes an FP register (RfResource with RiscVFloatRegFile). The
     // FP regfile is 64 bits wide (holds D; F values are NaN-boxed/low-32).
-    final hasFloat = microcode.execLookup.values.any(
-      (op) => op.resources.any(
-        (r) => r is RfResource && r.regfile is RiscVFloatRegFile,
-      ),
-    );
+    final hasFloat = _hasFloat;
     if (hasFloat) {
       if (fpRs1Port != null && fpRs2Port != null && fpRdPort != null) {
         // The core module owns the file. Bring the ports across the module
@@ -1223,7 +1998,6 @@ abstract class ExecutionUnit extends Module {
         final fp2 = DataPortInterface(64, 5);
         final fpw = DataPortInterface(64, 5);
         final fpRegs = HarborRegisterFile(
-          useXilinxSdp72: true,
           numEntries: 32,
           dataWidth: 64,
           name: 'fp_regfile',
@@ -1332,6 +2106,12 @@ abstract class ExecutionUnit extends Module {
       );
       _fpHasDouble = hasDouble;
       if (hasDouble) {
+        // Not registered at the unit boundary, unlike _imulA/_imulB and the
+        // divider's operands. Registering these three buses and start costs 937
+        // LUTs, and it moved the placer's raw wire density peak by only 3 to 10
+        // percent and did not make the design legalise, so the cost buys
+        // nothing measurable. The hotspot is the CSR file's address decode, not
+        // this operand feed.
         final fpA = mux<Logic>(
           selSingle,
           _fpOperand(rs1, 32).zeroExtend(64),
@@ -1357,7 +2137,7 @@ abstract class ExecutionUnit extends Module {
         // it. An arithmetic mop parks at its mopStep and waits for done.
         _fpArith = IterativeFpArith(
           clk,
-          reset,
+          fpArithmeticResetIn,
           _fpArithStart!,
           fpA,
           fpB,
@@ -1369,6 +2149,7 @@ abstract class ExecutionUnit extends Module {
           selMul,
           selCvt,
           selSingle,
+          productSplit: fpProductSplit,
           exponentWidth: 11,
           mantissaWidth: 52,
           rm: fpUnitRm,
@@ -1383,7 +2164,7 @@ abstract class ExecutionUnit extends Module {
         _fsqrtStart = Logic(name: 'fsqrtStart');
         _fsqrt = IterativeFpSqrt(
           clk,
-          reset,
+          fpSqrtResetIn,
           _fsqrtStart!,
           fpA,
           selSingle,
@@ -1399,7 +2180,7 @@ abstract class ExecutionUnit extends Module {
         // side at whichever width the operation names.
         _fpIntCvt = IterativeFpIntConvert(
           clk,
-          reset,
+          arithmeticResetIn,
           _fpIntCvtStart!,
           mux<Logic>(selFpNarrow, _fpOperand(rs1, 32).zeroExtend(64), rs1),
           intSrc,
@@ -1415,7 +2196,7 @@ abstract class ExecutionUnit extends Module {
         // its own arithmetic unit at binary32. Same operand-side select.
         _fpArith = IterativeFpArith(
           clk,
-          reset,
+          fpArithmeticResetIn,
           _fpArithStart!,
           rs1.slice(31, 0),
           rs2.slice(31, 0),
@@ -1427,6 +2208,9 @@ abstract class ExecutionUnit extends Module {
           selMul,
           selCvt,
           selSingle,
+          // The target's binary64 split may exceed a native binary32
+          // significand. Use balanced 12-bit halves in that configuration.
+          productSplit: fpProductSplit >= 24 ? 12 : fpProductSplit,
           exponentWidth: 8,
           mantissaWidth: 23,
           rm: fpUnitRm,
@@ -1436,7 +2220,7 @@ abstract class ExecutionUnit extends Module {
         _fsqrtStart = Logic(name: 'fsqrtStart');
         _fsqrt = IterativeFpSqrt(
           clk,
-          reset,
+          fpSqrtResetIn,
           _fsqrtStart!,
           rs1.slice(31, 0),
           // A core built at binary32 has no narrower format to round to.
@@ -1451,7 +2235,7 @@ abstract class ExecutionUnit extends Module {
         // format has no narrower one, so the destination select is tied low.
         _fpIntCvt = IterativeFpIntConvert(
           clk,
-          reset,
+          arithmeticResetIn,
           _fpIntCvtStart!,
           rs1.slice(31, 0),
           intSrc,
@@ -1475,7 +2259,6 @@ abstract class ExecutionUnit extends Module {
       final v2 = DataPortInterface(vlen, 5);
       final vw = DataPortInterface(vlen, 5);
       final vregs = HarborRegisterFile(
-        useXilinxSdp72: true,
         numEntries: 32,
         dataWidth: vlen,
         name: 'v_regfile',
@@ -1516,12 +2299,29 @@ abstract class ExecutionUnit extends Module {
       _idivZero = Logic(name: 'idivZero');
       _idivDividend = Logic(name: 'idivDividend', width: mxlen.size);
       _idivDivisor = Logic(name: 'idivDivisor', width: mxlen.size);
+      _idivDividendNeg = Logic(name: 'idivDividendNeg');
+      _idivDivisorNeg = Logic(name: 'idivDivisorNeg');
+      // The operands come from registers here, so a carry chain negate is
+      // shorter than the prefix negate.
+      Logic negated(Logic value, Logic negate) => mux<Logic>(
+        negate,
+        ~value + Const(1, width: mxlen.size),
+        value,
+      );
       _idiv = IterativeDivider(
         clk,
-        reset,
+        arithmeticResetIn,
         _idivStart!,
-        _idivDividend!,
-        _idivDivisor!,
+        usePrefixNegate
+            ? negated(_idivDividend!, _idivDividendNeg!)
+            : _idivDividend!,
+        usePrefixNegate
+            ? mux<Logic>(
+                _idivZero!,
+                Const(1, width: mxlen.size),
+                negated(_idivDivisor!, _idivDivisorNeg!),
+              )
+            : _idivDivisor!,
         width: mxlen.size,
       );
       if (useIterativeMul) {
@@ -1530,7 +2330,7 @@ abstract class ExecutionUnit extends Module {
         _imulB = Logic(name: 'imulB', width: mxlen.size);
         _imul = IterativeMultiplier(
           clk,
-          reset,
+          arithmeticResetIn,
           _imulStart!,
           _imulA!,
           _imulB!,
@@ -1539,240 +2339,272 @@ abstract class ExecutionUnit extends Module {
       }
     }
 
-    Sequential(clk, [
-      If(
-        reset,
-        then: [
-          alu < 0,
-          mopStep < 0,
-          done < 0,
-          fpFlags < 0,
-          if (enableMisalignedLoads) misalignedLoad < 0,
-          if (enableMisalignedLoads || exactMemoryReads) loadSize < 2,
-          output('trap') < 0,
-          output('trapInterrupt') < 0,
-          output('trapEpc') < currentPc,
-          output('isReturn') < 0,
-          output('returnLevel') < 0,
-          output('memGuest') < 0,
-          reservationValid < 0,
-          amoOld < 0,
-          if (_fpArithStart != null) _fpArithStart! < 0,
-          if (_fpIntCvtStart != null) _fpIntCvtStart! < 0,
-          if (_fsqrtStart != null) _fsqrtStart! < 0,
-          if (_idivStart != null) ...[
-            _idivStart! < 0,
-            _idivZero! < 0,
-            _idivDividend! < 0,
-            _idivDivisor! < 0,
+    _buildExecutionSequential(
+      clk,
+      [
+        ...rowFallback,
+        If(
+          reset,
+          then: [
+            alu < 0,
+            mopStep < 0,
+            if (_mopRowOk != null) ...[
+              ..._loadMopRow(Const(0, width: _mopRow!.width)),
+              _mopRowOk! < 0,
+              _branchReady! < 0,
+              _branchTaken! < 0,
+            ],
+            done < 0,
+            fpFlags < 0,
+            if (enableMisalignedLoads) misalignedLoad < 0,
+            if (enableMisalignedLoads || exactMemoryReads) loadSize < 2,
+            output('trap') < 0,
+            output('trapInterrupt') < 0,
+            output('trapEpc') < currentPc,
+            output('isReturn') < 0,
+            output('returnLevel') < 0,
+            output('memGuest') < 0,
+            reservationValid < 0,
+            amoOld < 0,
+            if (_fpArithStart != null) _fpArithStart! < 0,
+            if (_fpIntCvtStart != null) _fpIntCvtStart! < 0,
+            if (_fsqrtStart != null) _fsqrtStart! < 0,
+            if (_idivStart != null) ...[
+              _idivStart! < 0,
+              _idivZero! < 0,
+              _idivDividend! < 0,
+              _idivDivisor! < 0,
+              _idivDividendNeg! < 0,
+              _idivDivisorNeg! < 0,
+            ],
+            if (_imulStart != null) ...[
+              _imulStart! < 0,
+              _imulA! < 0,
+              _imulB! < 0,
+            ],
+            // Pragmatic power-on vector config (e32, vl=VLMAX) so ops work before
+            // an explicit vsetvli; real code sets vtype/vl first. (RVV proper
+            // would reset vill; this convenience keeps non-vsetvli tests valid.)
+            if (_vtype != null) _vtype! < Const(0x10, width: 11),
+            if (_vl != null) _vl! < Const(vlen ~/ 32, width: mxlen.size),
+            if (_vtmp != null) _vtmp! < 0,
+            if (_vregIdx != null) _vregIdx! < 0,
+            rs1Read.en < 0,
+            rs1Read.addr < 0,
+            rs2Read.en < 0,
+            rs2Read.addr < 0,
+            rdWrite.en < 0,
+            _wrNoWait < 0,
+            _scPrepared < 0,
+            _fpSettle < 0,
+            rdWrite.addr < 0,
+            rdWrite.data < 0,
+            // The floating-point ports need the same idle default as the integer
+            // ports. Without it their enables are undriven out of reset and the
+            // FP handshake never completes.
+            if (fprs1Read != null) ...[fprs1Read!.en < 0, fprs1Read!.addr < 0],
+            if (fprs2Read != null) ...[fprs2Read!.en < 0, fprs2Read!.addr < 0],
+            if (fprdWrite != null) ...[
+              fprdWrite!.en < 0,
+              fprdWrite!.addr < 0,
+              fprdWrite!.data < 0,
+            ],
+            memRead.en < 0,
+            memRead.addr < 0,
+            memWrite.en < 0,
+            memWrite.addr < 0,
+            memWrite.data < 0,
+            if (romPort != null) ...[romPort.en < 0, romPort.addr < 0],
+            if (this.csrRead != null) ...[
+              this.csrRead!.en < 0,
+              this.csrRead!.addr < 0,
+            ],
+            if (this.csrWrite != null) ...[
+              this.csrWrite!.en < 0,
+              this.csrWrite!.addr < 0,
+              this.csrWrite!.data < 0,
+            ],
+            fence < 0,
+            dataFence < 0,
+            xlateFence < 0,
+            interruptHold < 0,
+            nextPc < currentPc,
+            nextSp < currentSp,
+            nextMode < Const(PrivilegeMode.machine.id, width: 3),
+            counter < 0,
           ],
-          if (_imulStart != null) ...[
-            _imulStart! < 0,
-            _imulA! < 0,
-            _imulB! < 0,
-          ],
-          // Pragmatic power-on vector config (e32, vl=VLMAX) so ops work before
-          // an explicit vsetvli; real code sets vtype/vl first. (RVV proper
-          // would reset vill; this convenience keeps non-vsetvli tests valid.)
-          if (_vtype != null) _vtype! < Const(0x10, width: 11),
-          if (_vl != null) _vl! < Const(vlen ~/ 32, width: mxlen.size),
-          if (_vtmp != null) _vtmp! < 0,
-          if (_vregIdx != null) _vregIdx! < 0,
-          rs1Read.en < 0,
-          rs1Read.addr < 0,
-          rs2Read.en < 0,
-          rs2Read.addr < 0,
-          rdWrite.en < 0,
-          _wrNoWait < 0,
-          rdWrite.addr < 0,
-          rdWrite.data < 0,
-          // The floating-point ports need the same idle default as the integer
-          // ports. Without it their enables are undriven out of reset and the
-          // FP handshake never completes.
-          if (fprs1Read != null) ...[fprs1Read!.en < 0, fprs1Read!.addr < 0],
-          if (fprs2Read != null) ...[fprs2Read!.en < 0, fprs2Read!.addr < 0],
-          if (fprdWrite != null) ...[
-            fprdWrite!.en < 0,
-            fprdWrite!.addr < 0,
-            fprdWrite!.data < 0,
-          ],
-          memRead.en < 0,
-          memRead.addr < 0,
-          memWrite.en < 0,
-          memWrite.addr < 0,
-          memWrite.data < 0,
-          if (romPort != null) ...[romPort.en < 0, romPort.addr < 0],
-          if (this.csrRead != null) ...[
-            this.csrRead!.en < 0,
-            this.csrRead!.addr < 0,
-          ],
-          if (this.csrWrite != null) ...[
-            this.csrWrite!.en < 0,
-            this.csrWrite!.addr < 0,
-            this.csrWrite!.data < 0,
-          ],
-          fence < 0,
-          dataFence < 0,
-          interruptHold < 0,
-          nextPc < currentPc,
-          nextSp < currentSp,
-          nextMode < Const(PrivilegeMode.machine.id, width: 3),
-          counter < 0,
-        ],
-        orElse: [
-          If(
-            enable,
-            then: [
-              counter < (counter + 1),
-              // Default: privilege is unchanged and no trap. doTrap/MRET/SRET
-              // override these later in the same Sequential, taking precedence.
-              nextMode < currentMode,
-              output('trap') < 0,
-              output('trapEpc') < currentPc,
-              output('isReturn') < 0,
-              output('returnLevel') < 0,
-              output('memGuest') < 0,
-              // A fetch fault means there is no instruction to run: raise an
-              // instruction fault at currentPc (the faulting PC) instead.
-              // An async interrupt is taken only at a CLEAN instruction boundary:
-              // mopStep==0 AND no memory or register-write side effect is in
-              // flight. mopStep==0 alone is NOT a clean boundary. An atomic runs
-              // its whole read-modify-write at mopStep==0 (the read-completion
-              // wrapper issues the write and the write-completion wrapper writes
-              // rd, neither advances mopStep), so mopStep stays 0 across the
-              // memRead wait, the memWrite wait and the rd commit. Taking the
-              // interrupt during that window lets the posted write commit on
-              // silicon while rd and the PC do not retire, so the atomic re-runs
-              // and applies the operation twice (a skipped ticket that deadlocks
-              // a ticket spinlock). It also leaves memRead/memWrite.en asserted
-              // into the handler, because rawTrap does not clear them. Gating on
-              // the held (registered) memRead.en, memWrite.en and rdWrite.en
-              // holds the interrupt off until the access retires, so the atomic
-              // is indivisible with respect to the interrupt. At a true boundary
-              // all three are 0 and epc is the not-yet-run instruction. It
-              // vectors through the same rawTrap path as a synchronous trap.
-              If(
-                (this.interruptTake ?? Const(0)) &
-                    mopStep.eq(0) &
-                    ~memRead.en &
-                    ~memWrite.en &
-                    ~rdWrite.en,
-                then: rawTrap(
-                  Const(1),
-                  this.interruptCause ?? Const(0, width: 6),
-                  Const(0, width: mxlen.size),
-                ),
-                orElse: [
-                  If(
-                    fetchFaultIn | fpIllegal | privIllegal | statusIllegal,
-                    then: [
-                      If(
-                        fetchFaultIn,
-                        then: doTrap(Trap.instructionPageFault, currentPc),
-                        orElse: doTrap(
-                          Trap.illegal,
-                          Const(0, width: mxlen.size),
-                        ),
-                      ),
-                    ],
-                    orElse: romPort != null
-                        ? cycleMicrocode(
-                            instrIndex,
-                            mopStep,
-                            romPort,
-                            alu: alu,
-                            rs1: rs1,
-                            rs2: rs2,
-                            rd: rd,
-                            imm: imm,
-                            fields: fields,
-                            memRead: memRead,
-                            memWrite: memWrite,
-                            rs1Read: rs1Read,
-                            rs2Read: rs2Read,
-                            rdWrite: rdWrite,
-                          )
-                        : cycle(
-                            instrIndex,
-                            mopStep,
-                            alu: alu,
-                            rs1: rs1,
-                            rs2: rs2,
-                            rd: rd,
-                            imm: imm,
-                            fields: fields,
-                            memRead: memRead,
-                            memWrite: memWrite,
-                            rs1Read: rs1Read,
-                            rs2Read: rs2Read,
-                            rdWrite: rdWrite,
-                          ),
+          orElse: [
+            If(
+              enable,
+              then: [
+                counter < (counter + 1),
+                // Default: privilege is unchanged and no trap. doTrap/MRET/SRET
+                // override these later in the same Sequential, taking precedence.
+                nextMode < currentMode,
+                output('trap') < 0,
+                output('trapEpc') < currentPc,
+                output('isReturn') < 0,
+                output('returnLevel') < 0,
+                output('memGuest') < 0,
+                // A fetch fault means there is no instruction to run: raise an
+                // instruction fault at currentPc (the faulting PC) instead.
+                // An async interrupt is taken only at a CLEAN instruction boundary:
+                // mopStep==0 AND no memory or register-write side effect is in
+                // flight. mopStep==0 alone is NOT a clean boundary. An atomic runs
+                // its whole read-modify-write at mopStep==0 (the read-completion
+                // wrapper issues the write and the write-completion wrapper writes
+                // rd, neither advances mopStep), so mopStep stays 0 across the
+                // memRead wait, the memWrite wait and the rd commit. Taking the
+                // interrupt during that window lets the posted write commit on
+                // silicon while rd and the PC do not retire, so the atomic re-runs
+                // and applies the operation twice (a skipped ticket that deadlocks
+                // a ticket spinlock). It also leaves memRead/memWrite.en asserted
+                // into the handler, because rawTrap does not clear them. Gating on
+                // the held (registered) memRead.en, memWrite.en and rdWrite.en
+                // holds the interrupt off until the access retires, so the atomic
+                // is indivisible with respect to the interrupt. At a true boundary
+                // all three are 0 and epc is the not-yet-run instruction. It
+                // vectors through the same rawTrap path as a synchronous trap.
+                If(
+                  (this.interruptTake ?? Const(0)) &
+                      mopStep.eq(0) &
+                      ~memRead.en &
+                      ~memWrite.en &
+                      ~rdWrite.en,
+                  then: rawTrap(
+                    Const(1),
+                    this.interruptCause ?? Const(0, width: 6),
+                    Const(0, width: mxlen.size),
                   ),
+                  orElse: [
+                    If(
+                      fetchFaultIn | fpIllegal | privIllegal | statusIllegal,
+                      then: [
+                        If(
+                          fetchFaultIn,
+                          then: doTrap(Trap.instructionPageFault, currentPc),
+                          orElse: doTrap(
+                            Trap.illegal,
+                            Const(0, width: mxlen.size),
+                          ),
+                        ),
+                      ],
+                      orElse: romPort != null
+                          ? cycleMicrocode(
+                              instrIndex,
+                              mopStep,
+                              romPort,
+                              alu: alu,
+                              rs1: rs1,
+                              rs2: rs2,
+                              rd: rd,
+                              imm: imm,
+                              fields: fields,
+                              memRead: memRead,
+                              memWrite: memWrite,
+                              rs1Read: rs1Read,
+                              rs2Read: rs2Read,
+                              rdWrite: rdWrite,
+                            )
+                          : cycle(
+                              instrIndex,
+                              mopStep,
+                              alu: alu,
+                              rs1: rs1,
+                              rs2: rs2,
+                              rd: rd,
+                              imm: imm,
+                              fields: fields,
+                              memRead: memRead,
+                              memWrite: memWrite,
+                              rs1Read: rs1Read,
+                              rs2Read: rs2Read,
+                              rdWrite: rdWrite,
+                            ),
+                    ),
+                  ],
+                ),
+              ],
+              orElse: [
+                alu < 0,
+                _stepRow(mopStep < 0, _rowFirst),
+                done < 0,
+                fpFlags < 0,
+                rs1Read.en < 0,
+                rs1Read.addr < 0,
+                rs2Read.en < 0,
+                rs2Read.addr < 0,
+                rdWrite.en < 0,
+                _wrNoWait < 0,
+                _scPrepared < 0,
+                _fpSettle < 0,
+                rdWrite.addr < 0,
+                rdWrite.data < 0,
+                // The floating-point ports need the same idle default as the integer
+                // ports. Without it their enables are undriven out of reset and the
+                // FP handshake never completes.
+                if (fprs1Read != null) ...[
+                  fprs1Read!.en < 0,
+                  fprs1Read!.addr < 0,
                 ],
-              ),
-            ],
-            orElse: [
-              alu < 0,
-              mopStep < 0,
-              done < 0,
-              fpFlags < 0,
-              rs1Read.en < 0,
-              rs1Read.addr < 0,
-              rs2Read.en < 0,
-              rs2Read.addr < 0,
-              rdWrite.en < 0,
-              _wrNoWait < 0,
-              rdWrite.addr < 0,
-              rdWrite.data < 0,
-              // The floating-point ports need the same idle default as the integer
-              // ports. Without it their enables are undriven out of reset and the
-              // FP handshake never completes.
-              if (fprs1Read != null) ...[
-                fprs1Read!.en < 0,
-                fprs1Read!.addr < 0,
+                if (fprs2Read != null) ...[
+                  fprs2Read!.en < 0,
+                  fprs2Read!.addr < 0,
+                ],
+                if (fprdWrite != null) ...[
+                  fprdWrite!.en < 0,
+                  fprdWrite!.addr < 0,
+                  fprdWrite!.data < 0,
+                ],
+                memRead.en < 0,
+                memRead.addr < 0,
+                memWrite.en < 0,
+                memWrite.addr < 0,
+                memWrite.data < 0,
+                if (romPort != null) ...[romPort.en < 0, romPort.addr < 0],
+                if (this.csrRead != null) ...[
+                  this.csrRead!.en < 0,
+                  this.csrRead!.addr < 0,
+                ],
+                if (this.csrWrite != null) ...[
+                  this.csrWrite!.en < 0,
+                  this.csrWrite!.addr < 0,
+                  this.csrWrite!.data < 0,
+                ],
+                fence < 0,
+                dataFence < 0,
+                xlateFence < 0,
+                if (enableMisalignedLoads) misalignedLoad < 0,
+                if (enableMisalignedLoads || exactMemoryReads) loadSize < 2,
+                interruptHold < 0,
+                nextPc < currentPc,
+                nextSp < currentSp,
+                nextMode < currentMode,
+                output('trap') < 0,
+                output('trapEpc') < currentPc,
+                output('isReturn') < 0,
+                output('returnLevel') < 0,
+                output('memGuest') < 0,
               ],
-              if (fprs2Read != null) ...[
-                fprs2Read!.en < 0,
-                fprs2Read!.addr < 0,
-              ],
-              if (fprdWrite != null) ...[
-                fprdWrite!.en < 0,
-                fprdWrite!.addr < 0,
-                fprdWrite!.data < 0,
-              ],
-              memRead.en < 0,
-              memRead.addr < 0,
-              memWrite.en < 0,
-              memWrite.addr < 0,
-              memWrite.data < 0,
-              if (romPort != null) ...[romPort.en < 0, romPort.addr < 0],
-              if (this.csrRead != null) ...[
-                this.csrRead!.en < 0,
-                this.csrRead!.addr < 0,
-              ],
-              if (this.csrWrite != null) ...[
-                this.csrWrite!.en < 0,
-                this.csrWrite!.addr < 0,
-                this.csrWrite!.data < 0,
-              ],
-              fence < 0,
-              dataFence < 0,
-              if (enableMisalignedLoads) misalignedLoad < 0,
-              if (enableMisalignedLoads || exactMemoryReads) loadSize < 2,
-              interruptHold < 0,
-              nextPc < currentPc,
-              nextSp < currentSp,
-              nextMode < currentMode,
-              output('trap') < 0,
-              output('trapEpc') < currentPc,
-              output('isReturn') < 0,
-              output('returnLevel') < 0,
-              output('memGuest') < 0,
-            ],
-          ),
-        ],
-      ),
-    ]);
+            ),
+          ],
+        ),
+        ...rowInvalidate,
+      ],
+      clearReset: reset,
+      clearEnable: enable,
+      clearWords: localIdleClear
+          ? [
+              alu,
+              rdWrite.data,
+              if (fprdWrite != null) fprdWrite!.data,
+              memRead.addr,
+              memWrite.addr,
+              memWrite.data,
+              if (this.csrWrite != null) this.csrWrite!.data,
+            ]
+          : const [],
+    );
 
     // A configuration with FP registers but no FP arithmetic (loads, stores and
     // moves alone) never drives the operand select, so tie it low here. The
@@ -1985,19 +2817,31 @@ abstract class ExecutionUnit extends Module {
                 )
               : (mtvec ?? Const(0, width: mxlen.size))),
 
+      // Compute handler addresses before the late delegation selection, so
+      // privilege selection does not feed the vector-offset carry path.
       nextPc <
-          computeTrapVectorPc(
-            ((stvec != null)
-                ? mux<Logic>(
-                    newMode.eq(Const(PrivilegeMode.machine.id, width: 3)),
+          ((stvec != null)
+              ? mux<Logic>(
+                  newMode.eq(Const(PrivilegeMode.machine.id, width: 3)),
+                  computeTrapVectorPc(
                     mtvec ?? Const(0, width: mxlen.size),
-                    stvec ?? Const(0, width: mxlen.size),
-                  )
-                : (mtvec ?? Const(0, width: mxlen.size))),
-            effCause,
-            trapInterrupt,
-            suffix: suffix,
-          ),
+                    effCause,
+                    trapInterrupt,
+                    suffix: '${suffix}Machine',
+                  ),
+                  computeTrapVectorPc(
+                    stvec!,
+                    effCause,
+                    trapInterrupt,
+                    suffix: '${suffix}Supervisor',
+                  ),
+                )
+              : computeTrapVectorPc(
+                  mtvec ?? Const(0, width: mxlen.size),
+                  effCause,
+                  trapInterrupt,
+                  suffix: suffix,
+                )),
 
       output('trap') < 1,
       done < 1,
@@ -2074,6 +2918,12 @@ class DynamicExecutionUnit extends ExecutionUnit {
     super.rs2Read,
     super.rdWrite,
     DataPortInterface microcodeRead, {
+    super.fpProductSplit,
+    super.usePrefixNegate,
+    super.localIdleClear,
+    super.arithmeticReset,
+    super.fpArithmeticReset,
+    super.fpSqrtReset,
     super.hasSupervisor,
     super.hasUser,
     super.enableMisalignedLoads,
@@ -2101,6 +2951,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     super.tvm,
     super.microcodeInvalidate,
     super.instrIndexEarly,
+    super.instrIndexNext,
     super.tw,
     super.fpEnabled,
     super.fpRs1Port,
@@ -2237,8 +3088,23 @@ class DynamicExecutionUnit extends ExecutionUnit {
 
     // Shared microcode-ALU operands: hoisted out of the ~19-arm funct Case so
     // synth infers ONE operand mux per side instead of one per arm (mux-bound).
-    final aluA = readField(mop['Alu']!['a']!);
-    final aluB = readField(mop['Alu']!['b']!);
+    Logic aluOperand(int side) {
+      if (_mopAluSelect == null) {
+        return readField(mop['Alu']![side == 0 ? 'a' : 'b']!);
+      }
+      final values = [rd, rs1, rs2, imm, nextPc, nextSp];
+      return [
+        for (var i = 0; i < values.length; i++)
+          mux<Logic>(
+            _mopAluSelect![side][i],
+            values[i].zeroExtend(mxlen.size),
+            Const(0, width: mxlen.size),
+          ),
+      ].reduce((a, b) => a | b);
+    }
+
+    final aluA = aluOperand(0);
+    final aluB = aluOperand(1);
 
     // Shared single-cycle integer ALU: ONE control-driven unit for all 18
     // single-cycle funct arms (add/sub/logic/shift/compare/word/zicond). mul
@@ -2250,6 +3116,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
       mop['Alu']!['alu']!,
       mxlen: mxlen,
       functs: microcode.emittedAluFuncts,
+      decodedFuncts: _mopAluFuncts,
     ).result;
 
     // Atomics (AMO/LR/SC) exist ONLY at word and doubleword width (RISC-V has no
@@ -2272,32 +3139,38 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // selects it. The FpuOp `a` operand is the same read again, on a
     // mutually-exclusive funct. Mux the cheap selector by the active micro-op
     // so ONE wide readField serves them all instead of six (mux-bound).
-    Logic functIs(int f) => funct.eq(Const(f, width: funct.width));
-    var opBaseSel = mux<Logic>(
-      functIs(MemLoadMicroOp.funct),
-      mop['MemLoad']!['base']!,
-      mux<Logic>(
-        functIs(MemStoreMicroOp.funct),
-        mop['MemStore']!['base']!,
-        mux<Logic>(
-          functIs(LoadReservedMicroOp.funct),
-          mop['LoadReserved']!['base']!,
-          mux<Logic>(
-            functIs(StoreConditionalMicroOp.funct),
-            mop['StoreConditional']!['base']!,
-            mop['AtomicMemory']!['base']!,
-          ),
-        ),
-      ),
-    );
-    if (hasFpu) {
-      opBaseSel = mux<Logic>(
-        functIs(FpuMicroOp.funct),
-        mop['FpuOp']!['a']!,
-        opBaseSel,
-      );
-    }
-    final opBase = readField(opBaseSel);
+    Logic functIs(int f) =>
+        _mopFuncts?[f] ?? funct.eq(Const(f, width: funct.width));
+    Logic aluFunctIs(int f) =>
+        _mopAluFuncts?[f] ??
+        mop['Alu']!['alu']!.eq(Const(f, width: MicroOpAluFunct.width));
+    // The decoded row has at most one active function.
+    Case functCase(List<CaseItem> items, {List<Conditional>? defaultItem}) =>
+        Case(
+          Const(1),
+          items,
+          defaultItem: defaultItem ?? const [],
+          conditionalType: ConditionalType.unique,
+        );
+    // Slotted rows capture the one-hot base selector with the row so the
+    // address adder sees only parallel operand gates after that register.
+    final baseSelect = _mopBaseSelect;
+    final baseValues = [rd, rs1, rs2, imm, nextPc, nextSp];
+    final opBase = baseSelect == null
+        ? readField(
+            _selectMemoryBase(functIs, (funct, field) {
+              final encoding = kMicroOpTable.firstWhere(
+                (e) => e.funct == funct,
+              );
+              return mop[encoding.name]![field]!;
+            }),
+          )
+        : [
+            for (var i = 0; i < baseValues.length; i++)
+              mux(baseSelect[i], baseValues[i], Const(0, width: mxlen.size)),
+          ].reduce((a, b) => a | b).named('mopBaseValue');
+    final scAddress = Logic(name: 'scAddress', width: mxlen.size);
+    final scHit = Logic(name: 'scHit');
 
     // Shared store-data operand: MemStore and StoreConditional both read a `src`
     // field (mutually-exclusive funct arms, both drive memWrite.data). Mux the
@@ -2336,14 +3209,141 @@ class DynamicExecutionUnit extends ExecutionUnit {
         srcSel,
       );
     }
-    if (mop.containsKey('UpdatePC')) {
-      srcSel = mux<Logic>(
-        functIs(UpdatePCMicroOp.funct),
-        mop['UpdatePC']!['offsetSource']!,
-        srcSel,
-      );
+    // The selector is captured with the row, before the shared result adder.
+    final sourceValues = [imm, alu, rs1, rs2, rd, nextPc];
+    Logic selectSource(Logic select) => [
+      for (var i = 0; i < sourceValues.length; i++)
+        mux<Logic>(select[i], sourceValues[i], Const(0, width: mxlen.size)),
+    ].reduce((a, b) => a | b);
+    final sharedSourceVal = _mopSourceSelect == null
+        ? readSource(srcSel)
+        : selectSource(_mopSourceSelect!);
+
+    // Shared operand-field read for the mutually-exclusive UpdatePC and
+    // CopyField arms (both readField(...) a micro-op field with the default
+    // register variant); one shared 6:1 operand mux instead of two.
+    Logic? sharedFieldVal;
+    if (mop.containsKey('UpdatePC') && mop.containsKey('CopyField')) {
+      if (_mopFieldSelect != null) {
+        final values = [rd, rs1, rs2, imm, nextPc, nextSp];
+        sharedFieldVal = [
+          for (var i = 0; i < values.length; i++)
+            mux<Logic>(
+              _mopFieldSelect![i],
+              values[i].zeroExtend(mxlen.size),
+              Const(0, width: mxlen.size),
+            ),
+        ].reduce((a, b) => a | b);
+      } else {
+        sharedFieldVal = readField(
+          mux<Logic>(
+            functIs(UpdatePCMicroOp.funct),
+            mop['UpdatePC']!['offsetField']!,
+            mop['CopyField']!['src']!,
+          ),
+        );
+      }
     }
-    final sharedSourceVal = readSource(srcSel);
+
+    // Data addresses and register-write offsets share an adder. PC targets
+    // use their separate path below, so their selectors stay out of this cone.
+    final addA = Logic(name: 'mopAddA', width: mxlen.size);
+    final addB = Logic(name: 'mopAddB', width: mxlen.size);
+    Combinational([
+      functCase(
+        [
+          CaseItem(functIs(WriteRegisterMicroOp.funct), [
+            addA < sharedSourceVal,
+            addB <
+                (_mopWriteOffset ??
+                    mop['WriteRegister']!['valueOffset']!.zeroExtend(
+                      mxlen.size,
+                    )),
+          ]),
+          CaseItem(functIs(WriteLinkRegisterMicroOp.funct), [
+            addA < nextPc,
+            addB <
+                (_mopWriteOffset ??
+                    mop['WriteLinkRegister']!['pcOffset']!.zeroExtend(
+                      mxlen.size,
+                    )),
+          ]),
+        ],
+        defaultItem: [addA < opBase, addB < imm],
+      ),
+    ]);
+    Logic wideAddressSum(Logic a, Logic b) => a + b;
+
+    final sharedAdd = wideAddressSum(addA, addB).named('mopAddResult');
+
+    // PC targets do not depend on memory-base or register-write selectors.
+    // Keep their arithmetic separate from the shared data-address result.
+    final pcUpdateOffset = mux<Logic>(
+      mop['UpdatePC']!['hasField']!,
+      sharedFieldVal!,
+      mux<Logic>(
+        mop['UpdatePC']!['hasSource']!,
+        _mopPcSourceSelect == null
+            ? readSource(mop['UpdatePC']!['offsetSource']!)
+            : selectSource(_mopPcSourceSelect!),
+        mop['UpdatePC']!['offset']!,
+      ),
+    ).named('pcUpdateOffset');
+    // A not-taken branch can retire with a plain terminal PC increment.
+    // Compare the live prefetched row so a patched or missing row still runs
+    // through the normal sequencer.
+    final nextRow = _rowNext;
+    final nextRowIsFallThrough =
+        microcodePrefetch && nextRow != null && _branchReady != null
+        ? (nextRow.ok &
+              nextRow.data.eq(
+                Const(
+                  mopTable['UpdatePC']!.encodeMop(
+                    const RiscVUpdatePc(RiscVMicroOpField.pc, offset: 4),
+                    mxlen,
+                  ),
+                  width: nextRow.data.width,
+                ),
+              ) &
+              mopStep.eq(mopCount - 1))
+        : null;
+    // Sample with the branch comparison. If the next row has not arrived
+    // yet, the not-taken branch advances through it normally.
+    final branchFallThrough = nextRowIsFallThrough == null
+        ? null
+        : Logic(name: 'branchFallThrough');
+    final branchOffset = branchFallThrough == null
+        ? imm
+        : mux<Logic>(
+            functIs(BranchIfMicroOp.funct) & _branchReady! & ~_branchTaken!,
+            Const(4, width: mxlen.size),
+            imm,
+          );
+    final isPcUpdate = functIs(UpdatePCMicroOp.funct);
+    // The packed row reuses these bits for ALU and branch operands. Keep
+    // dedicated PC flags beside the row so those users do not share the mux.
+    final pcAbsolute =
+        _mopPcMode?[0] ?? (isPcUpdate & mop['UpdatePC']!['absolute']!);
+    final pcAlign = _mopPcMode?[1] ?? mop['UpdatePC']!['align']!;
+    final pcTargetOffset = mux<Logic>(isPcUpdate, pcUpdateOffset, branchOffset);
+    final pcTarget = mux<Logic>(
+      pcAbsolute,
+      pcUpdateOffset,
+      wideAddressSum(currentPc, pcTargetOffset),
+    ).named('pcTarget');
+
+    // Store alignment depends only on the low address bits. Read its base
+    // directly so the enable does not wait for unrelated micro-op selectors
+    // in the shared full-width address adder.
+    final storeAlignWidth = (mxlen.width - 1).bitLength;
+    final storeAlignAddress =
+        (readField(mop['MemStore']!['base']!).getRange(0, storeAlignWidth) +
+                imm.getRange(0, storeAlignWidth))
+            .named('storeAlignAddress');
+    final loadAlignAddress =
+        (readField(mop['MemLoad']!['base']!).getRange(0, storeAlignWidth) +
+                imm.getRange(0, storeAlignWidth))
+            .named('loadAlignAddress');
 
     // Data for an FP register write. The FP register file is FLEN(64) wide and
     // the value comes through the mxlen-wide intermediate, so it is resized at
@@ -2352,7 +3352,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // micro-op carries the 'nanBox' flag. ONE 64-bit mux serves every FP write.
     Logic? fpWriteData;
     if (fprdWrite != null) {
-      final raw = sharedSourceVal + mop['WriteRegister']!['valueOffset']!;
+      final raw = sharedAdd;
       fpWriteData = mux<Logic>(
         mop['WriteRegister']!['nanBox']!,
         [
@@ -2361,20 +3361,6 @@ class DynamicExecutionUnit extends ExecutionUnit {
         ].swizzle(),
         raw.zeroExtend(64),
       ).named('fpWriteData');
-    }
-
-    // Shared operand-field read for the mutually-exclusive UpdatePC and
-    // CopyField arms (both readField(...) a micro-op field with the default
-    // register variant); one shared 6:1 operand mux instead of two.
-    Logic? sharedFieldVal;
-    if (mop.containsKey('UpdatePC') && mop.containsKey('CopyField')) {
-      sharedFieldVal = readField(
-        mux<Logic>(
-          functIs(UpdatePCMicroOp.funct),
-          mop['UpdatePC']!['offsetField']!,
-          mop['CopyField']!['src']!,
-        ),
-      );
     }
 
     // Shared CSR address read. ReadCsr and WriteCsr are mutually-exclusive funct
@@ -2402,43 +3388,29 @@ class DynamicExecutionUnit extends ExecutionUnit {
     Logic amoNewVal(Logic afunct, Logic old, Logic src, int bits) {
       Logic sel(int v) =>
           afunct.eq(Const(v, width: AtomicMemoryMicroOp.functWidth));
-      return mux<Logic>(
-        sel(0),
-        old + src, // add
-        mux<Logic>(
-          sel(1),
-          src, // swap
-          mux<Logic>(
-            sel(2),
-            old ^ src, // xor
-            mux<Logic>(
-              sel(3),
-              old & src, // and
-              mux<Logic>(
-                sel(4),
-                old | src, // or
-                mux<Logic>(
-                  sel(5),
-                  mux<Logic>(bmSignedLt(old, src, bits), old, src), // min
-                  mux<Logic>(
-                    sel(6),
-                    mux<Logic>(bmSignedLt(old, src, bits), src, old), // max
-                    mux<Logic>(
-                      sel(7),
-                      mux<Logic>(old.lt(src), old, src), // minu
-                      mux<Logic>(
-                        sel(8),
-                        mux<Logic>(old.lt(src), src, old), // maxu
-                        src, // cas fallthrough (static path only)
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+      final signedOrder = sel(5) | sel(6);
+      final unsignedOrder = sel(7) | sel(8);
+      final less = mux<Logic>(
+        signedOrder,
+        bmSignedLt(old, src, bits),
+        old.lt(src),
       );
+      final chooseOld = less ^ (sel(6) | sel(8));
+      final ordered = mux<Logic>(chooseOld, old, src);
+      // Each operation has a distinct code, so select the results in parallel.
+      final results = [
+        (sel(0), old + src),
+        (sel(2), old ^ src),
+        (sel(3), old & src),
+        (sel(4), old | src),
+        (signedOrder | unsignedOrder, ordered),
+      ];
+      final selected = results.map((entry) => entry.$1).reduce((a, b) => a | b);
+      final zero = Const(0, width: bits);
+      return [
+        mux(~selected, src, zero),
+        for (final (enable, result) in results) mux(enable, result, zero),
+      ].reduce((a, b) => a | b);
     }
 
     // AMO read-modify-write combine, computed ONCE at XLEN instead of a 9-way
@@ -2515,19 +3487,19 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // (filtered only by CSR presence), so no key guards needed.
     var commitDest = mop['LoadReserved']!['dest']! as Logic;
     commitDest = mux<Logic>(
-      funct.eq(Const(StoreConditionalMicroOp.funct, width: funct.width)),
+      functIs(StoreConditionalMicroOp.funct),
       mop['StoreConditional']!['dest']!,
       commitDest,
     );
     commitDest = mux<Logic>(
-      funct.eq(Const(AtomicMemoryMicroOp.funct, width: funct.width)),
+      functIs(AtomicMemoryMicroOp.funct),
       mop['AtomicMemory']!['dest']!,
       commitDest,
     );
     // AMO writes the old memory value, SC writes zero (LR uses the loaded value,
     // handled at its own site since the width/extension differs).
     final scAmoVal = mux<Logic>(
-      funct.eq(Const(AtomicMemoryMicroOp.funct, width: funct.width)),
+      functIs(AtomicMemoryMicroOp.funct),
       amoOld,
       Const(0, width: mxlen.size),
     );
@@ -2556,12 +3528,14 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // the two multi-cycle units.
     Logic? fpResult;
     Logic? fpResultFlags;
+    Logic? fpReady;
     Logic? fpIsArith;
     Logic? fpIsSqrt;
     Logic? fpIsIntCvt;
     if (hasFpu) {
       final fn = mop['FpuOp']!['fpuFunct']!;
-      final dp = mop['FpuOp']!['doublePrecision']!;
+      // Keep the FPU precision fanout off the shared microcode row bit.
+      final dp = _mopFpDoublePrecision ?? mop['FpuOp']!['doublePrecision']!;
       // A core with F but no D has no double-precision unit, so every function
       // keeps its single form alone and the precision mux folds away.
       final hasDp = _fpArithD != null;
@@ -2578,13 +3552,8 @@ class DynamicExecutionUnit extends ExecutionUnit {
       // forms are already computed, so this is one mux, not a second datapath.
       Logic byPrec(Logic? dbl, Logic single) =>
           (hasDp && dbl != null) ? mux<Logic>(dp, dbl, single) : single;
-      Logic byPrecFit(Logic? dbl, Logic single) => (hasDp && dbl != null)
-          ? mux<Logic>(dp, fit(dbl), fit(single))
-          : fit(single);
-
       // Bit-level results at both precisions (compares, sign injection,
-      // min/max, classify). Each is a narrow value, so one precision mux per
-      // result is cheaper than a second function-wide mux for the double side.
+      // min/max, classify).
       final sBits = fpBitOps(_fpOperand(rs1, 32), _fpOperand(rs2, 32), 32);
       final dBits = hasDp ? fpBitOps(rs1, rs2, 64) : null;
 
@@ -2640,11 +3609,12 @@ class DynamicExecutionUnit extends ExecutionUnit {
           );
       // Every integer convert parks on the shared convert unit.
       fpIsIntCvt =
+          _mopFpIntCvt ??
           (isToIntFn |
                   isFn(MicroOpFpuFunct.fcvtSW) |
                   isFn(MicroOpFpuFunct.fcvtDW))
               .named('fpIsIntCvt');
-      fpIsSqrt = isFn(MicroOpFpuFunct.fsqrt).named('fpIsSqrt');
+      fpIsSqrt = _mopFpSqrt ?? isFn(MicroOpFpuFunct.fsqrt).named('fpIsSqrt');
       driveFpSelect(
         fma: isFmaFn,
         negA: (isFn(MicroOpFpuFunct.fnmsub) | isFn(MicroOpFpuFunct.fnmadd))
@@ -2665,7 +3635,11 @@ class DynamicExecutionUnit extends ExecutionUnit {
         // The ROM precision bit names the source width of an fcvt and the
         // operand width of everything else, so its complement is exactly the
         // "read the operand as binary32" select.
-        single: (~dp).named('fpSelSingleSrc'),
+        single:
+            (_mopFpSinglePrecision == null
+                    ? ~dp
+                    : _mopFpSinglePrecision! | ~functIs(FpuMicroOp.funct))
+                .named('fpSelSingleSrc'),
       );
 
       // Function select. The default is the operand itself, which is what fmv
@@ -2673,52 +3647,42 @@ class DynamicExecutionUnit extends ExecutionUnit {
       // functs the ISA never emits (fcvtLS/fcvtSL/fcvtLD/fcvtDL, whose L forms
       // ride on the W functs through rs2) land there too, exactly as they do on
       // the static path.
-      var res = opBase;
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.fclass),
-        byPrec(dBits?.fclass, sBits.fclass).zeroExtend(mxlen.size),
-        res,
-      );
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.fmax),
-        byPrecFit(dBits?.fmax, sBits.fmax),
-        res,
-      );
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.fmin),
-        byPrecFit(dBits?.fmin, sBits.fmin),
-        res,
-      );
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.fsgnjx),
-        byPrecFit(dBits?.fsgnjx, sBits.fsgnjx),
-        res,
-      );
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.fsgnjn),
-        byPrecFit(dBits?.fsgnjn, sBits.fsgnjn),
-        res,
-      );
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.fsgnj),
-        byPrecFit(dBits?.fsgnj, sBits.fsgnj),
-        res,
-      );
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.fle),
-        byPrec(dBits?.le, sBits.le).zeroExtend(mxlen.size),
-        res,
-      );
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.flt),
-        byPrec(dBits?.lt, sBits.lt).zeroExtend(mxlen.size),
-        res,
-      );
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.feq),
-        byPrec(dBits?.eq, sBits.eq).zeroExtend(mxlen.size),
-        res,
-      );
+      final simpleResults = <int, Logic>{
+        MicroOpFpuFunct.fclass: byPrec(dBits?.fclass, sBits.fclass),
+        MicroOpFpuFunct.fle: byPrec(dBits?.le, sBits.le),
+        MicroOpFpuFunct.flt: byPrec(dBits?.lt, sBits.lt),
+        MicroOpFpuFunct.feq: byPrec(dBits?.eq, sBits.eq),
+        MicroOpFpuFunct.fcvtDW: intToFp,
+        MicroOpFpuFunct.fcvtSW: intToFp,
+        MicroOpFpuFunct.fcvtWD: fit(fpToInt),
+        MicroOpFpuFunct.fcvtWS: fit(fpToInt),
+      };
+      final wideResults = [
+        (isFn(MicroOpFpuFunct.fmax), dBits?.fmax, sBits.fmax),
+        (isFn(MicroOpFpuFunct.fmin), dBits?.fmin, sBits.fmin),
+        (isFn(MicroOpFpuFunct.fsgnjx), dBits?.fsgnjx, sBits.fsgnjx),
+        (isFn(MicroOpFpuFunct.fsgnjn), dBits?.fsgnjn, sBits.fsgnjn),
+        (isFn(MicroOpFpuFunct.fsgnj), dBits?.fsgnj, sBits.fsgnj),
+      ];
+      final rows = [
+        for (final entry in simpleResults.entries)
+          (isFn(entry.key), entry.value),
+      ];
+      final recognized = [
+        for (final (select, _) in rows) select,
+        for (final (select, _, _) in wideResults) select,
+      ].swizzle().or();
+      // Decode function and precision together before driving each wide arm.
+      final zero = Const(0, width: mxlen.size);
+      final simpleResult = [
+        for (final (select, result) in rows) mux(select, fit(result), zero),
+        for (final (select, dbl, single) in wideResults) ...[
+          if (dbl != null) mux(select & dp, fit(dbl), zero),
+          mux(dbl == null ? select : select & ~dp, fit(single), zero),
+        ],
+        mux(~recognized, opBase, zero),
+      ].reduce((a, b) => a | b).named('fpSimpleResult');
+      var res = simpleResult;
       // The two shared multi-cycle outputs, selected by function. With D this
       // one f64 value also feeds the single narrowing below, so the result mux
       // is built once instead of once per unit.
@@ -2726,6 +3690,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
       // Every arithmetic function reads the one iterative unit, so the mop
       // parks on it whatever the form.
       fpIsArith =
+          _mopFpArith ??
           (isMulFn |
                   isDivFn |
                   isFmaFn |
@@ -2736,16 +3701,6 @@ class DynamicExecutionUnit extends ExecutionUnit {
       final arithD = hasDp
           ? mux<Logic>(isSqrtRes, _fpSqrtD!, _fpArithD!).named('fpArithSel')
           : null;
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.fcvtDW) | isFn(MicroOpFpuFunct.fcvtSW),
-        intToFp,
-        res,
-      );
-      res = mux<Logic>(
-        isFn(MicroOpFpuFunct.fcvtWD) | isFn(MicroOpFpuFunct.fcvtWS),
-        fit(fpToInt),
-        res,
-      );
       // Every arithmetic form and every precision convert reads the one
       // iterative unit, and fsqrt reads the shared root. Both already round at
       // the destination format, so this is ONE result arm with no precision
@@ -2802,6 +3757,19 @@ class DynamicExecutionUnit extends ExecutionUnit {
           ),
         ),
       );
+
+      // The step commits from these registers in its second cycle. The
+      // operands and the unit results do not change in the step, so the
+      // registers hold the same value the logic gives.
+      fpReady =
+          (~fpIsArith! | _fpArith!.done) &
+          (~fpIsSqrt! | _fsqrt!.done) &
+          (~fpIsIntCvt! | _fpIntCvt!.done);
+      final fpResultQ = Logic(name: 'fpResultQ', width: fpResult.width);
+      final fpFlagsQ = Logic(name: 'fpFlagsQ', width: 5);
+      Sequential(clk, [fpResultQ < fpResult, fpFlagsQ < fpResultFlags]);
+      fpResult = fpResultQ;
+      fpResultFlags = fpFlagsQ;
     }
 
     Conditional writeField(Logic field, Logic value) => Case(
@@ -2841,15 +3809,15 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // multiply reused per cycle) instead of a single-cycle partial-product tree.
     // A mul/mulh* mop holds [_imulStart] while resident (operands stable, mopStep
     // frozen) and reads back the product. mul/mulw/mulh* flavors derive from that
-    // registered product: a slice for low/word/high-unsigned, plus the two
-    // sign-correction subtracts for signed-high. Mirrors idivArm's handshake.
+    // registered product: a slice for low/word and a shared, sign-corrected
+    // high word. Mirrors idivArm's handshake.
     final mulA = aluA;
     final mulB = aluB;
     // mul family present whenever the ISA has M. With useIterativeMul the product
     // comes from _imul; otherwise a single-cycle combinational unsigned product.
     // mulw/mulh* flavors derive identically from the 2w-bit product either way.
     final hasMul = microcode.isa.extensions.any((e) => e.name == 'M');
-    Logic? mulLowR, mulwR, mulhSSR, mulhSUR, mulhUUR;
+    Logic? mulLowR, mulwR, mulHighR;
     if (hasMul) {
       final w = mxlen.size;
       final z = Const(0, width: w);
@@ -2860,12 +3828,17 @@ class DynamicExecutionUnit extends ExecutionUnit {
                 mulB.zeroExtend(w * 2)); // single-cycle unsigned product
       mulLowR = prod.slice(w - 1, 0);
       mulwR = mulLowR.slice(31, 0).signExtend(w);
-      mulhUUR = prod.slice(w * 2 - 1, w);
-      // Signed-high corrections: MULHSU treats a as signed, b as unsigned; if a
-      // is negative subtract b from the high word. MULH treats both signed; the
-      // extra correction for b negative subtracts a.
-      mulhSUR = mulhUUR - mux<Logic>(mulA[w - 1], mulB, z);
-      mulhSSR = mulhSUR - mux<Logic>(mulB[w - 1], mulA, z);
+      final high = prod.slice(w * 2 - 1, w);
+      final signedBoth = aluFunctIs(MicroOpAluFunct.mulh);
+      final signedA = signedBoth | aluFunctIs(MicroOpAluFunct.mulhsu);
+      final correctionA = mux(signedA & mulA[w - 1], mulB, z);
+      final correctionB = mux(signedBoth & mulB[w - 1], mulA, z);
+      // high - a - b = ~(~high + a + b) modulo XLEN. Compress the
+      // three terms in parallel so only the final sum propagates a carry.
+      final highXorA = ~high ^ correctionA;
+      final sum = highXorA ^ correctionB;
+      final carry = (~high & correctionA) | (highXorA & correctionB);
+      mulHighR = (~(sum + (carry << 1))).named('mulHighResult');
     }
 
     // One mul-family arm: route to the shared IterativeMultiplier exactly like
@@ -2877,13 +3850,13 @@ class DynamicExecutionUnit extends ExecutionUnit {
         // No M extension: unreachable stub (the Case is fully elaborated).
         return [
           alu < Const(0, width: mxlen.size),
-          mopStep < mopStep + 1,
+          _stepNext(mopStep),
           microcodeRead.en < 0,
         ];
       }
       if (_imul == null) {
         // Single-cycle mul: result is combinational, commit and advance now.
-        return [alu < result!, mopStep < mopStep + 1, microcodeRead.en < 0];
+        return [alu < result!, _stepNext(mopStep), microcodeRead.en < 0];
       }
       return [
         _imulStart! < 1,
@@ -2894,7 +3867,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
           then: [
             alu < result!,
             _imulStart! < 0,
-            mopStep < mopStep + 1,
+            _stepNext(mopStep),
             microcodeRead.en < 0,
           ],
         ),
@@ -2908,9 +3881,13 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // has no M extension the divider is absent and these arms are unreachable
     // stubs (still elaborated as part of the full funct Case).
     Logic? sharedDividend, sharedDivisor, sharedDivResult, sharedDivZero;
+    Logic? sharedDividendNeg, sharedDivisorNeg;
+    Logic? divResultReady;
     if (_idiv != null) {
-      final aluFunct = mop['Alu']!['alu']!;
-      Logic isFn(int f) => aluFunct.eq(Const(f, width: aluFunct.width));
+      // Reuse the row-boundary decode for operand and result correction too.
+      // Keeping a second raw-row decode here extends the opcode path through
+      // the magnitude mux, sign correction carry chain, and final word mux.
+      Logic isFn(int f) => aluFunctIs(f);
       final isWord =
           isFn(MicroOpAluFunct.divw) |
           isFn(MicroOpAluFunct.divuw) |
@@ -2942,23 +3919,56 @@ class DynamicExecutionUnit extends ExecutionUnit {
       );
       final aOp = mux<Logic>(isWord, aWord, mulA);
       final bOp = mux<Logic>(isWord, bWord, mulB);
-      final aMag = mux<Logic>(isSigned, bmAbs(aOp, mxlen.size), aOp);
-      final bMag = mux<Logic>(isSigned, bmAbs(bOp, mxlen.size), bOp);
-      sharedDividend = aMag;
       sharedDivZero = bOp.eq(0);
-      sharedDivisor = mux<Logic>(bMag.eq(0), Const(1, width: mxlen.size), bMag);
-      final magnitudeResult = mux<Logic>(
+      if (usePrefixNegate) {
+        // The divider input takes the magnitude and the zero divisor fixup.
+        sharedDividend = aOp;
+        sharedDivisor = bOp;
+        sharedDividendNeg = isSigned & aOp[mxlen.size - 1];
+        sharedDivisorNeg = isSigned & bOp[mxlen.size - 1];
+      } else {
+        final bMag = mux<Logic>(isSigned, bmAbs(bOp, mxlen.size), bOp);
+        sharedDividend = mux<Logic>(isSigned, bmAbs(aOp, mxlen.size), aOp);
+        sharedDivisor = mux<Logic>(
+          bMag.eq(0),
+          Const(1, width: mxlen.size),
+          bMag,
+        );
+      }
+      var magnitudeResult = mux<Logic>(
         isRem,
         _idiv!.remainder,
         _idiv!.quotient,
       );
-      final negateResult = mux<Logic>(
-        isRem,
-        aOp[mxlen.size - 1],
-        aOp[mxlen.size - 1] ^ bOp[mxlen.size - 1],
-      );
+      var negateResult =
+          isSigned &
+          mux<Logic>(
+            isRem,
+            aOp[mxlen.size - 1],
+            aOp[mxlen.size - 1] ^ bOp[mxlen.size - 1],
+          );
+      if (usePrefixNegate) {
+        final magnitude = Logic(name: 'divMagnitude', width: mxlen.size);
+        final negate = Logic(name: 'divNegate');
+        final ready = Logic(name: 'divResultReady');
+        final capture = _idiv!.done & _idivStart! & ~ready;
+        // Keep the quotient/remainder selection ahead of the sign-correction
+        // reduction. The resident micro-op holds the word and zero fixups.
+        Sequential(clk, reset: input('reset'), [ready < capture]);
+        Sequential(clk, [
+          If(
+            capture,
+            then: [magnitude < magnitudeResult, negate < negateResult],
+          ),
+        ]);
+        magnitudeResult = magnitude;
+        negateResult = negate;
+        divResultReady = ready;
+      }
+      // With usePrefixNegate the magnitude is a register, so a carry chain
+      // negate is shorter than the prefix negate.
       final signedResult = mux<Logic>(
-        isSigned & negateResult,
+        negateResult,
         ~magnitudeResult + Const(1, width: mxlen.size),
         magnitudeResult,
       );
@@ -2981,7 +3991,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
       if (_idiv == null) {
         return [
           alu < Const(0, width: mxlen.size),
-          mopStep < mopStep + 1,
+          _stepNext(mopStep),
           microcodeRead.en < 0,
         ];
       }
@@ -2990,12 +4000,16 @@ class DynamicExecutionUnit extends ExecutionUnit {
         _idivDividend! < sharedDividend!,
         _idivDivisor! < sharedDivisor!,
         _idivZero! < sharedDivZero!,
+        if (sharedDividendNeg != null) ...[
+          _idivDividendNeg! < sharedDividendNeg,
+          _idivDivisorNeg! < sharedDivisorNeg!,
+        ],
         If(
-          _idiv!.done,
+          divResultReady ?? _idiv!.done,
           then: [
             alu < sharedDivResult!,
             _idivStart! < 0,
-            mopStep < mopStep + 1,
+            _stepNext(mopStep),
             microcodeRead.en < 0,
           ],
         ),
@@ -3015,12 +4029,14 @@ class DynamicExecutionUnit extends ExecutionUnit {
       for (final entry in microcode.execLookup.entries) {
         final ops = entry.value.microcode;
         if (ops.isEmpty || !plain(ops[0], RiscVMicroOpField.rs1)) continue;
-        final hit = instrIndex.eq(Const(entry.key, width: instrIndex.width));
+        final hit = _factIndex.eq(Const(entry.key, width: instrIndex.width));
         startsRs1 |= hit;
         if (ops.length > 1 && plain(ops[1], RiscVMicroOpField.rs2)) {
           thenRs2 |= hit;
         }
       }
+      startsRs1 = _fact(startsRs1);
+      thenRs2 = _fact(thenRs2);
     }
     Logic usesPort(Logic index) =>
         ~index.eq(Const(Register.x0.value, width: 5)) &
@@ -3030,7 +4046,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     final rowIsRead =
         microcodeRead.done &
         microcodeRead.valid &
-        funct.eq(Const(ReadRegisterMicroOp.funct, width: funct.width));
+        functIs(ReadRegisterMicroOp.funct);
     // The source of a register read holds a field code. The second port also
     // serves field code 3, as before.
     final readSrcField = mop['ReadRegister']!['source']!;
@@ -3057,11 +4073,13 @@ class DynamicExecutionUnit extends ExecutionUnit {
               alu < 0,
               fence < 0,
               dataFence < 0,
+              xlateFence < 0,
               rs1 < fields['rs1']!.zeroExtend(mxlen.size),
               rs2 < fields['rs2']!.zeroExtend(mxlen.size),
               rd < fields['rd']!.zeroExtend(mxlen.size),
               imm < fields['imm']!.zeroExtend(mxlen.size),
-              mopStep < 1,
+              // From step 0, step 1 is the next step.
+              _stepRow(mopStep < 1, _rowNext),
               microcodeRead.en < 0,
               if (earlyRead) ...[
                 rs1Read.en < startsRs1 & usesPort(rs1Index),
@@ -3081,26 +4099,22 @@ class DynamicExecutionUnit extends ExecutionUnit {
           If(
             earlyRead ? (microcodeRead.done & microcodeRead.valid) : Const(1),
             then: [
-              Case(
-                funct,
+              functCase(
                 [
-                  CaseItem(
-                    Const(ReadRegisterMicroOp.funct, width: funct.width),
-                    [
-                      If(
-                        rs1Read.done & rs1Read.valid,
-                        then: [
-                          writeField(
-                            mop['ReadRegister']!['source']!,
-                            rs1Read.data,
-                          ),
-                          mopStep < mopStep + 1,
-                          microcodeRead.en < 0,
-                          rs1Read.en < 0,
-                        ],
-                      ),
-                    ],
-                  ),
+                  CaseItem(functIs(ReadRegisterMicroOp.funct), [
+                    If(
+                      rs1Read.done & rs1Read.valid,
+                      then: [
+                        writeField(
+                          mop['ReadRegister']!['source']!,
+                          rs1Read.data,
+                        ),
+                        _stepNext(mopStep),
+                        microcodeRead.en < 0,
+                        rs1Read.en < 0,
+                      ],
+                    ),
+                  ]),
                 ],
                 // No step but a register read uses this port.
                 defaultItem: [if (earlyRead) rs1Read.en < 0],
@@ -3110,13 +4124,13 @@ class DynamicExecutionUnit extends ExecutionUnit {
         ]),
         // An early read of rs2 waits here while the step reads rs1.
         Iff(rs2Read.en & (earlyRead ? (rowIsRead & readIsRs2) : Const(1)), [
-          Case(funct, [
-            CaseItem(Const(ReadRegisterMicroOp.funct, width: funct.width), [
+          functCase([
+            CaseItem(functIs(ReadRegisterMicroOp.funct), [
               If(
                 rs2Read.done & rs2Read.valid,
                 then: [
                   writeField(mop['ReadRegister']!['source']!, rs2Read.data),
-                  mopStep < mopStep + 1,
+                  _stepNext(mopStep),
                   microcodeRead.en < 0,
                   rs2Read.en < 0,
                 ],
@@ -3127,7 +4141,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
         Iff(earlyRead ? (rdWrite.en & ~_wrNoWait) : rdWrite.en, [
           If(
             rdWrite.done & rdWrite.valid,
-            then: [mopStep < mopStep + 1, microcodeRead.en < 0, rdWrite.en < 0],
+            then: [_stepNext(mopStep), microcodeRead.en < 0, rdWrite.en < 0],
           ),
         ]),
         // Floating-point completion. The FP register file is a latency-0 flop
@@ -3135,8 +4149,8 @@ class DynamicExecutionUnit extends ExecutionUnit {
         // which is the same handshake the integer ports use.
         if (fprs1Read != null)
           Iff(fprs1Read!.en, [
-            Case(funct, [
-              CaseItem(Const(ReadRegisterMicroOp.funct, width: funct.width), [
+            functCase([
+              CaseItem(functIs(ReadRegisterMicroOp.funct), [
                 If(
                   fprs1Read!.done & fprs1Read!.valid,
                   then: [
@@ -3144,7 +4158,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       mop['ReadRegister']!['source']!,
                       fprs1Read!.data.getRange(0, mxlen.size),
                     ),
-                    mopStep < mopStep + 1,
+                    _stepNext(mopStep),
                     microcodeRead.en < 0,
                     fprs1Read!.en < 0,
                   ],
@@ -3154,8 +4168,8 @@ class DynamicExecutionUnit extends ExecutionUnit {
           ]),
         if (fprs2Read != null)
           Iff(fprs2Read!.en, [
-            Case(funct, [
-              CaseItem(Const(ReadRegisterMicroOp.funct, width: funct.width), [
+            functCase([
+              CaseItem(functIs(ReadRegisterMicroOp.funct), [
                 If(
                   fprs2Read!.done & fprs2Read!.valid,
                   then: [
@@ -3163,7 +4177,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       mop['ReadRegister']!['source']!,
                       fprs2Read!.data.getRange(0, mxlen.size),
                     ),
-                    mopStep < mopStep + 1,
+                    _stepNext(mopStep),
                     microcodeRead.en < 0,
                     fprs2Read!.en < 0,
                   ],
@@ -3176,17 +4190,17 @@ class DynamicExecutionUnit extends ExecutionUnit {
             If(
               fprdWrite!.done & fprdWrite!.valid,
               then: [
-                mopStep < mopStep + 1,
+                _stepNext(mopStep),
                 microcodeRead.en < 0,
                 fprdWrite!.en < 0,
               ],
             ),
           ]),
-        Iff(memRead.en, [
-          Case(funct, [
-            CaseItem(Const(MemLoadMicroOp.funct, width: funct.width), [
+        Iff((memRead.en & memRead.done).named('memReadComplete'), [
+          functCase([
+            CaseItem(functIs(MemLoadMicroOp.funct), [
               If(
-                memRead.done & memRead.valid,
+                memRead.valid,
                 then: [
                   // Sign/zero-extend the loaded value by size ONCE via a size-
                   // driven data mux, then a SINGLE writeField, instead of a per-
@@ -3201,25 +4215,25 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       mop['MemLoad']!['unsigned']!,
                     ),
                   ),
-                  mopStep < mopStep + 1,
+                  _stepNext(mopStep),
                   microcodeRead.en < 0,
                   memRead.en < 0,
                 ],
               ),
               If(
-                memRead.done & ~memRead.valid,
+                ~memRead.valid,
                 then: [
                   memRead.en < 0,
-                  ...doTrap(Trap.loadPageFault, opBase + imm),
+                  ...doTrap(Trap.loadPageFault, sharedAdd),
                 ],
               ),
             ]),
             // Load-reserved: commit rd = sign-extended loaded value, arm the
             // reservation, then advance (via the rdWrite wrapper, or directly
             // when rd == x0).
-            CaseItem(Const(LoadReservedMicroOp.funct, width: funct.width), [
+            CaseItem(functIs(LoadReservedMicroOp.funct), [
               If(
-                memRead.done & memRead.valid,
+                memRead.valid,
                 then: [
                   reservationValid < 1,
                   reservationAddr < memRead.addr,
@@ -3253,23 +4267,23 @@ class DynamicExecutionUnit extends ExecutionUnit {
                                     .signExtend(mxlen.size),
                             rdWrite.en < 1,
                           ],
-                          orElse: [mopStep < mopStep + 1, microcodeRead.en < 0],
+                          orElse: [_stepNext(mopStep), microcodeRead.en < 0],
                         ),
                       ]),
                   ]),
                 ],
               ),
               If(
-                memRead.done & ~memRead.valid,
+                ~memRead.valid,
                 then: [memRead.en < 0, ...doTrap(Trap.loadPageFault, opBase)],
               ),
             ]),
             // AMO read phase: latch the (sign-extended) old value, compute the
             // new value, and issue the write. rd + advance happen in the
             // memWrite-completion wrapper.
-            CaseItem(Const(AtomicMemoryMicroOp.funct, width: funct.width), [
+            CaseItem(functIs(AtomicMemoryMicroOp.funct), [
               If(
-                memRead.done & memRead.valid,
+                memRead.valid,
                 then: [
                   // Shared combine (amoNewX) + size-driven byte count; no
                   // per-size Case. The mem port writes only amoBytes bytes.
@@ -3283,21 +4297,23 @@ class DynamicExecutionUnit extends ExecutionUnit {
                 ],
               ),
               If(
-                memRead.done & ~memRead.valid,
+                ~memRead.valid,
                 // Both halves belong to the original store/AMO instruction.
                 then: [memRead.en < 0, ...doTrap(Trap.storePageFault, opBase)],
               ),
             ]),
           ]),
         ]),
+        // Hold execution until the outstanding read completes.
+        Iff(memRead.en, []),
         Iff(memWrite.en, [
-          Case(funct, [
-            CaseItem(Const(MemStoreMicroOp.funct, width: funct.width), [
+          functCase([
+            CaseItem(functIs(MemStoreMicroOp.funct), [
               If(
                 memWrite.done & memWrite.valid,
                 then: [
                   memWrite.en < 0,
-                  mopStep < mopStep + 1,
+                  _stepNext(mopStep),
                   microcodeRead.en < 0,
                 ],
               ),
@@ -3305,13 +4321,13 @@ class DynamicExecutionUnit extends ExecutionUnit {
                 memWrite.done & ~memWrite.valid,
                 then: [
                   memWrite.en < 0,
-                  ...doTrap(Trap.storePageFault, opBase + imm),
+                  ...doTrap(Trap.storePageFault, sharedAdd),
                 ],
               ),
             ]),
             // AMO write phase: commit rd = old value, then advance (rdWrite
             // wrapper, or directly when rd == x0).
-            CaseItem(Const(AtomicMemoryMicroOp.funct, width: funct.width), [
+            CaseItem(functIs(AtomicMemoryMicroOp.funct), [
               If(
                 memWrite.done & memWrite.valid,
                 then: [
@@ -3328,7 +4344,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       rdWrite.data < scAmoVal,
                       rdWrite.en < 1,
                     ],
-                    orElse: [mopStep < mopStep + 1, microcodeRead.en < 0],
+                    orElse: [_stepNext(mopStep), microcodeRead.en < 0],
                   ),
                 ],
               ),
@@ -3338,7 +4354,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
               ),
             ]),
             // SC hit: the store succeeded -> rd = 0, then advance.
-            CaseItem(Const(StoreConditionalMicroOp.funct, width: funct.width), [
+            CaseItem(functIs(StoreConditionalMicroOp.funct), [
               If(
                 memWrite.done & memWrite.valid,
                 then: [
@@ -3355,7 +4371,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       rdWrite.data < scAmoVal,
                       rdWrite.en < 1,
                     ],
-                    orElse: [mopStep < mopStep + 1, microcodeRead.en < 0],
+                    orElse: [_stepNext(mopStep), microcodeRead.en < 0],
                   ),
                 ],
               ),
@@ -3372,7 +4388,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
               csrRead.done & csrRead.valid,
               then: [
                 writeField(mop['ReadCsr']!['source']!, csrRead.data),
-                mopStep < mopStep + 1,
+                _stepNext(mopStep),
                 microcodeRead.en < 0,
                 csrRead.en < 0,
               ],
@@ -3383,11 +4399,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
           Iff(csrWrite.en, [
             If(
               csrWrite.done & csrWrite.valid,
-              then: [
-                mopStep < mopStep + 1,
-                microcodeRead.en < 0,
-                csrWrite.en < 0,
-              ],
+              then: [_stepNext(mopStep), microcodeRead.en < 0, csrWrite.en < 0],
             ),
             // csrrs/csrrc rs1=x0 (csrr*i uimm=0) reading a read-only CSR: the
             // write is illegal (valid=0) but the spec says these forms do not
@@ -3399,11 +4411,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                   ~csrWrite.valid &
                   fields['funct3']![1] &
                   fields['rs1']!.eq(Const(0, width: fields['rs1']!.width)),
-              then: [
-                mopStep < mopStep + 1,
-                microcodeRead.en < 0,
-                csrWrite.en < 0,
-              ],
+              then: [_stepNext(mopStep), microcodeRead.en < 0, csrWrite.en < 0],
             ),
             If(
               csrWrite.done &
@@ -3419,10 +4427,9 @@ class DynamicExecutionUnit extends ExecutionUnit {
           If(
             microcodeRead.done & microcodeRead.valid,
             then: [
-              Case(
-                funct,
+              functCase(
                 [
-                  CaseItem(Const(ReadRegisterMicroOp.funct, width: funct.width), [
+                  CaseItem(functIs(ReadRegisterMicroOp.funct), [
                     If.block([
                       // An FP operand skips the x0 and x2 special cases: f0
                       // is normal storage, and there is no floating-point
@@ -3436,7 +4443,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                                     mop['ReadRegister']!['offset']!)
                                 .slice(4, 0)
                                 .eq(Const(Register.x0.value, width: 5)),
-                        [mopStep < mopStep + 1, microcodeRead.en < 0],
+                        [_stepNext(mopStep), microcodeRead.en < 0],
                       ),
                       Iff(
                         ~mop['ReadRegister']!['fp']! &
@@ -3451,7 +4458,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                             mop['ReadRegister']!['source']!,
                             currentSp,
                           ),
-                          mopStep < mopStep + 1,
+                          _stepNext(mopStep),
                           microcodeRead.en < 0,
                         ],
                       ),
@@ -3539,7 +4546,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       ]),
                     ]),
                   ]),
-                  CaseItem(Const(WriteRegisterMicroOp.funct, width: funct.width), [
+                  CaseItem(functIs(WriteRegisterMicroOp.funct), [
                     If(
                       // An FP destination skips the x0 and x2 special cases: f0
                       // is normal storage, and there is no floating-point stack
@@ -3552,7 +4559,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                               ).zeroExtend(mxlen.size))
                               .slice(4, 0)
                               .eq(Const(Register.x0.value, width: 5)),
-                      then: [mopStep < mopStep + 1, microcodeRead.en < 0],
+                      then: [_stepNext(mopStep), microcodeRead.en < 0],
                       orElse: [
                         // Mirror x2 (sp) writes to the fast-path nextSp, but x2
                         // is a real GPR too: it must ALSO take the normal
@@ -3567,11 +4574,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                                   ).zeroExtend(mxlen.size))
                                   .slice(4, 0)
                                   .eq(Const(Register.x2.value, width: 5)),
-                          then: [
-                            nextSp <
-                                (sharedSourceVal +
-                                    mop['WriteRegister']!['valueOffset']!),
-                          ],
+                          then: [nextSp < (sharedAdd)],
                         ),
                         if (fprdWrite != null)
                           If(
@@ -3592,12 +4595,10 @@ class DynamicExecutionUnit extends ExecutionUnit {
                                     mop['WriteRegister']!['field']!,
                                     register: false,
                                   ).zeroExtend(mxlen.size)).slice(4, 0),
-                              rdWrite.data <
-                                  (sharedSourceVal +
-                                      mop['WriteRegister']!['valueOffset']!),
+                              rdWrite.data < (sharedAdd),
                               if (earlyRead) ...[
                                 _wrNoWait < 1,
-                                mopStep < mopStep + 1,
+                                _stepNext(mopStep),
                                 microcodeRead.en < 0,
                               ],
                             ],
@@ -3609,150 +4610,75 @@ class DynamicExecutionUnit extends ExecutionUnit {
                                 mop['WriteRegister']!['field']!,
                                 register: false,
                               ).zeroExtend(mxlen.size)).slice(4, 0),
-                          rdWrite.data <
-                              (sharedSourceVal +
-                                  mop['WriteRegister']!['valueOffset']!),
+                          rdWrite.data < (sharedAdd),
                           if (earlyRead) ...[
                             _wrNoWait < 1,
-                            mopStep < mopStep + 1,
+                            _stepNext(mopStep),
                             microcodeRead.en < 0,
                           ],
                         ],
                       ],
                     ),
                   ]),
-                  CaseItem(Const(AluMicroOp.funct, width: funct.width), [
+                  CaseItem(functIs(AluMicroOp.funct), [
                     Case(
-                      mop['Alu']!['alu']!,
+                      Const(1),
                       [
                         CaseItem(
-                          Const(
-                            MicroOpAluFunct.mul,
-                            width: MicroOpAluFunct.width,
-                          ),
+                          aluFunctIs(MicroOpAluFunct.mul),
                           imulArm(mulLowR),
                         ),
                         CaseItem(
-                          Const(
-                            MicroOpAluFunct.mulw,
-                            width: MicroOpAluFunct.width,
-                          ),
+                          aluFunctIs(MicroOpAluFunct.mulw),
                           imulArm(mulwR),
                         ),
                         CaseItem(
-                          Const(
-                            MicroOpAluFunct.mulh,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          imulArm(mulhSSR),
+                          aluFunctIs(MicroOpAluFunct.mulh) |
+                              aluFunctIs(MicroOpAluFunct.mulhsu) |
+                              aluFunctIs(MicroOpAluFunct.mulhu),
+                          imulArm(mulHighR),
                         ),
-                        CaseItem(
-                          Const(
-                            MicroOpAluFunct.mulhsu,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          imulArm(mulhSUR),
-                        ),
-                        CaseItem(
-                          Const(
-                            MicroOpAluFunct.mulhu,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          imulArm(mulhUUR),
-                        ),
-                        CaseItem(
-                          Const(
-                            MicroOpAluFunct.div,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          idivArm(),
-                        ),
-                        CaseItem(
-                          Const(
-                            MicroOpAluFunct.divu,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          idivArm(),
-                        ),
-                        CaseItem(
-                          Const(
-                            MicroOpAluFunct.divuw,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          idivArm(),
-                        ),
-                        CaseItem(
-                          Const(
-                            MicroOpAluFunct.divw,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          idivArm(),
-                        ),
-                        CaseItem(
-                          Const(
-                            MicroOpAluFunct.rem,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          idivArm(),
-                        ),
-                        CaseItem(
-                          Const(
-                            MicroOpAluFunct.remu,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          idivArm(),
-                        ),
-                        CaseItem(
-                          Const(
-                            MicroOpAluFunct.remuw,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          idivArm(),
-                        ),
-                        CaseItem(
-                          Const(
-                            MicroOpAluFunct.remw,
-                            width: MicroOpAluFunct.width,
-                          ),
-                          idivArm(),
-                        ),
+                        CaseItem(aluFunctIs(MicroOpAluFunct.div), idivArm()),
+                        CaseItem(aluFunctIs(MicroOpAluFunct.divu), idivArm()),
+                        CaseItem(aluFunctIs(MicroOpAluFunct.divuw), idivArm()),
+                        CaseItem(aluFunctIs(MicroOpAluFunct.divw), idivArm()),
+                        CaseItem(aluFunctIs(MicroOpAluFunct.rem), idivArm()),
+                        CaseItem(aluFunctIs(MicroOpAluFunct.remu), idivArm()),
+                        CaseItem(aluFunctIs(MicroOpAluFunct.remuw), idivArm()),
+                        CaseItem(aluFunctIs(MicroOpAluFunct.remw), idivArm()),
                       ],
+                      conditionalType: ConditionalType.unique,
                       defaultItem: [
                         // All single-cycle ALU functs (add/sub/logic/shift/
                         // compare/word/zicond) route to the shared MicrocodeAlu;
                         // only the multi-cycle mul (_imul) and div/rem
                         // (IterativeDivider) arms above are explicit.
                         alu < microcodeAlu,
-                        mopStep < mopStep + 1,
+                        _stepNext(mopStep),
                         microcodeRead.en < 0,
                       ],
                     ),
                   ]),
-                  CaseItem(Const(UpdatePCMicroOp.funct, width: funct.width), [
+                  CaseItem(functIs(UpdatePCMicroOp.funct), [
                     nextPc <
-                        (mux<Logic>(
-                                  mop['UpdatePC']!['absolute']!,
-                                  Const(0, width: mxlen.size),
-                                  currentPc,
-                                ) +
-                                mux<Logic>(
-                                  mop['UpdatePC']!['hasField']!,
-                                  sharedFieldVal!,
-                                  mux<Logic>(
-                                    mop['UpdatePC']!['hasSource']!,
-                                    sharedSourceVal,
-                                    mop['UpdatePC']!['offset']!,
-                                  ),
-                                )) &
+                        pcTarget &
                             ~mux<Logic>(
-                              mop['UpdatePC']!['align']!,
+                              pcAlign,
                               Const(1, width: mxlen.size),
                               Const(0, width: mxlen.size),
                             ),
-                    mopStep < mopStep + 1,
+                    // Retire with the final PC update.
+                    if (earlyRead)
+                      If(
+                        mopStep.eq(mopCount),
+                        then: [done < 1, valid < 1],
+                        orElse: [_stepNext(mopStep)],
+                      )
+                    else
+                      _stepNext(mopStep),
                     microcodeRead.en < 0,
                   ]),
-                  CaseItem(Const(MemLoadMicroOp.funct, width: funct.width), [
+                  CaseItem(functIs(MemLoadMicroOp.funct), [
                     Case(mop['MemLoad']!['size']!, [
                       for (final size in MicroOpMemSize.values.where(
                         (s) => s.bytes <= mxlen.width,
@@ -3761,50 +4687,53 @@ class DynamicExecutionUnit extends ExecutionUnit {
                           Const(size.value, width: MicroOpMemSize.width),
                           [
                             If(
-                              ((opBase + imm) &
+                              (loadAlignAddress &
                                           Const(
                                             size.bytes - 1,
-                                            width: mxlen.size,
+                                            width: storeAlignWidth,
                                           ))
                                       .neq(0) &
                                   ~_misalignedLoadAllowed,
-                              then: doTrap(Trap.misalignedLoad, opBase + imm),
+                              then: doTrap(Trap.misalignedLoad, sharedAdd),
                               orElse: [
                                 if (enableMisalignedLoads)
                                   misalignedLoad <
-                                      ((opBase + imm) &
+                                      (loadAlignAddress &
                                               Const(
                                                 size.bytes - 1,
-                                                width: mxlen.size,
+                                                width: storeAlignWidth,
                                               ))
                                           .neq(0),
                                 if (enableMisalignedLoads || exactMemoryReads)
                                   loadSize <
                                       Const(size.bytes.bitLength - 1, width: 3),
                                 memRead.en < 1,
-                                memRead.addr < (opBase + imm),
+                                memRead.addr < (sharedAdd),
                               ],
                             ),
                           ],
                         ),
                     ]),
                   ]),
-                  CaseItem(Const(MemStoreMicroOp.funct, width: funct.width), [
+                  CaseItem(functIs(MemStoreMicroOp.funct), [
                     Case(mop['MemStore']!['size']!, [
                       for (final size in MicroOpMemSize.values.where(
                         (s) => s.bytes <= mxlen.width,
                       ))
                         CaseItem(Const(size.value, width: MicroOpMemSize.width), [
                           If(
-                            ((opBase + imm) &
-                                    Const(size.bytes - 1, width: mxlen.size))
+                            (storeAlignAddress &
+                                    Const(
+                                      size.bytes - 1,
+                                      width: storeAlignWidth,
+                                    ))
                                 .neq(0),
-                            then: doTrap(Trap.misalignedStore, opBase + imm),
+                            then: doTrap(Trap.misalignedStore, sharedAdd),
                             orElse: [
                               // Any store from this hart ends an LR/SC sequence.
                               reservationValid < 0,
                               memWrite.en < 1,
-                              memWrite.addr < (opBase + imm),
+                              memWrite.addr < (sharedAdd),
                               memWrite.data <
                                   [
                                     (Const(1, width: 7) <<
@@ -3818,155 +4747,140 @@ class DynamicExecutionUnit extends ExecutionUnit {
                   ]),
                   // Load-reserved: issue the read (the memRead-completion wrapper
                   // writes rd, sets the reservation, and advances).
-                  CaseItem(
-                    Const(LoadReservedMicroOp.funct, width: funct.width),
-                    [
-                      Case(mop['LoadReserved']!['size']!, [
-                        for (final size in MicroOpMemSize.values.where(
-                          atomicSize,
-                        ))
-                          CaseItem(
-                            Const(size.value, width: MicroOpMemSize.width),
-                            [
-                              If(
-                                (opBase &
-                                        Const(
-                                          size.bytes - 1,
-                                          width: mxlen.size,
-                                        ))
-                                    .neq(0),
-                                then: doTrap(Trap.misalignedLoad, opBase),
-                                orElse: [
-                                  if (exactMemoryReads)
-                                    loadSize <
-                                        Const(
-                                          size.bytes.bitLength - 1,
-                                          width: 3,
-                                        ),
-                                  memRead.en < 1,
-                                  memRead.addr < opBase,
-                                ],
-                              ),
-                            ],
-                          ),
-                      ]),
-                    ],
-                  ),
+                  CaseItem(functIs(LoadReservedMicroOp.funct), [
+                    Case(mop['LoadReserved']!['size']!, [
+                      for (final size in MicroOpMemSize.values.where(
+                        atomicSize,
+                      ))
+                        CaseItem(
+                          Const(size.value, width: MicroOpMemSize.width),
+                          [
+                            If(
+                              (opBase &
+                                      Const(size.bytes - 1, width: mxlen.size))
+                                  .neq(0),
+                              then: doTrap(Trap.misalignedLoad, opBase),
+                              orElse: [
+                                if (exactMemoryReads)
+                                  loadSize <
+                                      Const(size.bytes.bitLength - 1, width: 3),
+                                memRead.en < 1,
+                                memRead.addr < opBase,
+                              ],
+                            ),
+                          ],
+                        ),
+                    ]),
+                  ]),
                   // Store-conditional: on a reservation HIT, issue the write (the
                   // memWrite-completion wrapper writes rd=0 and advances); on a
                   // MISS, write rd=1 and complete here. Always clears the
                   // reservation.
-                  CaseItem(
-                    Const(StoreConditionalMicroOp.funct, width: funct.width),
-                    [
-                      Case(mop['StoreConditional']!['size']!, [
-                        for (final size in MicroOpMemSize.values.where(
-                          atomicSize,
-                        ))
-                          CaseItem(
-                            Const(size.value, width: MicroOpMemSize.width),
-                            [
-                              If(
-                                (opBase &
-                                        Const(
-                                          size.bytes - 1,
-                                          width: mxlen.size,
-                                        ))
-                                    .neq(0),
-                                then: doTrap(Trap.misalignedStore, opBase),
-                                orElse: [
-                                  reservationValid < 0,
-                                  If(
-                                    reservationValid &
-                                        reservationAddr.eq(opBase),
-                                    then: [
-                                      memWrite.en < 1,
-                                      // opBase IS readField(SC base) here (funct
-                                      // selects StoreConditional), so reuse the
-                                      // shared base read instead of two more.
-                                      memWrite.addr < opBase,
-                                      memWrite.data <
-                                          [
-                                            Const(size.bytes, width: 7),
-                                            opStoreSrc,
-                                          ].swizzle(),
-                                    ],
-                                    orElse: [
-                                      // Miss: rd = 1 (fail), complete now.
-                                      If(
-                                        readField(
-                                          mop['StoreConditional']!['dest']!,
-                                          register: false,
-                                        ).slice(4, 0).gt(0),
-                                        then: [
-                                          mirrorSp(
-                                            readField(
-                                              mop['StoreConditional']!['dest']!,
-                                              register: false,
-                                            ).slice(4, 0),
-                                            Const(1, width: mxlen.size),
-                                          ),
-                                          rdWrite.addr <
+                  CaseItem(functIs(StoreConditionalMicroOp.funct), [
+                    If(
+                      ~_scPrepared,
+                      then: [
+                        scAddress < opBase,
+                        scHit < reservationValid & reservationAddr.eq(opBase),
+                        _scPrepared < 1,
+                      ],
+                      orElse: [
+                        Case(mop['StoreConditional']!['size']!, [
+                          for (final size in MicroOpMemSize.values.where(
+                            atomicSize,
+                          ))
+                            CaseItem(
+                              Const(size.value, width: MicroOpMemSize.width),
+                              [
+                                If(
+                                  (scAddress &
+                                          Const(
+                                            size.bytes - 1,
+                                            width: mxlen.size,
+                                          ))
+                                      .neq(0),
+                                  then: doTrap(Trap.misalignedStore, scAddress),
+                                  orElse: [
+                                    reservationValid < 0,
+                                    If(
+                                      scHit,
+                                      then: [
+                                        memWrite.en < 1,
+                                        memWrite.addr < scAddress,
+                                        memWrite.data <
+                                            [
+                                              Const(size.bytes, width: 7),
+                                              opStoreSrc,
+                                            ].swizzle(),
+                                      ],
+                                      orElse: [
+                                        // Miss: rd = 1 (fail), complete now.
+                                        If(
+                                          readField(
+                                            mop['StoreConditional']!['dest']!,
+                                            register: false,
+                                          ).slice(4, 0).gt(0),
+                                          then: [
+                                            mirrorSp(
                                               readField(
                                                 mop['StoreConditional']!['dest']!,
                                                 register: false,
                                               ).slice(4, 0),
-                                          rdWrite.data <
                                               Const(1, width: mxlen.size),
-                                          rdWrite.en < 1,
-                                        ],
-                                        orElse: [
-                                          mopStep < mopStep + 1,
-                                          microcodeRead.en < 0,
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                      ]),
-                    ],
-                  ),
+                                            ),
+                                            rdWrite.addr <
+                                                readField(
+                                                  mop['StoreConditional']!['dest']!,
+                                                  register: false,
+                                                ).slice(4, 0),
+                                            rdWrite.data <
+                                                Const(1, width: mxlen.size),
+                                            rdWrite.en < 1,
+                                          ],
+                                          orElse: [
+                                            _stepNext(mopStep),
+                                            microcodeRead.en < 0,
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                        ]),
+                      ],
+                    ),
+                  ]),
                   // AMO: issue the read; the memRead-completion wrapper latches
                   // the old value, computes the new value and issues the write,
                   // and the memWrite-completion wrapper writes rd and advances.
-                  CaseItem(
-                    Const(AtomicMemoryMicroOp.funct, width: funct.width),
-                    [
-                      Case(mop['AtomicMemory']!['size']!, [
-                        for (final size in MicroOpMemSize.values.where(
-                          atomicSize,
-                        ))
-                          CaseItem(
-                            Const(size.value, width: MicroOpMemSize.width),
-                            [
-                              If(
-                                (opBase &
-                                        Const(
-                                          size.bytes - 1,
-                                          width: mxlen.size,
-                                        ))
-                                    .neq(0),
-                                then: doTrap(Trap.misalignedStore, opBase),
-                                orElse: [
-                                  if (exactMemoryReads)
-                                    loadSize <
-                                        Const(
-                                          size.bytes.bitLength - 1,
-                                          width: 3,
-                                        ),
-                                  memRead.en < 1,
-                                  memRead.addr < opBase,
-                                ],
-                              ),
-                            ],
-                          ),
-                      ]),
-                    ],
-                  ),
-                  CaseItem(Const(TrapMicroOp.funct, width: funct.width), [
+                  CaseItem(functIs(AtomicMemoryMicroOp.funct), [
+                    Case(mop['AtomicMemory']!['size']!, [
+                      for (final size in MicroOpMemSize.values.where(
+                        atomicSize,
+                      ))
+                        CaseItem(
+                          Const(size.value, width: MicroOpMemSize.width),
+                          [
+                            If(
+                              (opBase &
+                                      Const(size.bytes - 1, width: mxlen.size))
+                                  .neq(0),
+                              then: doTrap(Trap.misalignedStore, opBase),
+                              orElse: [
+                                if (exactMemoryReads)
+                                  loadSize <
+                                      Const(size.bytes.bitLength - 1, width: 3),
+                                memRead.en < 1,
+                                memRead.addr < opBase,
+                              ],
+                            ),
+                          ],
+                        ),
+                    ]),
+                  ]),
+                  CaseItem(functIs(TrapMicroOp.funct), [
                     // The micro-op's own modeCause bit drives the switch: when
                     // set (ecall), rawTrap re-encodes the cause by privilege.
                     // No RTL heuristic on the cause value.
@@ -3978,7 +4892,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       mop['Trap']!['modeCause']!,
                     ),
                   ]),
-                  CaseItem(Const(BranchIfMicroOp.funct, width: funct.width), [
+                  CaseItem(functIs(BranchIfMicroOp.funct), [
                     // Compare the latched rs1/rs2 values DIRECTLY (the branch
                     // microcode reads both before this step). Testing the sign of
                     // the rs1-rs2 difference can't express unsigned bltu/bgeu and
@@ -3996,48 +4910,93 @@ class DynamicExecutionUnit extends ExecutionUnit {
                         (MicroOpCondition.ltu, rs1.lt(rs2)),
                         (MicroOpCondition.geu, ~rs1.lt(rs2)),
                       ])
-                        CaseItem(
-                          Const(cond.$1, width: MicroOpCondition.width),
-                          [
+                        CaseItem(Const(cond.$1, width: MicroOpCondition.width), [
+                          if (_branchReady != null)
                             If(
-                              cond.$2,
+                              _branchReady!,
                               then: [
-                                nextPc < (currentPc + imm),
-                                done < 1,
-                                valid < 1,
+                                _branchReady! < 0,
+                                If(
+                                  _branchTaken!,
+                                  then: [
+                                    nextPc < pcTarget,
+                                    done < 1,
+                                    valid < 1,
+                                  ],
+                                  orElse: [
+                                    if (branchFallThrough != null)
+                                      If(
+                                        branchFallThrough,
+                                        then: [
+                                          nextPc < pcTarget,
+                                          done < 1,
+                                          valid < 1,
+                                        ],
+                                        orElse: [_stepNext(mopStep)],
+                                      )
+                                    else
+                                      _stepNext(mopStep),
+                                    microcodeRead.en < 0,
+                                  ],
+                                ),
                               ],
                               orElse: [
-                                mopStep < mopStep + 1,
+                                // Keep the row resident while comparison is
+                                // captured. Its registered result controls
+                                // retirement and the next row on the next edge.
+                                _branchTaken! < cond.$2,
+                                if (branchFallThrough != null)
+                                  branchFallThrough < nextRowIsFallThrough!,
+                                _branchReady! < 1,
+                              ],
+                            )
+                          else
+                            If(
+                              cond.$2,
+                              then: [nextPc < pcTarget, done < 1, valid < 1],
+                              orElse: [
+                                _stepNext(mopStep),
                                 microcodeRead.en < 0,
                               ],
                             ),
-                          ],
-                        ),
+                        ]),
                     ]),
                   ]),
-                  CaseItem(
-                    Const(WriteLinkRegisterMicroOp.funct, width: funct.width),
-                    [
-                      Case(mop['WriteLinkRegister']!['link']!, [
-                        for (final link in MicroOpLink.values)
-                          CaseItem(Const(link.value, width: MicroOpLink.width), [
-                            If(
-                              (link.reg != null
-                                      ? Const(link.reg!.value, width: 5)
-                                      : (link.source != null
-                                            ? readSource(
-                                                Const(
-                                                  link.source!.value,
-                                                  width: MicroOpSource.width,
-                                                ),
-                                              ).slice(4, 0)
-                                            : Const(
-                                                Register.x0.value,
-                                                width: 5,
-                                              )))
-                                  .neq(Register.x0.value),
-                              then: [
-                                mirrorSp(
+                  CaseItem(functIs(WriteLinkRegisterMicroOp.funct), [
+                    Case(mop['WriteLinkRegister']!['link']!, [
+                      for (final link in MicroOpLink.values)
+                        CaseItem(Const(link.value, width: MicroOpLink.width), [
+                          If(
+                            (link.reg != null
+                                    ? Const(link.reg!.value, width: 5)
+                                    : (link.source != null
+                                          ? readSource(
+                                              Const(
+                                                link.source!.value,
+                                                width: MicroOpSource.width,
+                                              ),
+                                            ).slice(4, 0)
+                                          : Const(Register.x0.value, width: 5)))
+                                .neq(Register.x0.value),
+                            then: [
+                              mirrorSp(
+                                (link.reg != null
+                                    ? Const(link.reg!.value, width: 5)
+                                    : (link.source != null
+                                          ? readSource(
+                                              Const(
+                                                link.source!.value,
+                                                width: MicroOpSource.width,
+                                              ),
+                                            ).slice(4, 0)
+                                          : Const(
+                                              Register.x0.value,
+                                              width: 5,
+                                            ))),
+                                sharedAdd,
+                              ),
+                              rdWrite.en < 1,
+                              rdWrite.addr <
                                   (link.reg != null
                                       ? Const(link.reg!.value, width: 5)
                                       : (link.source != null
@@ -4051,42 +5010,18 @@ class DynamicExecutionUnit extends ExecutionUnit {
                                                 Register.x0.value,
                                                 width: 5,
                                               ))),
-                                  nextPc +
-                                      mop['WriteLinkRegister']!['pcOffset']!,
-                                ),
-                                rdWrite.en < 1,
-                                rdWrite.addr <
-                                    (link.reg != null
-                                        ? Const(link.reg!.value, width: 5)
-                                        : (link.source != null
-                                              ? readSource(
-                                                  Const(
-                                                    link.source!.value,
-                                                    width: MicroOpSource.width,
-                                                  ),
-                                                ).slice(4, 0)
-                                              : Const(
-                                                  Register.x0.value,
-                                                  width: 5,
-                                                ))),
-                                rdWrite.data <
-                                    (nextPc +
-                                        mop['WriteLinkRegister']!['pcOffset']!),
-                              ],
-                              // rd == x0: a no-link jump (`tail`/`jr`). No write
-                              // issues, so the rdWrite.done handshake that
-                              // advances mopStep never fires; advance directly
-                              // here or the FSM hangs on the jump.
-                              orElse: [
-                                mopStep < mopStep + 1,
-                                microcodeRead.en < 0,
-                              ],
-                            ),
-                          ]),
-                      ]),
-                    ],
-                  ),
-                  CaseItem(Const(FenceMicroOp.funct, width: funct.width), [
+                              rdWrite.data < (sharedAdd),
+                            ],
+                            // rd == x0: a no-link jump (`tail`/`jr`). No write
+                            // issues, so the rdWrite.done handshake that
+                            // advances mopStep never fires; advance directly
+                            // here or the FSM hangs on the jump.
+                            orElse: [_stepNext(mopStep), microcodeRead.en < 0],
+                          ),
+                        ]),
+                    ]),
+                  ]),
+                  CaseItem(functIs(FenceMicroOp.funct), [
                     rs1Read.en < 0,
                     rs2Read.en < 0,
                     if (csrRead != null) csrRead.en < 0,
@@ -4099,188 +5034,152 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       then: [dataFence < 1],
                       orElse: [fence < 1],
                     ),
-                    mopStep < mopStep + 1,
+                    _stepNext(mopStep),
                     microcodeRead.en < 0,
                   ]),
                   if (mop.containsKey('ValidateField'))
-                    CaseItem(
-                      Const(ValidateFieldMicroOp.funct, width: funct.width),
-                      [
-                        Case(mop['ValidateField']!['condition']!, [
-                          CaseItem(
-                            Const(
-                              MicroOpCondition.eq,
-                              width: MicroOpCondition.width,
-                            ),
-                            [
-                              If(
-                                readField(
-                                  mop['ValidateField']!['field']!,
-                                ).eq(mop['ValidateField']!['value']!),
-                                then: [
-                                  mopStep < mopStep + 1,
-                                  microcodeRead.en < 0,
-                                ],
-                                orElse: doTrap(Trap.illegal),
-                              ),
-                            ],
+                    CaseItem(functIs(ValidateFieldMicroOp.funct), [
+                      Case(mop['ValidateField']!['condition']!, [
+                        CaseItem(
+                          Const(
+                            MicroOpCondition.eq,
+                            width: MicroOpCondition.width,
                           ),
-                          CaseItem(
-                            Const(
-                              MicroOpCondition.ne,
-                              width: MicroOpCondition.width,
+                          [
+                            If(
+                              readField(
+                                mop['ValidateField']!['field']!,
+                              ).eq(mop['ValidateField']!['value']!),
+                              then: [_stepNext(mopStep), microcodeRead.en < 0],
+                              orElse: doTrap(Trap.illegal),
                             ),
-                            [
-                              If(
-                                readField(
-                                  mop['ValidateField']!['field']!,
-                                ).neq(mop['ValidateField']!['value']!),
-                                then: [
-                                  mopStep < mopStep + 1,
-                                  microcodeRead.en < 0,
-                                ],
-                                orElse: doTrap(Trap.illegal),
-                              ),
-                            ],
-                          ),
-                          CaseItem(
-                            Const(
-                              MicroOpCondition.lt,
-                              width: MicroOpCondition.width,
-                            ),
-                            [
-                              If(
-                                readField(
-                                  mop['ValidateField']!['field']!,
-                                ).lt(mop['ValidateField']!['value']!),
-                                then: [
-                                  mopStep < mopStep + 1,
-                                  microcodeRead.en < 0,
-                                ],
-                                orElse: doTrap(Trap.illegal),
-                              ),
-                            ],
-                          ),
-                          CaseItem(
-                            Const(
-                              MicroOpCondition.gt,
-                              width: MicroOpCondition.width,
-                            ),
-                            [
-                              If(
-                                readField(
-                                  mop['ValidateField']!['field']!,
-                                ).gt(mop['ValidateField']!['value']!),
-                                then: [
-                                  mopStep < mopStep + 1,
-                                  microcodeRead.en < 0,
-                                ],
-                                orElse: doTrap(Trap.illegal),
-                              ),
-                            ],
-                          ),
-                          CaseItem(
-                            Const(
-                              MicroOpCondition.ge,
-                              width: MicroOpCondition.width,
-                            ),
-                            [
-                              If(
-                                readField(
-                                  mop['ValidateField']!['field']!,
-                                ).gte(mop['ValidateField']!['value']!),
-                                then: [
-                                  mopStep < mopStep + 1,
-                                  microcodeRead.en < 0,
-                                ],
-                                orElse: doTrap(Trap.illegal),
-                              ),
-                            ],
-                          ),
-                          CaseItem(
-                            Const(
-                              MicroOpCondition.le,
-                              width: MicroOpCondition.width,
-                            ),
-                            [
-                              If(
-                                readField(
-                                  mop['ValidateField']!['field']!,
-                                ).lte(mop['ValidateField']!['value']!),
-                                then: [
-                                  mopStep < mopStep + 1,
-                                  microcodeRead.en < 0,
-                                ],
-                                orElse: doTrap(Trap.illegal),
-                              ),
-                            ],
-                          ),
-                        ]),
-                      ],
-                    ),
-                  if (mop.containsKey('ModifyLatch'))
-                    CaseItem(
-                      Const(ModifyLatchMicroOp.funct, width: funct.width),
-                      [
-                        If(
-                          mop['ModifyLatch']!['replace']!,
-                          then: [
-                            writeField(
-                              mop['ModifyLatch']!['field']!,
-                              sharedSourceVal,
-                            ),
-                            mopStep < mopStep + 1,
-                            microcodeRead.en < 0,
-                          ],
-                          orElse: [
-                            clearField(mop['ModifyLatch']!['field']!),
-                            mopStep < mopStep + 1,
-                            microcodeRead.en < 0,
                           ],
                         ),
-                      ],
-                    ),
+                        CaseItem(
+                          Const(
+                            MicroOpCondition.ne,
+                            width: MicroOpCondition.width,
+                          ),
+                          [
+                            If(
+                              readField(
+                                mop['ValidateField']!['field']!,
+                              ).neq(mop['ValidateField']!['value']!),
+                              then: [_stepNext(mopStep), microcodeRead.en < 0],
+                              orElse: doTrap(Trap.illegal),
+                            ),
+                          ],
+                        ),
+                        CaseItem(
+                          Const(
+                            MicroOpCondition.lt,
+                            width: MicroOpCondition.width,
+                          ),
+                          [
+                            If(
+                              readField(
+                                mop['ValidateField']!['field']!,
+                              ).lt(mop['ValidateField']!['value']!),
+                              then: [_stepNext(mopStep), microcodeRead.en < 0],
+                              orElse: doTrap(Trap.illegal),
+                            ),
+                          ],
+                        ),
+                        CaseItem(
+                          Const(
+                            MicroOpCondition.gt,
+                            width: MicroOpCondition.width,
+                          ),
+                          [
+                            If(
+                              readField(
+                                mop['ValidateField']!['field']!,
+                              ).gt(mop['ValidateField']!['value']!),
+                              then: [_stepNext(mopStep), microcodeRead.en < 0],
+                              orElse: doTrap(Trap.illegal),
+                            ),
+                          ],
+                        ),
+                        CaseItem(
+                          Const(
+                            MicroOpCondition.ge,
+                            width: MicroOpCondition.width,
+                          ),
+                          [
+                            If(
+                              readField(
+                                mop['ValidateField']!['field']!,
+                              ).gte(mop['ValidateField']!['value']!),
+                              then: [_stepNext(mopStep), microcodeRead.en < 0],
+                              orElse: doTrap(Trap.illegal),
+                            ),
+                          ],
+                        ),
+                        CaseItem(
+                          Const(
+                            MicroOpCondition.le,
+                            width: MicroOpCondition.width,
+                          ),
+                          [
+                            If(
+                              readField(
+                                mop['ValidateField']!['field']!,
+                              ).lte(mop['ValidateField']!['value']!),
+                              then: [_stepNext(mopStep), microcodeRead.en < 0],
+                              orElse: doTrap(Trap.illegal),
+                            ),
+                          ],
+                        ),
+                      ]),
+                    ]),
+                  if (mop.containsKey('ModifyLatch'))
+                    CaseItem(functIs(ModifyLatchMicroOp.funct), [
+                      If(
+                        mop['ModifyLatch']!['replace']!,
+                        then: [
+                          writeField(
+                            mop['ModifyLatch']!['field']!,
+                            sharedSourceVal,
+                          ),
+                          _stepNext(mopStep),
+                          microcodeRead.en < 0,
+                        ],
+                        orElse: [
+                          clearField(mop['ModifyLatch']!['field']!),
+                          _stepNext(mopStep),
+                          microcodeRead.en < 0,
+                        ],
+                      ),
+                    ]),
                   if (mop.containsKey('SetField'))
-                    CaseItem(Const(SetFieldMicroOp.funct, width: funct.width), [
+                    CaseItem(functIs(SetFieldMicroOp.funct), [
                       writeField(
                         mop['SetField']!['field']!,
                         mop['SetField']!['value']!,
                       ),
-                      mopStep < mopStep + 1,
+                      _stepNext(mopStep),
                       microcodeRead.en < 0,
                     ]),
                   if (functEmitted(InterruptHoldMicroOp.funct))
-                    CaseItem(
-                      Const(InterruptHoldMicroOp.funct, width: funct.width),
-                      [
-                        interruptHold < 1,
-                        mopStep < mopStep + 1,
-                        microcodeRead.en < 0,
-                      ],
-                    ),
+                    CaseItem(functIs(InterruptHoldMicroOp.funct), [
+                      interruptHold < 1,
+                      _stepNext(mopStep),
+                      microcodeRead.en < 0,
+                    ]),
                   if (mop.containsKey('CopyField'))
-                    CaseItem(
-                      Const(CopyFieldMicroOp.funct, width: funct.width),
-                      [
-                        writeField(mop['CopyField']!['dest']!, sharedFieldVal!),
-                        mopStep < mopStep + 1,
-                        microcodeRead.en < 0,
-                      ],
-                    ),
+                    CaseItem(functIs(CopyFieldMicroOp.funct), [
+                      writeField(mop['CopyField']!['dest']!, sharedFieldVal!),
+                      _stepNext(mopStep),
+                      microcodeRead.en < 0,
+                    ]),
                   if (mop.containsKey('MoveToField'))
-                    CaseItem(
-                      Const(SetFieldMicroOpFunct.funct, width: funct.width),
-                      [
-                        writeField(
-                          mop['MoveToField']!['dest']!,
-                          sharedSourceVal,
-                        ),
-                        mopStep < mopStep + 1,
-                        microcodeRead.en < 0,
-                      ],
-                    ),
+                    CaseItem(functIs(SetFieldMicroOpFunct.funct), [
+                      writeField(mop['MoveToField']!['dest']!, sharedSourceVal),
+                      _stepNext(mopStep),
+                      microcodeRead.en < 0,
+                    ]),
                   if (csrRead != null)
-                    CaseItem(Const(ReadCsrMicroOp.funct, width: funct.width), [
+                    CaseItem(functIs(ReadCsrMicroOp.funct), [
                       If(
                         _virtualUserCsrBlocked,
                         then: doTrap(Trap.illegal),
@@ -4288,7 +5187,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       ),
                     ]),
                   if (csrWrite != null)
-                    CaseItem(Const(WriteCsrMicroOp.funct, width: funct.width), [
+                    CaseItem(functIs(WriteCsrMicroOp.funct), [
                       If(
                         _virtualUserCsrBlocked,
                         then: doTrap(Trap.illegal),
@@ -4296,7 +5195,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                           csrWrite.en < ~_csrNoWrite,
                           If(
                             _csrNoWrite,
-                            then: [mopStep < mopStep + 1, microcodeRead.en < 0],
+                            then: [_stepNext(mopStep), microcodeRead.en < 0],
                           ),
                           csrWrite.addr < csrAddr!,
                           csrWrite.data < sharedSourceVal,
@@ -4314,7 +5213,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                                 csrAddr.eq(
                                   Const(_satpCsrAddress, width: csrAddr.width),
                                 ),
-                            then: [fence < 1],
+                            then: [xlateFence < 1],
                           ),
                         ],
                       ),
@@ -4334,63 +5233,70 @@ class DynamicExecutionUnit extends ExecutionUnit {
                   // far smaller than a second copy of the dest demux inside
                   // each branch.
                   if (hasFpu)
-                    CaseItem(Const(FpuMicroOp.funct, width: funct.width), [
+                    CaseItem(functIs(FpuMicroOp.funct), [
+                      // The result goes through a register, so the step takes one
+                      // more cycle and the FP logic stays off the commit path.
+                      If(fpReady!, then: [_fpSettle < 1]),
                       If(
-                        (~fpIsArith! | _fpArith!.done) &
-                            (~fpIsSqrt! | _fsqrt!.done) &
-                            (~fpIsIntCvt! | _fpIntCvt!.done),
+                        fpReady & _fpSettle,
                         then: [
                           writeField(mop['FpuOp']!['dest']!, fpResult!),
                           fpFlags < fpResultFlags!,
+                          _fpSettle < 0,
                         ],
                       ),
                       If(
-                        fpIsSqrt,
+                        fpIsSqrt!,
                         then: [
                           // Park on the shared root until it reports done.
                           _fsqrtStart! < 1,
                           If(
-                            _fsqrt!.done,
+                            _fsqrt!.done & _fpSettle,
                             then: [
                               _fsqrtStart! < 0,
-                              mopStep < mopStep + 1,
+                              _stepNext(mopStep),
                               microcodeRead.en < 0,
                             ],
                           ),
                         ],
                         orElse: [
                           If(
-                            fpIsArith,
+                            fpIsArith!,
                             then: [
                               // Park on the shared add/multiply/divide unit.
                               _fpArithStart! < 1,
                               If(
-                                _fpArith!.done,
+                                _fpArith!.done & _fpSettle,
                                 then: [
                                   _fpArithStart! < 0,
-                                  mopStep < mopStep + 1,
+                                  _stepNext(mopStep),
                                   microcodeRead.en < 0,
                                 ],
                               ),
                             ],
                             orElse: [
                               If(
-                                fpIsIntCvt,
+                                fpIsIntCvt!,
                                 then: [
                                   // Park on the shared integer converter.
                                   _fpIntCvtStart! < 1,
                                   If(
-                                    _fpIntCvt!.done,
+                                    _fpIntCvt!.done & _fpSettle,
                                     then: [
                                       _fpIntCvtStart! < 0,
-                                      mopStep < mopStep + 1,
+                                      _stepNext(mopStep),
                                       microcodeRead.en < 0,
                                     ],
                                   ),
                                 ],
                                 orElse: [
-                                  mopStep < mopStep + 1,
-                                  microcodeRead.en < 0,
+                                  If(
+                                    _fpSettle,
+                                    then: [
+                                      _stepNext(mopStep),
+                                      microcodeRead.en < 0,
+                                    ],
+                                  ),
                                 ],
                               ),
                             ],
@@ -4399,28 +5305,25 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       ),
                     ]),
                   if (functEmitted(TlbFenceMicroOp.funct))
-                    CaseItem(Const(TlbFenceMicroOp.funct, width: funct.width), [
+                    CaseItem(functIs(TlbFenceMicroOp.funct), [
                       // sfence.vma: pulse fence, which the core routes to the MMU
                       // fetch-TLB flush (it also harmlessly over-flushes the icache).
-                      fence < 1,
-                      mopStep < mopStep + 1,
+                      xlateFence < 1,
+                      _stepNext(mopStep),
                       microcodeRead.en < 0,
                     ]),
                   if (functEmitted(TlbInvalidateMicroOp.funct))
-                    CaseItem(
-                      Const(TlbInvalidateMicroOp.funct, width: funct.width),
-                      [
-                        // TODO: once MMU has a TLB
-                        mopStep < mopStep + 1,
-                        microcodeRead.en < 0,
-                      ],
-                    ),
+                    CaseItem(functIs(TlbInvalidateMicroOp.funct), [
+                      // TODO: once MMU has a TLB
+                      _stepNext(mopStep),
+                      microcodeRead.en < 0,
+                    ]),
                   // MRET/SRET. Terminal single-step: signal the return and target
                   // privilege; core.dart restores PC<-{m,s}epc, mode<-{m,s}status.xPP
                   // and pops the status stack. privilegeLevel from the micro-op
                   // (3=M, 1=S). Mirrors the static RiscVReturnOp path. Missing here
                   // once, so mret looped forever (the creek trap-return hang).
-                  CaseItem(Const(ReturnMicroOp.funct, width: funct.width), [
+                  CaseItem(functIs(ReturnMicroOp.funct), [
                     output('isReturn') < 1,
                     output('returnLevel') <
                         mop['Return']!['privilegeLevel']!.zeroExtend(
@@ -4432,11 +5335,11 @@ class DynamicExecutionUnit extends ExecutionUnit {
                   // wfi: treat the wait as a NOP hint and advance to the next
                   // micro-op (its microcode's UpdatePc retires at pc+4). Without
                   // this arm wfi hit the default case and stalled the core.
-                  CaseItem(
-                    Const(WaitForInterruptMicroOp.funct, width: funct.width),
-                    [mopStep < mopStep + 1, microcodeRead.en < 0],
-                  ),
-                  CaseItem(Const(0, width: funct.width), []),
+                  CaseItem(functIs(WaitForInterruptMicroOp.funct), [
+                    _stepNext(mopStep),
+                    microcodeRead.en < 0,
+                  ]),
+                  CaseItem(functIs(0), []),
                 ],
                 defaultItem: [done < 1, valid < 0],
               ),
@@ -4490,6 +5393,12 @@ class StaticExecutionUnit extends ExecutionUnit {
     super.rs1Read,
     super.rs2Read,
     super.rdWrite, {
+    super.fpProductSplit,
+    super.usePrefixNegate,
+    super.localIdleClear,
+    super.arithmeticReset,
+    super.fpArithmeticReset,
+    super.fpSqrtReset,
     super.hasSupervisor = false,
     super.enableMisalignedLoads,
     super.exactMemoryReads,
@@ -4635,10 +5544,10 @@ class StaticExecutionUnit extends ExecutionUnit {
           );
           if (match) {
             hit =
-                hit | instrIndex.eq(Const(entry.key, width: instrIndex.width));
+                hit | _factIndex.eq(Const(entry.key, width: instrIndex.width));
           }
         }
-        return hit;
+        return _fact(hit);
       }
 
       Logic anyOpWith(Set<RiscVFpuFunct> want) =>
@@ -5999,7 +6908,9 @@ class StaticExecutionUnit extends ExecutionUnit {
                     orElse: [
                       // Any store from this hart ends an LR/SC sequence.
                       reservationValid < 0,
-                      memWrite.en < 1,
+                      // A fault completes the instruction without advancing
+                      // this step. Keep the write idle until execute restarts.
+                      memWrite.en < ~done,
                       memWrite.addr < addr,
                       // Size prefix is the byte count (1<<log2size), which
                       // core.dart decodes back to log2size, not the bit
@@ -6882,7 +7793,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                                     width: wrCsrAddr.width,
                                   ),
                                 ),
-                            then: [fence < 1],
+                            then: [xlateFence < 1],
                           ),
                         ],
                       ),
@@ -6933,7 +7844,7 @@ class StaticExecutionUnit extends ExecutionUnit {
               // path). Over-flushes the icache harmlessly.
               steps.add(
                 CaseItem(Const(i, width: maxLen.bitLength), [
-                  fence < 1,
+                  xlateFence < 1,
                   mopStep < mopStep + 1,
                 ]),
               );
@@ -6955,6 +7866,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                 alu < 0,
                 fence < 0,
                 dataFence < 0,
+                xlateFence < 0,
                 rs1 < fields['rs1']!.zeroExtend(mxlen.size),
                 rs2 < fields['rs2']!.zeroExtend(mxlen.size),
                 rd < fields['rd']!.zeroExtend(mxlen.size),
@@ -6980,6 +7892,8 @@ class StaticExecutionUnit extends ExecutionUnit {
           rs2Read.addr < 0,
           rdWrite.en < 0,
           _wrNoWait < 0,
+          _scPrepared < 0,
+          _fpSettle < 0,
           rdWrite.addr < 0,
           rdWrite.data < 0,
           memRead.en < 0,

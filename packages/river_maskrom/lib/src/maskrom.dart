@@ -47,10 +47,13 @@ class RiverMaskromConfig {
   /// Optional boot banner. When [bootMessage] and [uartBase] are both set, the
   /// maskrom brings up the UART and prints the banner before handing off (the
   /// xipLaunch path prints it just before jumping to the FSBL). [uartDivisor] is
-  /// the ns16550a baud divisor (uart clock / baud).
+  /// the ns16550a baud divisor. [uartRegShift] is the register stride as a
+  /// power of two: 0 for byte registers, 2 for one register in each 32 bit
+  /// word.
   final String? bootMessage;
   final int? uartBase;
   final int uartDivisor;
+  final int uartRegShift;
 
   const RiverMaskromConfig({
     required this.isa,
@@ -64,6 +67,7 @@ class RiverMaskromConfig {
     this.bootMessage,
     this.uartBase,
     this.uartDivisor = 1,
+    this.uartRegShift = 0,
   });
 }
 
@@ -91,7 +95,12 @@ class RiverMaskrom extends Module {
       // in place. flashSource = warmup read window; copyDest = FSBL entry.
       _warmupRead(config.flashSource, config.copySize);
       if (config.bootMessage != null && config.uartBase != null) {
-        _emitBanner(config.bootMessage!, config.uartBase!, config.uartDivisor);
+        _emitBanner(
+          config.bootMessage!,
+          config.uartBase!,
+          config.uartDivisor,
+          config.uartRegShift,
+        );
       }
       fence();
       register(Register.x10).bind(li(0)); // a0 = hartid (boot hart)
@@ -179,26 +188,38 @@ class RiverMaskrom extends Module {
   /// [msg] as a boot banner. x13 holds the UART base throughout; each byte
   /// polls THRE (LSR bit 5) before it writes THR. The banner is fire-and-forget:
   /// nothing here is read back, so it never blocks the handoff to the FSBL.
-  void _emitBanner(String msg, int uartBase, int divisor) {
+  void _emitBanner(String msg, int uartBase, int divisor, int regShift) {
     final div = divisor.clamp(1, 0xffff);
+    // With a register stride the accesses are 32 bits wide, as the device
+    // tree says with reg-io-width.
+    void write(int reg, int value) {
+      register(Register.x11).bind(li(value));
+      if (regShift == 0) {
+        sb(register(Register.x13), register(Register.x11), offset: reg);
+      } else {
+        sw(
+          register(Register.x13),
+          register(Register.x11),
+          offset: reg << regShift,
+        );
+      }
+    }
+
     register(Register.x13).bind(li(uartBase));
-    register(Register.x11).bind(li(0x83)); // LCR: DLAB=1, 8N1
-    sb(register(Register.x13), register(Register.x11), offset: 3);
-    register(Register.x11).bind(li(div & 0xff));
-    sb(register(Register.x13), register(Register.x11), offset: 0);
-    register(Register.x11).bind(li((div >> 8) & 0xff));
-    sb(register(Register.x13), register(Register.x11), offset: 1);
-    register(Register.x11).bind(li(0x03)); // LCR: DLAB=0, 8N1
-    sb(register(Register.x13), register(Register.x11), offset: 3);
+    write(3, 0x83); // LCR: DLAB=1, 8N1
+    write(0, div & 0xff);
+    write(1, (div >> 8) & 0xff);
+    write(3, 0x03); // LCR: DLAB=0, 8N1
 
     register(Register.x13).bind(li(uartBase));
     for (final c in msg.codeUnits) {
       final wait = label('mrtx_${_uid++}');
-      final lsr = lbu(register(Register.x13), offset: 5);
+      final lsr = regShift == 0
+          ? lbu(register(Register.x13), offset: 5)
+          : lw(register(Register.x13), offset: 5 << regShift);
       register(Register.x14).bind(andi(lsr, 0x20));
       beq(register(Register.x14), register(Register.x0), wait);
-      register(Register.x11).bind(li(c));
-      sb(register(Register.x13), register(Register.x11));
+      write(0, c);
     }
   }
 

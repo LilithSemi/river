@@ -33,6 +33,15 @@ Future<void> main(List<String> arguments) async {
       help: 'System clock frequency (Hz)',
       defaultsTo: '48000000',
     )
+    ..addMultiOption(
+      'clock',
+      splitCommas: false,
+      help:
+          'A named clock, as name=hz. "sys" clocks the core and replaces '
+          '--clock-freq. "fabric" optionally clocks the AXI fabric separately. '
+          'A device uses another clock with clock=<name>, for example '
+          '--clock periph=25000000 and -d uart:0x10000000:ns16550a,clock=periph.',
+    )
     ..addOption(
       'osc-freq',
       help:
@@ -51,7 +60,7 @@ Future<void> main(List<String> arguments) async {
           'board + tuning params; MMIO peripherals (uart/clint/plic/gpio) need an '
           'addr; pseudo-devices (usb-dfu/debug-jtag/flash-firmware) drive a '
           'subsystem. Examples: sram:0x08000000:64K | uart:0x10000000:ns16550a | '
-          'dram:0x80000000:128M:arty-s7-x8:clockfreq=200000000,train=hw | '
+          'dram:0x80000000:256M:arty-s7:clockfreq=200000000,train=hw | '
           'usb-dfu:0x0C000000:mode=software | debug-jtag | '
           'flash-firmware:0x100000:path=weir-fsbl.bin',
     )
@@ -153,11 +162,20 @@ Future<void> main(List<String> arguments) async {
     );
   }
 
+  final clocks = RiverGenIpConfig.parseClocks(args.multiOption('clock'));
+  if (clocks.sys != null && args.wasParsed('clock-freq')) {
+    throw const FormatException(
+      'Give the system clock with --clock sys=<Hz> or with --clock-freq, '
+      'not with the two',
+    );
+  }
+
   final config = RiverGenIpConfig(
     name: args.option('name')!,
     cores: args.multiOption('core'),
     interconnect: args.option('interconnect')!,
-    clockFrequency: int.parse(args.option('clock-freq')!),
+    clockFrequency: clocks.sys ?? int.parse(args.option('clock-freq')!),
+    clocks: clocks.clocks,
     oscFrequencyOverride: args.option('osc-freq') == null
         ? null
         : int.parse(args.option('osc-freq')!),
@@ -177,6 +195,9 @@ Future<void> main(List<String> arguments) async {
   print('  Cores: ${config.cores.join(', ')}');
   print('  Interconnect: ${config.interconnect}');
   print('  Clock: ${config.clockFrequency} Hz');
+  for (final name in config.usedClocks) {
+    print('  Clock $name: ${config.clocks[name]} Hz');
+  }
   print('  Memories: ${config.memories.length}');
   print('  Devices: ${config.devices.length}');
   if (config.boardName case final b?) {

@@ -16,6 +16,7 @@ lib.extendMkDerivation {
     "cores"
     "interconnect"
     "clockFreq"
+    "clocks"
     "oscFreq"
     "memories"
     "devices"
@@ -32,6 +33,7 @@ lib.extendMkDerivation {
       cores ? [ "rc1-s" ],
       interconnect ? "wishbone",
       clockFreq ? 48000000,
+      clocks ? { },
       # The board's physical oscillator; the clock generator synthesizes
       # clockFreq from it, so a wrong value scales every clock on the chip.
       oscFreq ? 12000000,
@@ -62,6 +64,7 @@ lib.extendMkDerivation {
       "axi"
       "tilelink"
     ]) "river-ip: interconnect must be one of [wishbone, axi, tilelink], got ${interconnect}";
+    assert lib.assertMsg (!(clocks ? sys)) "river-ip: set the system clock with clockFreq";
 
     let
       cliArgs = lib.cli.toCommandLineShellGNU { } {
@@ -72,6 +75,11 @@ lib.extendMkDerivation {
       };
 
       coreFlags = lib.concatMapStringsSep " " (c: "--core ${c}") cores;
+      clockFlags = lib.concatStringsSep " " (
+        lib.mapAttrsToList (
+          domain: frequency: "--clock " + lib.escapeShellArg "${domain}=${toString frequency}"
+        ) clocks
+      );
       # Memory regions are devices in the unified genip interface. Reorder the
       # declarative addr:size:type[:board][:params] form to the genip device
       # form type:addr:size[:board][:params] and pass each via --device.
@@ -98,6 +106,7 @@ lib.extendMkDerivation {
       "cores"
       "interconnect"
       "clockFreq"
+      "clocks"
       "oscFreq"
       "memories"
       "devices"
@@ -119,7 +128,7 @@ lib.extendMkDerivation {
 
       buildPhase = ''
         runHook preBuild
-        river-genip ${cliArgs} ${coreFlags} ${memoryFlags} ${deviceFlags} ${targetFlag} ${boardFlag} ${pdkRootFlag} ${pinFlags} ${bootProgramFlag} --output "$out"
+        river-genip ${cliArgs} ${coreFlags} ${clockFlags} ${memoryFlags} ${deviceFlags} ${targetFlag} ${boardFlag} ${pdkRootFlag} ${pinFlags} ${bootProgramFlag} --output "$out"
         runHook postBuild
       '';
 
@@ -131,6 +140,7 @@ lib.extendMkDerivation {
           cores
           interconnect
           clockFreq
+          clocks
           memories
           devices
           target

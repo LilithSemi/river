@@ -50,6 +50,7 @@ class FetchUnit extends Module {
     DataPortInterface memRead, {
     this.hasCompressed = false,
     this.fetchAhead = false,
+    bool reuseSequentialWord = false,
     // Drops the buffered words. Assert it when a commit can change what a
     // fetch address reads: a trap, a return, a fence or a CSR write.
     Logic? flush,
@@ -68,6 +69,9 @@ class FetchUnit extends Module {
   }) {
     if (fetchAhead && (advance != null || redirect != null)) {
       throw ArgumentError('fetchAhead needs the lockstep front end.');
+    }
+    if (reuseSequentialWord && (advance == null || stride != null)) {
+      throw ArgumentError('Word reuse needs a single-instruction advance.');
     }
     clk = addInput('clk', clk);
     reset = addInput('reset', reset);
@@ -174,6 +178,9 @@ class FetchUnit extends Module {
     // response belongs to the squashed pre-redirect fetch and must be dropped.
     final discardResp = Logic(name: 'discardResp');
     final pcLatch = Logic(name: 'pcLatch', width: pc.width);
+    final reusePending = reuseSequentialWord
+        ? Logic(name: 'reusePending')
+        : Const(0);
     // Latched when a fetch read returns a page fault; delivered alongside the
     // (held) done & ~valid so the pipeline can raise an instruction page fault.
     final faulted = Logic(name: 'faulted');
@@ -237,19 +244,31 @@ class FetchUnit extends Module {
                 : Const(0))
             .named('straddleFresh');
 
-    // Size of the delivered instruction, for speculative self-sequencing.
-    final instrSizeBytes =
-        (hasCompressed
+    // Address after the delivered instruction, for speculative
+    // self-sequencing. Both sums start at the register, so the fetched word
+    // only selects one of them.
+    final nextFull = pcLatch + Const(4, width: pc.width);
+    final nextLatch =
+        (strideIn != null
+                ? pcLatch + strideIn
+                : hasCompressed
                 ? mux<Logic>(
                     isComp,
-                    Const(2, width: pc.width),
-                    Const(4, width: pc.width),
+                    pcLatch + Const(2, width: pc.width),
+                    nextFull,
                   )
-                : Const(4, width: pc.width))
-            .named('instrSizeBytes');
-    final nextLatch = (pcLatch + (strideIn ?? instrSizeBytes)).named(
-      'nextLatch',
-    );
+                : nextFull)
+            .named('nextLatch');
+    final wordOffset = pcLatch.getRange(0, fetchAlignBits);
+    final nextInWord = reuseSequentialWord
+        ? wordOffset.lt(Const(wordBytes - 4, width: fetchAlignBits)) |
+              (hasCompressed
+                  ? isComp &
+                        wordOffset.lt(
+                          Const(wordBytes - 2, width: fetchAlignBits),
+                        )
+                  : Const(0))
+        : Const(0);
 
     // Buffer lookups for the PC of the fetch that is about to start.
     final pcWord = (pc & alignment).named('pcWord');
@@ -360,6 +379,7 @@ class FetchUnit extends Module {
     }
 
     Sequential(clk, [
+      if (reuseSequentialWord) reusePending < 0,
       If(
         reset,
         then: [
@@ -395,15 +415,14 @@ class FetchUnit extends Module {
               complete < 0,
               phase2 < 0,
               faulted < 0,
-              discardResp < 1,
+              discardResp < (memRead.en & ~memRead.done),
               enableRead < 1,
               readAddr < (redirectPc & alignment),
             ]),
             // Discard the stale pre-redirect read response (one in flight), then
             // re-issue at the redirected pcLatch. Higher priority than the
             // first/second-read latch branches so the stale data is never
-            // accepted. If no response was actually in flight this costs one
-            // extra cycle but stays correct (the read is simply re-issued).
+            // accepted.
             Iff(discardResp & memRead.done, [
               discardResp < 0,
               complete < 0,
@@ -411,6 +430,23 @@ class FetchUnit extends Module {
               enableRead < 1,
               readAddr < (pcLatch & alignment),
             ]),
+            if (reuseSequentialWord)
+              Iff(enable & reusePending, [
+                // The advance kept this PC in the word already in readData.
+                pcOut < pcLatch,
+                if (hasCompressed)
+                  If(
+                    straddle,
+                    then: [
+                      phase2 < 1,
+                      enableRead < 1,
+                      readAddr < ((pcLatch & alignment) + wordStep),
+                    ],
+                    orElse: [complete < 1],
+                  )
+                else
+                  complete < 1,
+              ]),
             if (fetchAhead) ...[
               // The instruction is in the buffered words: no read.
               Iff(idle & curHit & ~straddleCur, [
@@ -558,7 +594,11 @@ class FetchUnit extends Module {
               complete < 0,
               phase2 < 0,
               faulted < 0,
-              enableRead < 1,
+              if (reuseSequentialWord) ...[
+                reusePending < (nextInWord & ~faulted),
+                enableRead < ~(nextInWord & ~faulted),
+              ] else
+                enableRead < 1,
               readAddr < (nextLatch & alignment),
             ]),
             // Deliver the instruction (held until accepted/redirected). pcOut

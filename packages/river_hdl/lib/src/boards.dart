@@ -73,8 +73,6 @@ class DdrBoard {
     'orangecrab': _orangeCrab,
     'orangecrab-r01': _orangeCrabR01,
     'arty-s7': _artyS7,
-    'arty-s7-x8': _artyS7x8,
-    'arty-s7-x8-hi': _artyS7x8hi,
   };
 
   /// Digilent Arty S7-50: Micron MT41K128M16 DDR3L (256MB, 16-bit), sites from
@@ -86,16 +84,7 @@ class DdrBoard {
   /// XDC renderer emits only PACKAGE_PIN + IOSTANDARD, so migen's IN_TERM /
   /// SLEW attrs are dropped for now.
   static const _artyS7 = DdrBoard(
-    config: HarborDdrConfig(
-      type: HarborDdrType.ddr3l,
-      size: 256 * 1024 * 1024,
-      dataWidth: 16,
-      frequency: 333333333,
-      banks: 8,
-      rowWidth: 14,
-      colWidth: 10,
-      casLatency: 6,
-    ),
+    config: HarborDdrConfig.artyS7(),
     pins: {
       'sdram_ck': 'R5 DIFF_SSTL135',
       'sdram_ck_n': 'T4 DIFF_SSTL135',
@@ -151,127 +140,6 @@ class DdrBoard {
       'sdram_dqs[1]': 'N3 SSTL135',
       'sdram_dqs_n[0]': 'L1 SSTL135',
       'sdram_dqs_n[1]': 'N2 SSTL135',
-    },
-  );
-
-  /// Arty S7-50 DDR3 as x8 (low byte-lane only). The MT41K128M16 is physically
-  /// x16, but DDR3 byte lanes capture on independent per-byte DQS, so the low lane
-  /// (DQ[7:0]/DQS0/DM0) behaves as a standalone x8 DDR3 of half the capacity
-  /// (128 MB): same geometry, 1 byte/column. Working-DDR path while the x16
-  /// high-lane write alignment (per-lane write-leveling) is under debug; the low
-  /// lane reads and writes cleanly at cmdSlot=2/WRSHIFT=-1. The high-lane DRAM pins
-  /// float. dataWidth=8 builds one byte lane (dmLanes=1), so only DQS0/DM0 drive.
-  static const _artyS7x8 = DdrBoard(
-    config: HarborDdrConfig(
-      type: HarborDdrType.ddr3l,
-      size: 128 * 1024 * 1024,
-      dataWidth: 8,
-      frequency: 333333333,
-      banks: 8,
-      rowWidth: 14,
-      colWidth: 10,
-      casLatency: 6,
-    ),
-    pins: {
-      'sdram_ck': 'R5 DIFF_SSTL135',
-      'sdram_ck_n': 'T4 DIFF_SSTL135',
-      'sdram_cke': 'T2 SSTL135',
-      'sdram_cs_n': 'R3 SSTL135',
-      'sdram_ras_n': 'U1 SSTL135',
-      'sdram_cas_n': 'V3 SSTL135',
-      'sdram_we_n': 'P7 SSTL135',
-      'sdram_odt': 'P5 SSTL135',
-      'sdram_reset_n': 'J6 SSTL135',
-      'sdram_ba[0]': 'V5 SSTL135',
-      'sdram_ba[1]': 'T1 SSTL135',
-      'sdram_ba[2]': 'U3 SSTL135',
-      'sdram_addr[0]': 'U2 SSTL135',
-      'sdram_addr[1]': 'R4 SSTL135',
-      'sdram_addr[2]': 'V2 SSTL135',
-      'sdram_addr[3]': 'V4 SSTL135',
-      'sdram_addr[4]': 'T3 SSTL135',
-      'sdram_addr[5]': 'R7 SSTL135',
-      'sdram_addr[6]': 'V6 SSTL135',
-      'sdram_addr[7]': 'T6 SSTL135',
-      'sdram_addr[8]': 'U7 SSTL135',
-      'sdram_addr[9]': 'V7 SSTL135',
-      'sdram_addr[10]': 'P6 SSTL135',
-      'sdram_addr[11]': 'T5 SSTL135',
-      'sdram_addr[12]': 'R6 SSTL135',
-      'sdram_addr[13]': 'U6 SSTL135',
-      // Low byte lane only: DM0/DQS0 + DQ[0..7]; the high lane is omitted so those
-      // DRAM balls float. With a single byte lane (dmLanes=1) the DM/DQS/DQS# ports
-      // are scalar (sdram_dm, not sdram_dm[0]); only DQ stays an indexed vector.
-      'sdram_dm': 'K4 SSTL135',
-      'sdram_dq[0]': 'K2 SSTL135',
-      'sdram_dq[1]': 'K3 SSTL135',
-      'sdram_dq[2]': 'L4 SSTL135',
-      'sdram_dq[3]': 'M6 SSTL135',
-      'sdram_dq[4]': 'K6 SSTL135',
-      'sdram_dq[5]': 'M4 SSTL135',
-      'sdram_dq[6]': 'L5 SSTL135',
-      'sdram_dq[7]': 'L6 SSTL135',
-      'sdram_dqs': 'K1 SSTL135',
-      'sdram_dqs_n': 'L1 SSTL135',
-    },
-  );
-
-  /// Diagnostic: x8 on the high physical byte lane (DQ[15:8]/DQS1/DM1). Identical
-  /// to [_artyS7x8] but the single logical lane maps to the upper-byte balls (litex
-  /// arty_s7 lane-1 sites). Isolates the x16 lane1 write bug: if x8-on-lane1 works
-  /// the lane1 nets are fine and the x16 failure is a dual-lane RTL bug; if it
-  /// fails, lane1 is electrical.
-  static const _artyS7x8hi = DdrBoard(
-    config: HarborDdrConfig(
-      type: HarborDdrType.ddr3l,
-      size: 128 * 1024 * 1024,
-      dataWidth: 8,
-      frequency: 333333333,
-      banks: 8,
-      rowWidth: 14,
-      colWidth: 10,
-      casLatency: 6,
-    ),
-    pins: {
-      'sdram_ck': 'R5 DIFF_SSTL135',
-      'sdram_ck_n': 'T4 DIFF_SSTL135',
-      'sdram_cke': 'T2 SSTL135',
-      'sdram_cs_n': 'R3 SSTL135',
-      'sdram_ras_n': 'U1 SSTL135',
-      'sdram_cas_n': 'V3 SSTL135',
-      'sdram_we_n': 'P7 SSTL135',
-      'sdram_odt': 'P5 SSTL135',
-      'sdram_reset_n': 'J6 SSTL135',
-      'sdram_ba[0]': 'V5 SSTL135',
-      'sdram_ba[1]': 'T1 SSTL135',
-      'sdram_ba[2]': 'U3 SSTL135',
-      'sdram_addr[0]': 'U2 SSTL135',
-      'sdram_addr[1]': 'R4 SSTL135',
-      'sdram_addr[2]': 'V2 SSTL135',
-      'sdram_addr[3]': 'V4 SSTL135',
-      'sdram_addr[4]': 'T3 SSTL135',
-      'sdram_addr[5]': 'R7 SSTL135',
-      'sdram_addr[6]': 'V6 SSTL135',
-      'sdram_addr[7]': 'T6 SSTL135',
-      'sdram_addr[8]': 'U7 SSTL135',
-      'sdram_addr[9]': 'V7 SSTL135',
-      'sdram_addr[10]': 'P6 SSTL135',
-      'sdram_addr[11]': 'T5 SSTL135',
-      'sdram_addr[12]': 'R6 SSTL135',
-      'sdram_addr[13]': 'U6 SSTL135',
-      // High byte lane: single logical lane maps to the upper-byte balls
-      // (physical DQ[8..15]/DQS1/DM1). Low-byte balls float.
-      'sdram_dm': 'M3 SSTL135',
-      'sdram_dq[0]': 'N4 SSTL135',
-      'sdram_dq[1]': 'R1 SSTL135',
-      'sdram_dq[2]': 'N1 SSTL135',
-      'sdram_dq[3]': 'N5 SSTL135',
-      'sdram_dq[4]': 'M2 SSTL135',
-      'sdram_dq[5]': 'P1 SSTL135',
-      'sdram_dq[6]': 'M1 SSTL135',
-      'sdram_dq[7]': 'P2 SSTL135',
-      'sdram_dqs': 'N3 SSTL135',
-      'sdram_dqs_n': 'N2 SSTL135',
     },
   );
 
@@ -378,6 +246,7 @@ class DdrBoard {
   /// part needs no more).
   static const _orangeCrabR01 = DdrBoard(
     config: HarborDdrConfig(
+      speedBin: Ddr3SpeedBin.s1600k,
       type: HarborDdrType.ddr3,
       size: 128 * 1024 * 1024,
       dataWidth: 16,
@@ -482,6 +351,7 @@ class FlashBoard {
     'orangecrab': _orangeCrab,
     'orangecrab-r01': _orangeCrab, // identical quad-SPI pinout on both revs
     'arty-s7': _artyS7,
+    'ulx3s': _ulx3s,
   };
 
   /// Digilent Arty S7-50 (xc7s50csga324) on-board Spansion S25FL128 (16MB) quad
@@ -509,6 +379,21 @@ class FlashBoard {
       'spi_io[1]': 'T18 LVCMOS33',
       'spi_io[2]': 'R18 LVCMOS33',
       'spi_io[3]': 'N18 LVCMOS33',
+    },
+  );
+
+  /// ULX3S 16MB quad SPI flash, from the upstream `ulx3s_v20.lpf` file
+  /// (flash_csn, flash_mosi, flash_miso, flash_wpn, flash_holdn). The clock is
+  /// driven through USRMCLK.
+  static const _ulx3s = FlashBoard(
+    pins: {
+      'spi_cs_n': 'R2 LVCMOS33',
+      'spi_io[0]': 'W2 LVCMOS33',
+      'spi_io[1]': 'V2 LVCMOS33',
+      // WP# and HOLD# until the part is in quad mode. An ECP5 pad pulls down
+      // by default, and a low HOLD# stops the output of the part.
+      'spi_io[2]': 'Y2 LVCMOS33 PULLMODE=UP',
+      'spi_io[3]': 'W1 LVCMOS33 PULLMODE=UP',
     },
   );
 
