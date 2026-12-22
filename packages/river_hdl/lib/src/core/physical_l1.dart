@@ -91,8 +91,21 @@ class RiverPhysicalL1 extends Module {
     Logic? invalValid,
     Logic? invalAddr,
     Logic? invalHold,
+    // A read by the page table walker goes through the data cache.
+    bool walkCache = false,
+    // A second port for instruction fetches, straight to the instruction
+    // cache. Fetches that the cache cannot hold still use the main port.
+    Logic? fetchValid,
+    Logic? fetchAddr,
+    Logic? retryAddr,
   }) {
-    final xlen = addr.width;
+    // The address can be narrower than a data word. The caches have ports
+    // of the data width, so an address is extended for them.
+    final xlen = data.width;
+    final aw = addr.width;
+    if (aw > xlen) throw ArgumentError('Address wider than the data word');
+    Logic wide(Logic a) => aw < xlen ? a.zeroExtend(xlen) : a;
+    Logic low(Logic a) => aw < xlen ? a.getRange(0, aw) : a;
     final laneBits = (xlen ~/ 8 - 1).bitLength;
     for (final bytes in [
       config.d!.lineSize,
@@ -107,7 +120,7 @@ class RiverPhysicalL1 extends Module {
     clk = addInput('clk', clk);
     reset = addInput('reset', reset);
     valid = addInput('valid', valid);
-    addr = addInput('request_addr', addr, width: xlen);
+    addr = addInput('request_addr', addr, width: aw);
     write = addInput('write', write);
     data = addInput('request_data', data, width: xlen);
     size = addInput('size', size, width: 3);
@@ -127,15 +140,14 @@ class RiverPhysicalL1 extends Module {
     for (final region in regions) {
       final start = BigInt.from(region.start);
       final end = start + BigInt.from(region.size);
-      if (start < previousEnd ||
-          region.size <= 0 ||
-          end > (BigInt.one << xlen)) {
+      if (start < previousEnd || region.size <= 0 || end > (BigInt.one << aw)) {
         throw ArgumentError('Invalid or overlapping physical cache PMA region');
       }
       previousEnd = end;
     }
-    Logic cacheableLine(int bytes, {required bool executable}) {
-      final base = addr & ~Const(bytes - 1, width: xlen);
+    Logic cacheableLine(int bytes, {required bool executable, Logic? at}) {
+      final where = at ?? addr;
+      final base = where & ~Const(bytes - 1, width: aw);
       Logic allowed = Const(0);
       for (final region in regions) {
         if (region.memoryType != HarborPmaMemoryType.memory ||
@@ -154,28 +166,72 @@ class RiverPhysicalL1 extends Module {
         allowed =
             allowed |
             (region.start % bytes == 0 && region.size % bytes == 0
-                ? riverAddressInRange(addr, region.start, region.size)
-                : base.gte(Const(region.start, width: xlen)) &
-                      base.lte(Const(last, width: xlen)));
+                ? riverAddressInRange(where, region.start, region.size)
+                : base.gte(Const(region.start, width: aw)) &
+                      base.lte(Const(last, width: aw)));
       }
       return allowed;
     }
 
+    // Address bits that a cache tag must hold. A request reaches a cache only
+    // when its line is in a region of memory, so the bits above the highest
+    // such region are zero in each request.
+    var tagAddrBits = 1;
+    for (final region in regions) {
+      if (region.memoryType != HarborPmaMemoryType.memory) continue;
+      final last = BigInt.from(region.start) + BigInt.from(region.size - 1);
+      if (last.bitLength > tagAddrBits) tagAddrBits = last.bitLength;
+    }
+    // With no memory region nothing reaches a cache, and a tag needs a bit
+    // above the index of the largest cache.
+    final indexBits = [
+      config.d!.size ~/ config.d!.ways,
+      if (config.i != null) config.i!.size ~/ config.i!.ways,
+    ].reduce((a, b) => a > b ? a : b).bitLength;
+    if (tagAddrBits <= indexBits || tagAddrBits > aw) tagAddrBits = aw;
+
+    final fast = fetchValid != null && config.i != null;
+    // With the fetch port, the instruction cache serves only that port. A
+    // fetch on the main port goes to memory.
     final selectI =
-        (config.i == null
+        (config.i == null || fast
             ? Const(0)
             : cacheableLine(config.i!.lineSize, executable: true)) &
         ~walk &
         fetch;
-    final selectD =
-        cacheableLine(config.d!.lineSize, executable: false) & ~walk & ~fetch;
+    final cacheableD = cacheableLine(config.d!.lineSize, executable: false);
+    final selectD = walkCache
+        ? cacheableD & mux(walk, ~write, ~fetch)
+        : cacheableD & ~walk & ~fetch;
     final bypass = ~selectI & ~selectD;
+    Logic? fastValid;
+    Logic? fastAddr;
+    Logic? fastSel;
+    if (fast) {
+      fastValid = addInput('fetch_valid', fetchValid);
+      fastAddr = addInput('fetch_addr', fetchAddr!, width: aw);
+      fastSel = cacheableLine(
+        config.i!.lineSize,
+        executable: true,
+        at: fastAddr,
+      ).named('fetchCacheable');
+      addOutput('fetch_cacheable') <= fastSel;
+      if (retryAddr != null) {
+        addOutput('retry_cacheable') <=
+            cacheableLine(
+              config.i!.lineSize,
+              executable: true,
+              at: addInput('retry_addr', retryAddr, width: aw),
+            );
+      }
+    }
+    final slowI = valid & selectI;
 
     final done = Logic(name: 'memoryDone');
     final success = Logic(name: 'memorySuccess');
     final result = Logic(name: 'memoryResult', width: xlen);
     final active = Logic(name: 'memoryActive');
-    final busAddr = Logic(name: 'memoryAddr', width: xlen);
+    final busAddr = Logic(name: 'memoryAddr', width: aw);
     final busWrite = Logic(name: 'memoryWrite');
     final busData = Logic(name: 'memoryData', width: xlen);
     final busSize = Logic(name: 'memorySize', width: 3);
@@ -196,13 +252,15 @@ class RiverPhysicalL1 extends Module {
       icache = HarborL1ICache(
         config: config.i!,
         xlen: xlen,
-        reqAddrBits: xlen,
+        reqAddrBits: tagAddrBits,
         target: target,
       );
       icache.input('clk').srcConnection! <= clk;
       icache.input('reset').srcConnection! <= reset;
-      icache.input('req_addr').srcConnection! <= addr;
-      icache.input('req_valid').srcConnection! <= valid & selectI;
+      icache.input('req_addr').srcConnection! <=
+          (fast ? wide(fastAddr!) : wide(addr));
+      icache.input('req_valid').srcConnection! <=
+          (fast ? fastValid! & fastSel! : slowI);
       icache.input('flush').srcConnection! <= flush;
       icache.input('mem_done').srcConnection! <= iDone;
       icache.input('mem_valid').srcConnection! <= success;
@@ -213,7 +271,8 @@ class RiverPhysicalL1 extends Module {
     final dcache = HarborL1DCache(
       config: config.d!,
       xlen: xlen,
-      reqAddrBits: xlen,
+      physAddrBits: aw,
+      cacheAddrBits: tagAddrBits,
       cacheableBase: 0,
       // Translation and the PMA check come before this stage, so one way
       // can be larger than a page.
@@ -232,10 +291,10 @@ class RiverPhysicalL1 extends Module {
     if (invalValid != null) {
       dcache.invalValid.srcConnection! <= addInput('inval_valid', invalValid);
       dcache.invalAddr.srcConnection! <=
-          addInput('inval_addr', invalAddr!, width: xlen);
+          addInput('inval_addr', invalAddr!, width: aw);
       dcache.invalHold.srcConnection! <= addInput('inval_hold', invalHold!);
       addOutput('inval_busy') <= dcache.invalBusy;
-      addOutput('fill_line', width: xlen) <= dcache.fillLine;
+      addOutput('fill_line', width: aw) <= low(dcache.fillLine);
       // A store to a line that the cache can hold goes through the cache,
       // and the snoop drops the lines that other masters write. Only a page
       // table write by the walker changes cached memory with no notice.
@@ -257,8 +316,8 @@ class RiverPhysicalL1 extends Module {
     final request = iEn | dEn | bypassEn;
     final requestAddr = mux<Logic>(
       iEn,
-      icache?.memAddr ?? addr,
-      mux<Logic>(dEn, dcache.memAddr, addr),
+      icache == null ? addr : low(icache.memAddr),
+      mux<Logic>(dEn, low(dcache.memAddr), addr),
     );
     final requestWrite = mux<Logic>(
       iEn,
@@ -349,27 +408,54 @@ class RiverPhysicalL1 extends Module {
     ]);
     final iOk = icache?.respValid ?? Const(0);
     final iErr = icache?.respFault ?? Const(0);
-    final dOk = dcache.respValid;
-    final dErr = dcache.respFault;
+    if (fast) {
+      final fastOn = (fastValid! & fastSel!).named('fastFetchOn');
+      addOutput('fetch_ack') <= fastOn & iOk;
+      addOutput('fetch_error') <= fastOn & iErr;
+      addOutput('fetch_data', width: xlen) <= icache!.respData;
+    }
+    // A store stays in the data cache until memory answers it, also when the
+    // requester went away. Each data answer in that time is the answer of
+    // that store, so nobody gets it.
+    final storeLive = dcache.memEn & dcache.memWe;
+    final storeAsked = valid & selectD & write;
+    final orphanR = Logic(name: 'orphanR');
+    final orphan = (orphanR | (storeLive & ~storeAsked)).named('orphan');
+    Sequential(clk, [
+      If(
+        reset,
+        then: [orphanR < 0],
+        orElse: [
+          If(
+            dcache.respValid | dcache.respFault,
+            then: [orphanR < 0],
+            orElse: [
+              If(storeLive & ~storeAsked, then: [orphanR < 1]),
+            ],
+          ),
+        ],
+      ),
+    ]);
+    addOutput('store_taken') <= storeLive & storeAsked & ~orphanR;
+    final dOk = dcache.respValid & ~orphan;
+    final dErr = dcache.respFault & ~orphan;
     final bypassDone = done & owner.eq(0);
-    // Page walks and A/D writebacks bypass both caches.
-    addOutput('bypass_done') <= valid & bypassDone;
-    addOutput('bypass_ack') <= valid & bypassDone & success;
-    addOutput('bypass_data', width: xlen) <= result;
-    // Instruction, data, and bypass selections are mutually exclusive.
-    // Combine their responses in parallel so a cache hit does not pass
-    // through the other cache's select mux.
-    final responseI = valid & selectI;
-    final responseD = valid & selectD;
-    final responseBypass = bypassEn & bypassDone;
+    final answered = Logic(name: 'memoryAnswered');
     addOutput('response_ack') <=
-        ((responseI & iOk) | (responseD & dOk) | (responseBypass & success));
+        valid &
+            mux<Logic>(
+              selectI,
+              iOk,
+              mux<Logic>(selectD, dOk, bypassDone & success),
+            );
     addOutput('response_error') <=
-        ((responseI & iErr) | (responseD & dErr) | (responseBypass & ~success));
-    addOutput('fetch_ack') <=
-        (responseI & iOk & ~iErr) | (fetch & responseBypass & success);
-    addOutput('data_ack') <=
-        (responseD & dOk) | (~fetch & responseBypass & success);
+        valid &
+            mux<Logic>(
+              selectI,
+              iErr,
+              mux<Logic>(selectD, dErr, bypassDone & ~success),
+            );
+    answered <= output('response_ack') | output('response_error');
     // The upstream MMU still performs its existing lane extraction.
     final laneShift = [
       addr.getRange(0, laneBits),
@@ -381,15 +467,17 @@ class RiverPhysicalL1 extends Module {
           icache?.respData ?? result,
           mux<Logic>(selectD, dcache.respData << laneShift, result),
         );
-    // Performance events, passed up for the mhpmcounter CSRs. The stall lines
-    // are held for the whole miss, so they count cycles, and the access and
-    // miss lines are one-cycle pulses, so they count events.
+    // Performance events, passed up for the mhpmcounter CSRs. The access and
+    // miss lines are one-cycle pulses, so they count events. The stall lines
+    // are high while a request waits for its answer, so they count cycles.
     addOutput('perf_i_access') <= (icache?.perfAccess ?? Const(0));
     addOutput('perf_i_miss') <= (icache?.perfMiss ?? Const(0));
-    addOutput('perf_i_stall') <= (icache?.miss ?? Const(0));
+    var fetchWait = valid & fetch & ~walk & ~answered;
+    if (fast) fetchWait |= fastValid! & fastSel! & ~iOk & ~iErr;
+    addOutput('perf_i_stall') <= fetchWait;
     addOutput('perf_d_access') <= dcache.perfAccess;
     addOutput('perf_d_miss') <= dcache.perfMiss;
-    addOutput('perf_d_stall') <= dcache.miss;
+    addOutput('perf_d_stall') <= valid & ~(fetch & ~walk) & ~answered;
 
     addOutput('cyc') <= active & ~aborted;
     addOutput('len', width: harborL1MemLenWidth) <= busLen;
@@ -403,8 +491,8 @@ class RiverPhysicalL1 extends Module {
         );
 
     addOutput('we') <= busWrite;
-    addOutput('addr', width: xlen) <=
-        [busAddr.getRange(laneBits, xlen), Const(0, width: laneBits)].swizzle();
+    addOutput('addr', width: aw) <=
+        [busAddr.getRange(laneBits, aw), Const(0, width: laneBits)].swizzle();
     addOutput('data', width: xlen) <=
         busData <<
             [busAddr.getRange(0, laneBits), Const(0, width: 3)].swizzle();

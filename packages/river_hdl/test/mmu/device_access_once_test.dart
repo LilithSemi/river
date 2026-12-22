@@ -379,10 +379,13 @@ Future<({_Bus bus, List<BigInt> regs})> _exec(
   final timer = Logic(name: 'tbTimer')..inject(0);
   final core = RiverCore(
     config ?? _rc1f(),
-    busConfig: WishboneConfig(addressWidth: 64, dataWidth: 64, selWidth: 8),
+    busConfig: WishboneConfig(
+      addressWidth: physicalAddressWidth ?? 64,
+      dataWidth: 64,
+      selWidth: 8,
+    ),
     fabricKind: kind,
     timerPending: timer,
-    physicalAddressWidth: physicalAddressWidth,
   );
   core.input('clk').srcConnection! <= clk;
   core.input('reset').srcConnection! <= reset;

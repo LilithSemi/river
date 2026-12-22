@@ -846,7 +846,6 @@ class RiverCore extends BridgeModule {
       tlbFlush: config.mmu.hasPaging ? mmuTlbFlush : null,
       dtlbFlushOnPrivChange: config.mmu.hasPaging ? dtlbFlushOnPriv : null,
       physicalL1: physicalCaches ? l1 : null,
-      nextFetchOnDone: nextFetchOnDone,
       cacheTarget: target,
       cacheFlush: physicalCaches ? physFlush : null,
       invalValid: hasDataSnoop ? addInput('inval_valid', invalValid!) : null,
