@@ -1477,6 +1477,18 @@ class RiverGenIpConfig {
     }
   }
 
+  /// Bytes of [m] that are memory. A DRAM controller with runtime training or
+  /// an SPD source keeps its last [HarborDdr3.trainReserve] bytes for a
+  /// register page. A region with no DDR board, and a simulation target, have
+  /// no such page.
+  int usableSize(MemoryRegion m) {
+    final board = m.ddrBoard;
+    if (board == null || effectiveTarget is SimTarget) return m.size;
+    final hasPage =
+        (m.ddrParams?.runtimeTrain ?? false) || board.config.spd != null;
+    return hasPage ? m.size - HarborDdr3.trainReserve : m.size;
+  }
+
   /// Physical memory attributes, derived from the device map rather than any
   /// flag: the SoC already knows which regions are memory-backed and which are
   /// MMIO. The physical L1 path allocates ONLY inside explicit readable,
@@ -1501,7 +1513,16 @@ class RiverGenIpConfig {
             writable: false,
           )
         else
-          HarborPmaRegion.memory(start: m.address, size: m.size),
+          HarborPmaRegion.memory(start: m.address, size: usableSize(m)),
+      for (final m in memories)
+        if (usableSize(m) != m.size)
+          HarborPmaRegion.io(
+            start: m.address + usableSize(m),
+            size: m.size - usableSize(m),
+            accessWidths: mxlen == RiscVMxlen.rv64
+                ? const [1, 2, 4, 8]
+                : const [1, 2, 4],
+          ),
       for (final m in memories)
         if (m.type == 'flash' && m.ddrParams?.ctrl != null)
           // The flash write port, a 4 KiB register window.
@@ -2699,7 +2720,7 @@ class RiverGenIpConfig {
     var mainMemory = [
       for (final m in memories)
         if (m.type == 'dram' || m.type == 'sdram')
-          BusAddressRange(m.address, m.size),
+          BusAddressRange(m.address, usableSize(m)),
     ];
     if (mainMemory.isEmpty) {
       mainMemory = [

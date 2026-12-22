@@ -43,17 +43,24 @@ void main() {
     devices: [Device.parse('sram:0x08000000:64K')],
   );
 
-  test('an explicit kc705 target takes the board clock and keeps its speed', () {
-    final t =
-        withTarget('spartan7:xc7k325t:ffg900:speed=2', 'kc705').effectiveTarget!
-            as FpgaTarget;
-    expect(t.clockNPortName, 'clk_n');
-    expect(t.speedGrade, '2');
-    final h =
-        t.toHarborTarget(topCell: 'x', frequency: 75000000) as HarborFpgaTarget;
-    expect(h.clockNPortName, 'clk_n');
-    expect(h.speedGrade, '2');
-  });
+  test(
+    'an explicit kc705 target takes the board clock and keeps its speed',
+    () {
+      final t =
+          withTarget(
+                'spartan7:xc7k325t:ffg900:speed=2',
+                'kc705',
+              ).effectiveTarget!
+              as FpgaTarget;
+      expect(t.clockNPortName, 'clk_n');
+      expect(t.speedGrade, '2');
+      final h =
+          t.toHarborTarget(topCell: 'x', frequency: 75000000)
+              as HarborFpgaTarget;
+      expect(h.clockNPortName, 'clk_n');
+      expect(h.speedGrade, '2');
+    },
+  );
 
   test('an explicit target without a speed takes the board speed grade', () {
     final t =
@@ -121,4 +128,60 @@ void main() {
       );
     }
   }, timeout: const Timeout(Duration(minutes: 30)));
+
+  test('the dram register page is io and not memory or a dma target', () async {
+    final cfg = _kc705(
+      extra: [
+        Device.parse('dram:0x80000000:1G:kc705:train=hw'),
+        Device.parse('sdio:0x10001000:dma=true'),
+      ],
+    );
+    const gib = 0x40000000;
+    final pma = cfg.buildPmaConfig();
+    final mem = pma.lookup(0x80000000)!;
+    expect(mem.size, gib - 4096);
+    final page = pma.lookup(0x80000000 + gib - 4096)!;
+    expect(page.memoryType, HarborPmaMemoryType.io);
+    expect(page.size, 4096);
+    final soc = await cfg.buildSoC();
+    await soc.build();
+  }, timeout: const Timeout(Duration(minutes: 30)));
+
+  test('a dram without an spd source keeps its full size', () {
+    final cfg = _kc705();
+    final m = MemoryRegion.parse('0x80000000:256M:dram');
+    expect(cfg.usableSize(m), m.size);
+  });
+
+  test('a simulation target keeps the full dram size', () {
+    final cfg = RiverGenIpConfig(
+      name: 'estuary_v1',
+      cores: const ['rc1-f'],
+      interconnect: 'axi',
+      clockFrequency: 75000000,
+      boardName: 'kc705',
+      target: const SimTarget(),
+      devices: [
+        Device.parse('sram:0x08000000:64K'),
+        Device.parse('dram:0x80000000:1G:kc705:train=hw'),
+      ],
+    );
+    const gib = 0x40000000;
+    final pma = cfg.buildPmaConfig();
+    expect(pma.lookup(0x80000000)!.size, gib);
+    expect(
+      pma.lookup(0x80000000 + gib - 4096)!.memoryType,
+      isNot(HarborPmaMemoryType.io),
+    );
+  });
+
+  test('a runtime trained dram with no board keeps its full size', () {
+    final cfg = _kc705(
+      extra: [Device.parse('dram:0x80000000:256M:train=runtime')],
+    );
+    const size = 0x10000000;
+    final pma = cfg.buildPmaConfig();
+    expect(pma.lookup(0x80000000)!.size, size);
+    expect(pma.lookup(0x80000000 + size - 4096)!.size, size);
+  });
 }
