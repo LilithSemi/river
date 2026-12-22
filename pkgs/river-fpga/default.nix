@@ -85,7 +85,9 @@ lib.extendMkDerivation {
           ./nextpnr-sa-self-bound-bel.patch
         ];
       });
-      xrayDb = "${xilinxNextpnr}/share/nextpnr/external/prjxray-db";
+      # The prjxray-db in the nextpnr tree is older and has no per-drive rows
+      # for HP bank LVCMOS outputs, which this nextpnr writes.
+      xrayDb = "${openxc7.prjxray-db}";
       pyPkgs = openxc7Nixpkgs.python312Packages;
       # prjxray's fasm2frames is a bare python script. Reproduce the openXC7
       # devShell PYTHONPATH so its fasm/prjxray/textx imports resolve.
