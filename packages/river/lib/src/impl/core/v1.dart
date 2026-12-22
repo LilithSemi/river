@@ -14,12 +14,12 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
   static HarborL1CacheConfig _rc1L1() =>
       HarborL1CacheConfig.split(iSize: 64, dSize: 256, ways: 1, lineSize: 8);
 
-  /// Application-tier caches: 16 KiB of instructions and 16 KiB of data in
+  /// Application-tier caches: 32 KiB of instructions and 32 KiB of data in
   /// block RAM, with 32 byte lines. A miss fills its line with one burst of
   /// four words.
   static HarborL1CacheConfig _rc1ApplicationL1() => HarborL1CacheConfig.split(
-    iSize: 16384,
-    dSize: 16384,
+    iSize: 32768,
+    dSize: 32768,
     ways: 1,
     lineSize: 32,
   );
