@@ -58,6 +58,13 @@ let
       "uart:0x10000000:ns16550a"
     ];
   };
+
+  # Estuary: the family above Delta. Version 1 starts as Delta V1 on a faster
+  # part, so it takes the Delta base and only renames it.
+  estuary-v1-base = delta-v1-base // {
+    socName = "estuary_v1";
+    interconnect = "axi";
+  };
 in
 {
   creek-v1-orangecrab = {
@@ -236,6 +243,51 @@ in
           "sdio_sd_dat2=K1 LVCMOS33 PULLMODE=UP"
           "sdio_sd_dat3=K2 LVCMOS33 PULLMODE=UP"
           "sdio_sd_cd=N5 LVCMOS33 PULLMODE=UP"
+        ];
+      }
+    );
+  };
+
+  # Xilinx KC705 (xc7k325t-2 ffg900, 200 MHz differential oscillator). The
+  # 1 GB SODIMM reads its SPD over I2C. The bitstream loads over JTAG only.
+  estuary-v1-kc705 = {
+    placer = "static";
+    seed = 2;
+    routerSettings = {
+      "router2/estimateWeight" = "1.0";
+      "router2/histCongWeight" = "0.300000";
+      "router2/initCurrCongWeight" = "5.000000";
+      "router2/currCongWeightMult" = "0.000000";
+    };
+    ip = river-hdl.mkSoC (
+      estuary-v1-base
+      // {
+        target = "spartan7:xc7k325t:ffg900:speed=2";
+        board = "kc705";
+        clockFreq = 75000000;
+        oscFreq = 200000000;
+        memories = [
+          "0x20000000:16M:flash:kc705"
+          "0x08000000:64K:sram"
+          "0x80000000:1G:dram:kc705:train=hw"
+        ];
+        devices = estuary-v1-base.devices ++ [
+          "sdio:0x10001000:dma=true,samplefall=false,cd-inverted=true"
+          "debug-jtag:triggers=4"
+        ];
+        bootProgram = "xipboot";
+        pins = [
+          "clk=AD12 DIFF_SSTL15"
+          "clk_n=AD11 DIFF_SSTL15"
+          "uart_tx=uart@tx:K24 LVCMOS25"
+          "uart_rx=uart@rx:M19 LVCMOS25"
+          "sdio_sd_clk=AB23 LVCMOS25"
+          "sdio_sd_cmd=AB22 LVCMOS25 PULLTYPE=PULLUP"
+          "sdio_sd_dat0=AC20 LVCMOS25 PULLTYPE=PULLUP"
+          "sdio_sd_dat1=AA23 LVCMOS25 PULLTYPE=PULLUP"
+          "sdio_sd_dat2=AA22 LVCMOS25 PULLTYPE=PULLUP"
+          "sdio_sd_dat3=AC21 LVCMOS25 PULLTYPE=PULLUP"
+          "sdio_sd_cd=AA21 LVCMOS25 PULLTYPE=PULLUP"
         ];
       }
     );
