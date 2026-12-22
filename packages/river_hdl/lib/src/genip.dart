@@ -924,21 +924,56 @@ class FpgaTarget extends Target {
           extraConstraints: extraConstraints,
         );
       case 'spartan7':
-        // Xilinx Spartan-7 via the open-source openXC7 flow (yosys
-        // synth_xilinx + nextpnr-xilinx + prjxray), the only Xilinx flow that
-        // runs natively on this aarch64 box (x86 Vivado/qemu is unavailable).
-        return HarborFpgaTarget.spartan7(
-          device: device,
-          package: package,
-          clockNPortName: clockNPortName,
-          speedGrade: speedGrade ?? '1',
-          frequency: frequency,
-          pinMap: pins,
-          extraConstraints: extraConstraints,
-          useOpenXc7: true,
-          useHimbaechel: true,
-          xilinxLut6Cost: xilinxLut6Cost,
-        );
+        // Xilinx 7-series through the open-source openXC7 flow (yosys
+        // synth_xilinx + nextpnr-xilinx + prjxray). The part prefix picks the
+        // Harbor family. The vendor string stays spartan7 for every family.
+        final prefix = device.toLowerCase();
+        if (prefix.startsWith('xc7s')) {
+          return HarborFpgaTarget.spartan7(
+            device: device,
+            package: package,
+            clockNPortName: clockNPortName,
+            speedGrade: speedGrade ?? '1',
+            frequency: frequency,
+            pinMap: pins,
+            extraConstraints: extraConstraints,
+            useOpenXc7: true,
+            useHimbaechel: true,
+            xilinxLut6Cost: xilinxLut6Cost,
+          );
+        }
+        if (xilinxLut6Cost != null && !prefix.startsWith('xc7s')) {
+          throw UnsupportedError(
+            'The LUT6 cost option is only for Spartan-7 parts: $device',
+          );
+        }
+        if (prefix.startsWith('xc7a')) {
+          return HarborFpgaTarget.artix7(
+            device: device,
+            package: package,
+            clockNPortName: clockNPortName,
+            speedGrade: speedGrade ?? '1',
+            frequency: frequency,
+            pinMap: pins,
+            extraConstraints: extraConstraints,
+            useOpenXc7: true,
+            useHimbaechel: true,
+          );
+        }
+        if (prefix.startsWith('xc7k')) {
+          return HarborFpgaTarget.kintex7(
+            device: device,
+            package: package,
+            clockNPortName: clockNPortName,
+            speedGrade: speedGrade ?? '1',
+            frequency: frequency,
+            pinMap: pins,
+            extraConstraints: extraConstraints,
+            useOpenXc7: true,
+            useHimbaechel: true,
+          );
+        }
+        throw UnsupportedError('Unsupported Xilinx device: $device');
       default:
         throw UnsupportedError('Unknown FPGA vendor: $vendor');
     }
@@ -1701,7 +1736,7 @@ class RiverGenIpConfig {
       HarborFpgaVendor.vivado => 'spartan7',
       HarborFpgaVendor.openXc7 => 'spartan7',
       HarborFpgaVendor.cyclone4 => throw UnsupportedError(
-        'Unknown FPGA vendor: cyclone4',
+        'Unsupported FPGA vendor: cyclone4',
       ),
     };
     final xilinx = vendor == 'spartan7';

@@ -81,6 +81,58 @@ void main() {
     expect(t.xilinxLut6Cost, 5);
   });
 
+  test('the harbor family follows the part prefix', () {
+    HarborFpgaTarget harbor(String part, String pkg) =>
+        FpgaTarget(
+              vendor: 'spartan7',
+              device: part,
+              package: pkg,
+            ).toHarborTarget(topCell: 'x', frequency: 75000000)
+            as HarborFpgaTarget;
+    final k = harbor('xc7k325t', 'ffg900');
+    expect(k.name, startsWith('kintex7-'));
+    expect(k.smallPart, isFalse);
+    final s = harbor('xc7s50', 'csga324');
+    expect(s.name, startsWith('spartan7-'));
+    expect(s.smallPart, isTrue);
+    final a = harbor('XC7A35T', 'cpg236');
+    expect(a.name, startsWith('artix7-'));
+    expect(a.smallPart, isFalse);
+  });
+
+  test('the kc705 board build is a kintex7 target', () {
+    final h =
+        (_kc705().effectiveTarget! as FpgaTarget).toHarborTarget(
+              topCell: 'estuary_v1',
+              frequency: 75000000,
+            )
+            as HarborFpgaTarget;
+    expect(h.name, 'kintex7-xc7k325t');
+  });
+
+  test('a kintex7 target with a lut6 cost throws', () {
+    expect(
+      () => const FpgaTarget(
+        vendor: 'spartan7',
+        device: 'xc7k325t',
+        package: 'ffg900',
+        xilinxLut6Cost: 5,
+      ).toHarborTarget(topCell: 'x', frequency: 75000000),
+      throwsA(isA<UnsupportedError>()),
+    );
+  });
+
+  test('an unknown xilinx part prefix throws', () {
+    expect(
+      () => const FpgaTarget(
+        vendor: 'spartan7',
+        device: 'xc7z020',
+        package: 'clg400',
+      ).toHarborTarget(topCell: 'x', frequency: 75000000),
+      throwsA(isA<UnsupportedError>()),
+    );
+  });
+
   test('a target of another device than the board stays unchanged', () {
     final cfg = withTarget('spartan7:xc7k325t:ffg900:speed=3', 'arty-s7-50');
     expect(identical(cfg.effectiveTarget, cfg.target), isTrue);
