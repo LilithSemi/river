@@ -845,6 +845,9 @@ class FpgaTarget extends Target {
   /// Explicit ECP5 timing grade; null retains the generic target default.
   final String? speedGrade;
 
+  /// The N side of a differential board clock, or null for a single ended one.
+  final String? clockNPortName;
+
   /// Optional ABC9 LUT6 area cost for the openXC7 Xilinx synthesis flow.
   ///
   /// Null leaves Harbor's default Xilinx mapping unchanged. Only Spartan-7
@@ -857,6 +860,7 @@ class FpgaTarget extends Target {
     required this.package,
     this.xilinxLut6Cost,
     this.speedGrade,
+    this.clockNPortName,
   }) : assert(
          xilinxLut6Cost == null || (vendor == 'spartan7' && xilinxLut6Cost > 0),
        );
@@ -894,6 +898,8 @@ class FpgaTarget extends Target {
         return HarborFpgaTarget.spartan7(
           device: device,
           package: package,
+          clockNPortName: clockNPortName,
+          speedGrade: speedGrade ?? '1',
           frequency: frequency,
           pinMap: pins,
           extraConstraints: extraConstraints,
@@ -1638,7 +1644,14 @@ class RiverGenIpConfig {
       HarborFpgaVendor.vivado => 'spartan7',
       HarborFpgaVendor.openXc7 => 'spartan7',
     };
-    return FpgaTarget(vendor: vendor, device: b.device, package: b.package);
+    final xilinx = vendor == 'spartan7';
+    return FpgaTarget(
+      vendor: vendor,
+      device: b.device,
+      package: b.package,
+      speedGrade: xilinx ? b.speedGrade : null,
+      clockNPortName: xilinx ? b.clockNPortName : null,
+    );
   }
 
   /// A board catalog entry turned into a [PinAssignment]. A key shaped like
