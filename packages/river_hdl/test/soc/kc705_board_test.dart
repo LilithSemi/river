@@ -57,4 +57,22 @@ void main() {
     );
     expect(d.pins, want);
   });
+
+  test('a kc705 SoC with DRAM builds the IBUFDS and the SPD pads', () async {
+    final cfg = _kc705(
+      extra: [Device.parse('dram:0x80000000:1G:kc705:train=hw')],
+    );
+    final soc = await cfg.buildSoC();
+    await soc.build();
+    final sv = soc.dumpSystemVerilog();
+    expect(sv, contains('sysclk_ibufds'));
+    expect(sv, contains('HarborOpenDrainPad'));
+    for (final p in ['clk_n', 'i2c_scl', 'i2c_sda', 'i2c_mux_reset_n']) {
+      expect(
+        soc.tryInput(p) ?? soc.tryOutput(p) ?? soc.tryInOut(p),
+        isNotNull,
+        reason: p,
+      );
+    }
+  }, timeout: const Timeout(Duration(minutes: 30)));
 }

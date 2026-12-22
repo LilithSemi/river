@@ -2359,6 +2359,22 @@ class RiverGenIpConfig {
         for (final pad in padPorts) {
           soc.exposePin(ddr, pad, externalName: pad);
         }
+        if (board.config.spd != null) {
+          // The SPD lines are open drain. The board has the pull ups.
+          for (final line in ['scl', 'sda']) {
+            soc.createPort('i2c_$line', PortDirection.inOut);
+            final pad = soc.inOut('i2c_$line');
+            HarborOpenDrainPad(
+              oe: ddr.output('i2c_${line}_oe'),
+              pad: pad,
+              name: 'i2c_${line}_pad',
+            );
+            ddr.input('i2c_${line}_in').srcConnection! <= pad;
+          }
+          if (board.config.spd!.muxResetPin != null) {
+            soc.exposePin(ddr, 'mux_reset_n', externalName: 'i2c_mux_reset_n');
+          }
+        }
       } else if (mem.type == 'flash') {
         // Real SPI NOR flash with XIP: the CPU fetches firmware directly from the
         // part, no on-chip copy. 16MB maps to the W25Q128 (the OrangeCrab/
