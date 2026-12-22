@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:rohd/rohd.dart';
 
 import 'fp_status.dart';
@@ -93,7 +95,6 @@ class IterativeFpArith extends Module {
     Logic selCvt,
     Logic selSingle, {
     Logic? rm,
-    int productSplit = 0,
     this.exponentWidth = 11,
     this.mantissaWidth = 52,
     this.singleExponentWidth = 8,
@@ -105,13 +106,6 @@ class IterativeFpArith extends Module {
     final w = 1 + e + m;
     // Significand bits: the hidden bit and the whole mantissa.
     final n = m + 1;
-    if (productSplit < 0 || productSplit >= n) {
-      throw ArgumentError.value(
-        productSplit,
-        'productSplit',
-        'must be in [0, n)',
-      );
-    }
     // Working register: one carry bit, the significand, then guard, round and
     // sticky. Three low bits are enough because the only case that shifts left
     // by more than one is a cancelling subtract, and such a subtract loses no
@@ -173,7 +167,8 @@ class IterativeFpArith extends Module {
         sFmaAlign = 13,
         sFmaAdd = 14,
         sFmaNorm = 15,
-        sMul = 16;
+        sMul = 16,
+        sSetup = 17;
     Logic st(int v) => Const(v, width: 5);
 
     const opAdd = 0, opMul = 1, opDiv = 2;
@@ -210,6 +205,15 @@ class IterativeFpArith extends Module {
     final special = Logic(name: 'special');
     final specialHold = Logic(name: 'specialHold', width: w);
     final resReg = Logic(name: 'resReg', width: w);
+    // The operand signs and classes, held so that the special cases and the
+    // magnitude order have their own cycle after the unpack.
+    final signAQ = Logic(name: 'signAQ');
+    final signBQ = Logic(name: 'signBQ');
+    final signCQ = Logic(name: 'signCQ');
+    final classA = Logic(name: 'classA', width: 3);
+    final classB = Logic(name: 'classB', width: 3);
+    final classC = Logic(name: 'classC', width: 3);
+    final signalingQ = Logic(name: 'signalingQ');
     final fmaProductBigger = Logic(name: 'fmaProductBigger');
     final fmaCNonZero = Logic(name: 'fmaCNonZero');
     final fmaProductNonZero = Logic(name: 'fmaProductNonZero');
@@ -233,8 +237,6 @@ class IterativeFpArith extends Module {
       oc(opDiv),
       mux<Logic>(selMul | selFma, oc(opMul), oc(opAdd)),
     );
-    final newIsAdd = opNew.eq(oc(opAdd));
-    final newIsMul = opNew.eq(oc(opMul));
 
     final allOne = Const((1 << e) - 1, width: e);
 
@@ -307,99 +309,62 @@ class IterativeFpArith extends Module {
 
     // An add wants the larger magnitude first, so the alignment only ever
     // shifts the right operand and the subtract never borrows. The compare is
-    // Magnitudes sort in encoded exponent/fraction order, including the
-    // subnormal-to-normal boundary. Compare before unpacking so exponent
-    // rebiasing and hidden-bit selection are not on the ordering path.
-    // Conversion uses a synthetic zero addend and never needs a swap.
-    // Compare short groups in parallel to limit the carry chain.
-    Logic magnitudeGte(int magnitudeWidth) {
-      const groupWidth = 16;
-      final lowEnd = magnitudeWidth < groupWidth ? magnitudeWidth : groupWidth;
-      var ordered = rawA.getRange(0, lowEnd).gte(rawB.getRange(0, lowEnd));
-      for (var low = lowEnd; low < magnitudeWidth; low += groupWidth) {
-        final high = low + groupWidth < magnitudeWidth
-            ? low + groupWidth
-            : magnitudeWidth;
-        final a = rawA.getRange(low, high);
-        final b = rawB.getRange(low, high);
-        ordered = a.gt(b) | (a.eq(b) & ordered);
-      }
-      return ordered;
-    }
+    // on the unpacked exponent and significand, including the conversion's
+    // synthetic zero addend. It reads the registers in the setup state, one
+    // cycle after the unpack, and the swap exchanges the registers there.
+    final curIsAdd = curOp.eq(oc(opAdd));
+    final curIsMul = curOp.eq(oc(opMul));
+    final aBigger = expA.gt(expB) | (expA.eq(expB) & sigA.gte(sigB));
+    final swapAB = curIsAdd & ~aBigger;
 
-    final wideOrder = magnitudeGte(w - 1);
-    final rawOrder = dual
-        ? mux<Logic>(narrowA, magnitudeGte(wS - 1), wideOrder)
-        : wideOrder;
-    final aBigger = cvt | rawOrder;
-    final swapAB = (newIsAdd & ~aBigger).named('swapAB');
-
-    final signA = mux<Logic>(swapAB, bSign, ua.sign);
-    final signB = mux<Logic>(swapAB, ua.sign, bSign);
-    final sigAload = mux<Logic>(swapAB, bSig, ua.sig);
-    final sigBload = mux<Logic>(swapAB, ua.sig, bSig);
-    // Equal encoded exponents unpack to the same value. Only the
-    // significand and sign need the fraction comparison to break the tie.
-    final wideExpLess = rawA.getRange(m, w - 1).lt(rawB.getRange(m, w - 1));
-    final expLess = dual
-        ? mux<Logic>(
-            narrowA,
-            rawA.getRange(mS, wS - 1).lt(rawB.getRange(mS, wS - 1)),
-            wideExpLess,
-          )
-        : wideExpLess;
-    final swapExp = (newIsAdd & ~cvt & expLess).named('swapExp');
-    final expAload = mux<Logic>(swapExp, bExp, ua.exp);
-    final expBload = mux<Logic>(swapExp, ua.exp, bExp);
-    final aNaN = ua.isNaN;
-    final bNaNs = bNaN;
-    final aInf = ua.isInf;
-    final bInfs = bInf;
-    final aZero = ua.isZero;
-    final bZero = bZeroRaw;
+    final signA = mux<Logic>(swapAB, signBQ, signAQ);
+    final aNaN = classA[2];
+    final aInf = classA[1];
+    final aZero = classA[0];
+    final bNaNs = classB[2];
+    final bInfs = classB[1];
+    final bZero = classB[0];
+    final cNaN = classC[2];
+    final cInf = classC[1];
+    final cZero = classC[0];
 
     // Special operands. Every special answer is a constant, so the whole
     // family costs one narrow mux and no wide one. An add with ONE zero
     // operand is not special: it runs the ordinary path with a zero addend,
     // which re-rounds the other operand at the destination format. That is
     // what a convert needs. FMA handles its three-operand specials separately.
-    final xorSign = ua.sign ^ bSign;
+    // Each test reads the class registers and does not need the swap.
+    final xorSign = signAQ ^ signBQ;
     final anyNaN = aNaN | bNaNs;
     final mulBad = (aInf & bZero) | (bInfs & aZero);
     final divBad = (aInf & bInfs) | (aZero & bZero);
     final addBad = aInf & bInfs & xorSign;
     final opBad = mux<Logic>(
-      newIsAdd,
+      curIsAdd,
       addBad,
-      mux<Logic>(newIsMul, mulBad, divBad),
+      mux<Logic>(curIsMul, mulBad, divBad),
     );
     final isNaNres = anyNaN | opBad;
-    // An add gives an infinity when either operand is infinite.
-    // Divide by zero gives an infinity too.
+    // An add gives an infinity when one operand is infinite. Divide by zero
+    // gives an infinity too.
     final isInfRes =
-        ~isNaNres &
-        mux<Logic>(
-          newIsAdd,
-          aInf | bInfs,
-          mux<Logic>(newIsMul, aInf | bInfs, aInf | bZero),
-        );
+        ~isNaNres & mux<Logic>(curIsAdd | curIsMul, aInf | bInfs, aInf | bZero);
     // Opposite-sign zeros give -0 only for RDN; like-sign zeros keep their sign.
-    // Initial special cases use the incoming mode, before it is latched.
-    final roundDown = roundingInput.eq(Const(2, width: 3));
-    final addZeroSign = (ua.sign & bSign) | (roundDown & (ua.sign | bSign));
+    final roundDown = roundingMode.eq(Const(2, width: 3));
+    final addZeroSign = (signAQ & signBQ) | (roundDown & (signAQ | signBQ));
     final constSign =
         ~isNaNres &
         mux<Logic>(
-          newIsAdd,
+          curIsAdd,
           mux<Logic>(
             aInf | bInfs,
-            mux<Logic>(aInf, ua.sign, bSign),
+            mux<Logic>(aInf, signAQ, signBQ),
             addZeroSign,
           ),
           xorSign,
         );
     final specHit = mux<Logic>(
-      newIsAdd,
+      curIsAdd,
       anyNaN | aInf | bInfs | (aZero & bZero),
       anyNaN | opBad | aInf | bInfs | aZero | bZero,
     );
@@ -424,27 +389,26 @@ class IterativeFpArith extends Module {
       Const(0, width: mS - 1),
     ].swizzle();
     final specVal = dual
-        ? mux<Logic>(narrowOut, constNarrow(), constWide())
+        ? mux<Logic>(dstNarrow, constNarrow(), constWide())
         : constWide();
 
     // Three-operand FMA special cases must be resolved before rounding. A
     // finite product that exceeds the output range is not an infinity here.
-    final fmaProductSign = ua.sign ^ ub.sign ^ selNegA;
-    final fmaProductInf = (ua.isInf | ub.isInf) & ~anyNaN & ~mulBad;
-    final fmaInvalidSum = fmaProductInf & uc.isInf & (fmaProductSign ^ uc.sign);
-    final fmaNaN = anyNaN | uc.isNaN | mulBad | fmaInvalidSum;
-    final fmaInf = ~fmaNaN & (fmaProductInf | uc.isInf);
-    final fmaZero = (ua.isZero | ub.isZero) & uc.isZero;
+    final fmaProductSign = signAQ ^ signBQ ^ selNegA;
+    final fmaProductInf = (aInf | bInfs) & ~anyNaN & ~mulBad;
+    final fmaInvalidSum = fmaProductInf & cInf & (fmaProductSign ^ signCQ);
+    final fmaNaN = anyNaN | cNaN | mulBad | fmaInvalidSum;
+    final fmaInf = ~fmaNaN & (fmaProductInf | cInf);
+    final fmaZero = (aZero | bZero) & cZero;
     final fmaSign =
         ~fmaNaN &
         mux<Logic>(
           fmaProductInf,
           fmaProductSign,
           mux<Logic>(
-            uc.isInf,
-            uc.sign,
-            (fmaProductSign & uc.sign) |
-                (roundDown & (fmaProductSign | uc.sign)),
+            cInf,
+            signCQ,
+            (fmaProductSign & signCQ) | (roundDown & (fmaProductSign | signCQ)),
           ),
         );
     Logic fmaConstant(bool narrow) {
@@ -464,7 +428,7 @@ class IterativeFpArith extends Module {
     }
 
     final fmaSpecialValue = dual
-        ? mux<Logic>(narrowOut, fmaConstant(true), fmaConstant(false))
+        ? mux<Logic>(dstNarrow, fmaConstant(true), fmaConstant(false))
         : fmaConstant(false);
     final initialSpecial = mux<Logic>(
       selFma,
@@ -477,13 +441,15 @@ class IterativeFpArith extends Module {
     final signalingA = ua.isNaN & ~quietBit(opA);
     final signalingB = ub.isNaN & ~quietBit(opB);
     final signalingC = uc.isNaN & ~quietBit(opC);
-    final invalid = mux<Logic>(
+    final signalingLoad = mux<Logic>(
       selFma,
-      signalingA | signalingB | signalingC | mulBad | fmaInvalidSum,
-      signalingA | (~cvt & signalingB) | opBad,
+      signalingA | signalingB | signalingC,
+      signalingA | (~cvt & signalingB),
     );
+    final invalid =
+        signalingQ | mux<Logic>(selFma, mulBad | fmaInvalidSum, opBad);
     final divideByZero =
-        ~selFma & opNew.eq(oc(opDiv)) & bZero & ~aZero & ~aInf & ~anyNaN;
+        ~selFma & curOp.eq(oc(opDiv)) & bZero & ~aZero & ~aInf & ~anyNaN;
     final initialFlags = fpExceptionFlags(
       invalid: invalid,
       divideByZero: divideByZero,
@@ -529,36 +495,70 @@ class IterativeFpArith extends Module {
     // product of two normalised significands has its top bit in one of two
     // places, and so has the quotient, so each is a two-way shift.
     //
-    // The full 2n-bit significand product. The multiplier maps onto DSP
-    // tiles, and its result goes to a register, so the normalise and sticky
-    // logic after it has its own cycle. The state sMul waits for it.
-    // This datapath register needs no reset: reset returns the controller to
-    // idle, and the product is captured before sLoad can consume it. Keeping
-    // reset off the product also reduces the domain reset's fanout.
-    // ECP5 can register two partial products before the final addition.
-    // sNormB captures stable operands, sMul captures the sum, and sLoad
-    // consumes it, preserving the existing completion cycle (also for FMA).
-    Logic productInput;
-    if (productSplit == 0) {
-      productInput = sigA.zeroExtend(2 * n) * sigB.zeroExtend(2 * n);
-    } else {
-      final lowWidth = n + productSplit;
-      final highWidth = 2 * n - productSplit;
-      final low = flop(
-        clk,
-        sigA.getRange(0, productSplit).zeroExtend(lowWidth) *
-            sigB.zeroExtend(lowWidth),
-      ).named('prodLowQ');
-      final high = flop(
-        clk,
-        sigA.getRange(productSplit, n).zeroExtend(highWidth) *
-            sigB.zeroExtend(highWidth),
-      ).named('prodHighQ');
-      productInput =
-          low.zeroExtend(2 * n) +
-          [high, Const(0, width: productSplit)].swizzle();
+    // The full 2n-bit significand product, in registered stages. A column is
+    // one 24-bit slice of A times all of B. It is a chain of rows, each a
+    // 17-bit slice of B plus the bits above the last row, which is the
+    // cascade a DSP tile has. There is a register after each second row and
+    // one after the sum of the columns. The state sMul waits for them.
+    const aChunk = 24;
+    const bChunk = 17;
+    final mulRows = (n / bChunk).ceil();
+    final mulStages = (mulRows / 2).ceil() + 1;
+    Logic column(Logic a) {
+      final low = <Logic>[];
+      Logic? carry;
+      late Logic top;
+      for (var j = 0; j < mulRows; j++) {
+        final lo = j * bChunk;
+        final hi = math.min(lo + bChunk, n) - 1;
+        final width = a.width + hi - lo + 1;
+        var row = a.zeroExtend(width) * sigB.slice(hi, lo).zeroExtend(width);
+        if (carry != null) row = row + carry.zeroExtend(width);
+        final last = j == mulRows - 1;
+        if (j.isOdd || last) row = flop(clk, row);
+        if (last) {
+          top = row;
+        } else {
+          final bits = row.slice(bChunk - 1, 0);
+          low.add(j.isOdd ? bits : flop(clk, bits));
+          carry = row.slice(width - 1, bChunk);
+        }
+      }
+      return [top, ...low.reversed].swizzle();
     }
-    final prod = flop(clk, productInput).named('prodQ');
+
+    Logic? columnSum;
+    for (var lo = 0; lo < n; lo += aChunk) {
+      final hi = math.min(lo + aChunk, n) - 1;
+      final shifted = [
+        column(sigA.slice(hi, lo)),
+        if (lo > 0) Const(0, width: lo),
+      ].swizzle().zeroExtend(2 * n);
+      columnSum = columnSum == null ? shifted : columnSum + shifted;
+    }
+    final prod = flop(clk, columnSum!).named('prodQ');
+    // Cycles since the last write of a significand register. The product
+    // register is valid when the count reaches the number of stages.
+    final normDoneA = sigA[n - 1] | ~sigA.or();
+    final normDoneB = sigB[n - 1] | ~sigB.or();
+    final mulAge = Logic(name: 'mulAge', width: mulStages.bitLength);
+    mulAge <=
+        flop(
+          clk,
+          mux<Logic>(
+            state.eq(st(sIdle)) |
+                state.eq(st(sSetup)) |
+                (state.eq(st(sNormA)) & ~normDoneA) |
+                (state.eq(st(sNormB)) & ~normDoneB),
+            Const(0, width: mulAge.width),
+            mux<Logic>(
+              mulAge.eq(Const(mulStages, width: mulAge.width)),
+              mulAge,
+              mulAge + 1,
+            ),
+          ),
+          reset: reset,
+        );
     final prodHi = prod[2 * n - 1];
     final mulR = [
       Const(0),
@@ -595,6 +595,7 @@ class IterativeFpArith extends Module {
       ~fmaExponent[expW - 1],
       fmaExponent.gt(fmaCExponent),
     );
+    // The compare goes to a register in the state before the setup.
     final productBiggerNow =
         ~fmaC.or() |
         (fmaProduct.or() &
@@ -664,12 +665,15 @@ class IterativeFpArith extends Module {
       lsb: lBit,
     );
     final roundedNow = sigOut.zeroExtend(n + 1) + roundUp.zeroExtend(n + 1);
+    // The round carries out when it adds to a significand of all ones.
     final roundCarryNow =
         roundUp &
         (dual
             ? mux<Logic>(dstNarrow, rw.slice(ww - 2, loS).and(), sigOutW.and())
             : sigOutW.and());
-    // The last denormalize cycle holds rw before the round state.
+    // The pack reads the rounded significand from a register. The working
+    // register does not change in the cycle before the round state, so the
+    // register has the value of that state.
     final rounded = flop(clk, roundedNow).named('roundedQ');
     final roundCarry = dual
         ? mux<Logic>(dstNarrow, rounded[nS], rounded[n])
@@ -778,10 +782,12 @@ class IterativeFpArith extends Module {
           sgn < 0,
           effSub < 0,
           curOp < 0,
+          fmaProduct < 0,
+          fmaExponent < 0,
           fmaC < 0,
           fmaCExponent < 0,
-          // FMA scratch is loaded before use: product/exponent in sLoad,
-          // large/work in sFmaSetup. Resetting the controller is sufficient.
+          fmaLarge < 0,
+          fmaWork < 0,
           dstNarrow < 0,
           roundingMode < 0,
           flagsReg < 0,
@@ -790,6 +796,13 @@ class IterativeFpArith extends Module {
           special < 0,
           specialHold < 0,
           resReg < 0,
+          signAQ < 0,
+          signBQ < 0,
+          signCQ < 0,
+          classA < 0,
+          classB < 0,
+          classC < 0,
+          signalingQ < 0,
           fmaProductBigger < 0,
           fmaCNonZero < 0,
           fmaProductNonZero < 0,
@@ -801,27 +814,43 @@ class IterativeFpArith extends Module {
                 start,
                 then: [
                   curOp < opNew,
-                  sgn < mux<Logic>(newIsAdd, signA, xorSign),
-                  effSub < (newIsAdd & xorSign),
-                  sigA < sigAload,
-                  sigB < sigBload,
-                  expA < expAload,
-                  expB < expBload,
+                  sigA < ua.sig,
+                  sigB < bSig,
+                  expA < ua.exp,
+                  expB < bExp,
+                  signAQ < ua.sign,
+                  signBQ < bSign,
+                  signCQ < uc.sign,
+                  classA < [ua.isNaN, ua.isInf, ua.isZero].swizzle(),
+                  classB < [bNaN, bInf, bZeroRaw].swizzle(),
+                  classC < [uc.isNaN, uc.isInf, uc.isZero].swizzle(),
+                  signalingQ < signalingLoad,
                   dstNarrow < narrowOut,
                   roundingMode < roundingInput,
                   flagsReg < 0,
-                  specialFlags < initialFlags,
                   tinyAfterRounding < 0,
                   fmaC < uc.sig,
                   fmaCExponent < uc.exp,
-                  special < initialSpecial,
-                  specialHold < mux<Logic>(selFma, fmaSpecialValue, specVal),
-                  If(
-                    initialSpecial,
-                    then: [state < sRound],
-                    orElse: [state < sNormA],
-                  ),
+                  state < sSetup,
                 ],
+              ),
+            ]),
+            // Order the two magnitudes of an add and settle the special
+            // cases, from the registers the unpack wrote.
+            CaseItem(st(sSetup), [
+              sgn < mux<Logic>(curIsAdd, signA, xorSign),
+              effSub < (curIsAdd & xorSign),
+              If(
+                swapAB,
+                then: [sigA < sigB, sigB < sigA, expA < expB, expB < expA],
+              ),
+              specialFlags < initialFlags,
+              special < initialSpecial,
+              specialHold < mux<Logic>(selFma, fmaSpecialValue, specVal),
+              If(
+                initialSpecial,
+                then: [state < sRound],
+                orElse: [state < sNormA],
               ),
             ]),
             // Shift a subnormal up until the hidden bit appears. A normal
@@ -830,7 +859,7 @@ class IterativeFpArith extends Module {
             // zero significand on purpose.
             CaseItem(st(sNormA), [
               If(
-                sigA[n - 1] | ~sigA.or(),
+                normDoneA,
                 then: [state < sNormB],
                 orElse: [
                   sigA < [sigA.slice(n - 2, 0), Const(0)].swizzle(),
@@ -840,13 +869,13 @@ class IterativeFpArith extends Module {
             ]),
             CaseItem(st(sNormB), [
               If(
-                sigB[n - 1] | ~sigB.or(),
+                normDoneB,
                 then: [
                   Case(
                     curOp,
                     [
-                      // The product register takes the result of the two
-                      // significand registers in this state.
+                      // The significand registers hold their final values
+                      // from here, and the product stages follow them.
                       CaseItem(oc(opMul), [state < sMul]),
                       CaseItem(oc(opDiv), [
                         acc < sigA.zeroExtend(n + 2),
@@ -884,7 +913,12 @@ class IterativeFpArith extends Module {
               ),
             ]),
             CaseItem(st(sAddSub), [rw < addRes, state < sNorm]),
-            CaseItem(st(sMul), [state < sLoad]),
+            CaseItem(st(sMul), [
+              If(
+                mulAge.gte(Const(mulStages - 1, width: mulAge.width)),
+                then: [state < sLoad],
+              ),
+            ]),
             CaseItem(st(sLoad), [
               If(
                 selFma,
@@ -906,7 +940,8 @@ class IterativeFpArith extends Module {
               ),
             ]),
             CaseItem(st(sFmaNormC), [
-              // The final normalization cycle holds the operands.
+              // The last cycle of this state changes no operand, so the
+              // register has the compare of the final values.
               fmaProductBigger < productBiggerNow,
               fmaCNonZero < fmaC.or(),
               fmaProductNonZero < fmaProduct.or(),
@@ -923,8 +958,8 @@ class IterativeFpArith extends Module {
               fmaLarge < mux<Logic>(productBigger, fmaPWide, fmaCWide),
               fmaWork < fmaSmall,
               expR < fmaBigExponent,
-              sgn < mux<Logic>(productBigger, fmaProductSign, uc.sign),
-              effSub < (fmaProductSign ^ uc.sign),
+              sgn < mux<Logic>(productBigger, fmaProductSign, signCQ),
+              effSub < (fmaProductSign ^ signCQ),
               cnt < fmaCap.getRange(0, cntW),
               state < sFmaAlign,
             ]),

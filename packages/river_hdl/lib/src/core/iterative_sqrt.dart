@@ -154,14 +154,21 @@ class IterativeFpSqrt extends Module {
         ? mux<Logic>(narrow, narrowMan[mN - 1], wideMan[m - 1])
         : wideMan[m - 1];
     final invalid = (isNaN & ~quiet) | (sign & ~isZero & ~isNaN);
-    final isSpecial = isNaN | isInf | isZero | sign;
+    // The class of the operand: NaN, infinity, zero, sign. The special answer
+    // reads this register, one cycle after the load.
+    final classQ = Logic(name: 'classQ', width: 4);
+    final heldNaN = classQ[3];
+    final heldInf = classQ[2];
+    final heldZero = classQ[1];
+    final heldSign = classQ[0];
+    final isSpecial = heldNaN | heldInf | heldZero | heldSign;
     // The root of a NaN, and of any negative number that is not -0, is the
     // canonical quiet NaN. +infinity gives itself; +-0 keeps its sign. Each
     // one is a constant, so the pack below builds it from two flags instead of
     // carrying the operand through a wide mux.
-    final resNaN = isNaN | (sign & ~isZero);
-    final resInf = ~resNaN & isInf;
-    final resSign = ~resNaN & sign;
+    final resNaN = heldNaN | (heldSign & ~heldZero);
+    final resInf = ~resNaN & heldInf;
+    final resSign = ~resNaN & heldSign;
     final specWide = [
       resSign,
       mux<Logic>(
@@ -232,21 +239,13 @@ class IterativeFpSqrt extends Module {
       sticky: rem.or(),
       lsb: root[0],
     );
-    // Keep the late rounding decision out of the mantissa carry chain.
-    final rounded = mux<Logic>(
-      roundUp,
-      root.zeroExtend(n + 1) + Const(1, width: n + 1),
-      root.zeroExtend(n + 1),
-    );
-    final carry = root.and() & roundUp;
+    final rounded = root.zeroExtend(n + 1) + roundUp.zeroExtend(n + 1);
+    final carry = rounded[n];
     // The result exponent is floor(E/2), so the working exponent shifts right
     // arithmetically. Its low bit says the input needed a doubling first.
     final expHalf = [expA[expW - 1], expA.slice(expW - 1, 1)].swizzle();
-    final expBiased = mux<Logic>(
-      carry,
-      expHalf + Const(bias + 1, width: expW),
-      expHalf + Const(bias, width: expW),
-    );
+    final expBiased =
+        expHalf + Const(bias, width: expW) + carry.zeroExtend(expW);
     final computedWide = [
       Const(0),
       expBiased.slice(e - 1, 0),
@@ -269,17 +268,12 @@ class IterativeFpSqrt extends Module {
         sticky: stickyN,
         lsb: root[lowN],
       );
-      final roundedN = mux<Logic>(
-        roundUpN,
-        sigN.zeroExtend(nN + 1) + Const(1, width: nN + 1),
-        sigN.zeroExtend(nN + 1),
-      );
-      final carryN = sigN.and() & roundUpN;
-      final expN = mux<Logic>(
-        carryN,
-        expHalf + Const(bias - expOffset + 1, width: expW),
-        expHalf + Const(bias - expOffset, width: expW),
-      );
+      final roundedN = sigN.zeroExtend(nN + 1) + roundUpN.zeroExtend(nN + 1);
+      final carryN = roundedN[nN];
+      final expN =
+          expHalf +
+          Const(bias - expOffset, width: expW) +
+          carryN.zeroExtend(expW);
       computed = mux<Logic>(
         narrowOut,
         [
@@ -294,9 +288,13 @@ class IterativeFpSqrt extends Module {
       computed = computedWide;
     }
 
+    // The answer goes through a register, so the done state takes one cycle
+    // before it reports. The root and the remainder do not change there.
+    final inDone = state.eq(Const(sDone, width: 2));
     busy <= state.neq(Const(sIdle, width: 2));
-    done <= state.eq(Const(sDone, width: 2));
-    result <= mux<Logic>(special, specialHold, computed);
+    done <= inDone & flop(clk, inDone, reset: reset).named('doneQ');
+    result <=
+        flop(clk, mux<Logic>(special, specialHold, computed)).named('resultQ');
     final inexact = dual
         ? mux<Logic>(
             narrowOut,
@@ -305,11 +303,14 @@ class IterativeFpSqrt extends Module {
           )
         : rem.or();
     flags <=
-        mux<Logic>(
-          special,
-          fpExceptionFlags(invalid: invalidHold),
-          fpExceptionFlags(inexact: inexact),
-        );
+        flop(
+          clk,
+          mux<Logic>(
+            special,
+            fpExceptionFlags(invalid: invalidHold),
+            fpExceptionFlags(inexact: inexact),
+          ),
+        ).named('flagsQ');
 
     // Entry into the run phase: X is the significand, doubled when the working
     // exponent is odd, and the radicand is X shifted up by the mantissa width.
@@ -335,6 +336,7 @@ class IterativeFpSqrt extends Module {
           narrowOut < 0,
           roundingMode < 0,
           invalidHold < 0,
+          classQ < 0,
         ],
         orElse: [
           Case(state, [
@@ -342,8 +344,8 @@ class IterativeFpSqrt extends Module {
               If(
                 start,
                 then: [
-                  special < isSpecial,
-                  specialHold < specialVal,
+                  special < 0,
+                  classQ < [isNaN, isInf, isZero, sign].swizzle(),
                   narrowOut < narrow,
                   roundingMode < roundingInput,
                   invalidHold < invalid,
@@ -354,19 +356,26 @@ class IterativeFpSqrt extends Module {
                   // its exponent starts at the smallest normal one.
                   sig < sigLoad,
                   expA < mux<Logic>(isSub, expSub, expNormal),
-                  If(isSpecial, then: [state < sDone], orElse: [state < sNorm]),
+                  state < sNorm,
                 ],
               ),
             ]),
             // Shift a subnormal up until the hidden bit appears. A normal
-            // operand passes through in one cycle.
+            // operand passes through in one cycle. A special operand ends
+            // here with its constant answer.
             CaseItem(Const(sNorm, width: 2), [
               If(
-                sig[n - 1],
-                then: [rad < radLoad, state < sRun],
+                isSpecial,
+                then: [special < 1, specialHold < specialVal, state < sDone],
                 orElse: [
-                  sig < [sig.slice(n - 2, 0), Const(0)].swizzle(),
-                  expA < expA - 1,
+                  If(
+                    sig[n - 1],
+                    then: [rad < radLoad, state < sRun],
+                    orElse: [
+                      sig < [sig.slice(n - 2, 0), Const(0)].swizzle(),
+                      expA < expA - 1,
+                    ],
+                  ),
                 ],
               ),
             ]),

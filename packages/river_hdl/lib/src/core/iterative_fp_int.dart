@@ -27,9 +27,10 @@ import 'fp_status.dart';
 /// significand and the low bits fill with zeros, which is why there is no
 /// widening converter in front of this unit.
 ///
-/// The integer side reports a magnitude with a round and a sticky bit rather
-/// than a rounded integer, because the caller applies the RISC-V rounding mode
-/// and the saturation rules; see `roundSatFpToInt` in `exec.dart`.
+/// The integer side reports the truncated magnitude with a round and a sticky
+/// bit. It also reports, from registers, that magnitude rounded in the
+/// instruction's mode, its negation and the class of the source. The caller
+/// applies the saturation rules. See `satFpToInt` in `exec.dart`.
 ///
 /// Handshake (level-based, the same one [IterativeFpSqrt] uses): hold [start]
 /// high with the operands valid; while idle the unit latches them and begins.
@@ -67,6 +68,18 @@ class IterativeFpIntConvert extends Module {
   /// True when the magnitude does not fit, that is when |f| >= 2^intWidth.
   Logic get overflow => output('overflow');
 
+  /// The magnitude rounded in the instruction's mode, and its two's
+  /// complement. [roundedOverflow] also covers a carry out of the rounding.
+  Logic get roundedMag => output('roundedMag');
+  Logic get negatedMag => output('negatedMag');
+  Logic get roundedOverflow => output('roundedOverflow');
+  Logic get inexact => output('inexact');
+
+  /// The sign and the class of the float source, held from the start.
+  Logic get srcSign => output('srcSign');
+  Logic get srcNaN => output('srcNaN');
+  Logic get srcInf => output('srcInf');
+
   IterativeFpIntConvert(
     Logic clk,
     Logic reset,
@@ -77,6 +90,7 @@ class IterativeFpIntConvert extends Module {
     Logic toInt,
     Logic narrow, {
     Logic? rm,
+    Logic? intRm,
     this.exponentWidth = 11,
     this.mantissaWidth = 52,
     this.narrowExponentWidth = 8,
@@ -120,6 +134,17 @@ class IterativeFpIntConvert extends Module {
     final roundBit = addOutput('roundBit');
     final sticky = addOutput('sticky');
     final overflow = addOutput('overflow');
+    // The mode of a float to integer convert, when it is not [rm].
+    final intRoundingInput = intRm == null
+        ? roundingInput
+        : addInput('intRm', intRm, width: 3);
+    final roundedMagOut = addOutput('roundedMag', width: intWidth);
+    final negatedMagOut = addOutput('negatedMag', width: intWidth);
+    final roundedOverflow = addOutput('roundedOverflow');
+    final inexactOut = addOutput('inexact');
+    final srcSign = addOutput('srcSign');
+    final srcNaN = addOutput('srcNaN');
+    final srcInf = addOutput('srcInf');
 
     const sIdle = 0, sNormInt = 1, sShiftFp = 2, sRound = 3, sDone = 4;
     Logic st(int v) => Const(v, width: 3);
@@ -136,6 +161,9 @@ class IterativeFpIntConvert extends Module {
     final resReg = Logic(name: 'resReg', width: w);
     final roundingMode = Logic(name: 'roundingMode', width: 3);
     final flagsReg = Logic(name: 'flagsReg', width: 5);
+    final srcSignQ = Logic(name: 'srcSignQ');
+    final srcNaNQ = Logic(name: 'srcNaNQ');
+    final srcInfQ = Logic(name: 'srcInfQ');
 
     // ------------------------------------------------------- integer to float
 
@@ -160,6 +188,13 @@ class IterativeFpIntConvert extends Module {
     final narrowMan = dual ? fpIn.slice(mN - 1, 0) : wideMan;
     final narrowExp0 = ~narrowExp.or();
     final fpExp0 = dual ? mux(narrow, narrowExp0, wideExp0) : wideExp0;
+    final fpExpMax = dual
+        ? mux(narrow, narrowExp.and(), wideExp.and())
+        : wideExp.and();
+    final fpMan0 = dual
+        ? mux(narrow, ~narrowMan.or(), ~wideMan.or())
+        : ~wideMan.or();
+    final fpSign = dual ? mux(narrow, fpIn[wN - 1], fpIn[w - 1]) : fpIn[w - 1];
     // A subnormal carries no hidden bit and behaves as the smallest normal
     // exponent, which puts it far below one, so it shifts entirely into the
     // sticky bit. A narrow source widens here exactly: its mantissa moves up
@@ -247,7 +282,13 @@ class IterativeFpIntConvert extends Module {
       sticky: sBit,
       lsb: lBit,
     );
-    final rounded = sigOut.zeroExtend(n + 1) + roundUp.zeroExtend(n + 1);
+    // The pack reads the rounded significand from a register. The normalise
+    // state does not change the value in its last cycle, so the register has
+    // the value of the round state.
+    final rounded = flop(
+      clk,
+      sigOut.zeroExtend(n + 1) + roundUp.zeroExtend(n + 1),
+    ).named('roundedSigQ');
     final carry = dual ? mux(narrowOut, rounded[nN], rounded[n]) : rounded[n];
     final expFin = expv + carry.zeroExtend(expW);
     // A magnitude below 2^intWidth cannot overflow either float format and
@@ -281,6 +322,44 @@ class IterativeFpIntConvert extends Module {
     sticky <= val[0];
     overflow <= ovfHold;
 
+    // Float to integer rounding. The shift state holds the last value for one
+    // cycle, so these registers are valid in the done state. The negation is
+    // ~(mag + up) + 1 = ~mag + ~up, which is one carry chain and not two.
+    final truncMag = val.slice(vw - 1, 2);
+    final intDirected = val[1] | val[0];
+    final intUp = mux(
+      intRoundingInput.eq(Const(1, width: 3)),
+      Const(0),
+      mux(
+        intRoundingInput.eq(Const(2, width: 3)),
+        srcSignQ & intDirected,
+        mux(
+          intRoundingInput.eq(Const(3, width: 3)),
+          ~srcSignQ & intDirected,
+          mux(
+            intRoundingInput.eq(Const(4, width: 3)),
+            val[1],
+            val[1] & (val[0] | truncMag[0]),
+          ),
+        ),
+      ),
+    );
+    final roundedQ = flop(
+      clk,
+      truncMag.zeroExtend(intWidth + 1) + intUp.zeroExtend(intWidth + 1),
+    ).named('roundedQ');
+    final negatedQ = flop(
+      clk,
+      ~truncMag + (~intUp).zeroExtend(intWidth),
+    ).named('negatedQ');
+    roundedMagOut <= roundedQ.slice(intWidth - 1, 0);
+    negatedMagOut <= negatedQ;
+    roundedOverflow <= ovfHold | roundedQ[intWidth];
+    inexactOut <= flop(clk, intDirected).named('inexactQ');
+    srcSign <= srcSignQ;
+    srcNaN <= srcNaNQ;
+    srcInf <= srcInfQ;
+
     Sequential(clk, [
       If(
         reset,
@@ -297,6 +376,9 @@ class IterativeFpIntConvert extends Module {
           resReg < 0,
           roundingMode < 0,
           flagsReg < 0,
+          srcSignQ < 0,
+          srcNaNQ < 0,
+          srcInfQ < 0,
         ],
         orElse: [
           Case(state, [
@@ -315,6 +397,9 @@ class IterativeFpIntConvert extends Module {
                       cnt < fpAmt.getRange(0, cntW),
                       ovfHold < fpOvf,
                       sgn < fpIn[w - 1],
+                      srcSignQ < fpSign,
+                      srcNaNQ < (fpExpMax & ~fpMan0),
+                      srcInfQ < (fpExpMax & fpMan0),
                       state < sShiftFp,
                     ],
                     orElse: [

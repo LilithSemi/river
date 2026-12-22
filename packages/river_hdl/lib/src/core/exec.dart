@@ -2149,7 +2149,6 @@ abstract class ExecutionUnit extends Module {
           selMul,
           selCvt,
           selSingle,
-          productSplit: fpProductSplit,
           exponentWidth: 11,
           mantissaWidth: 52,
           rm: fpUnitRm,
@@ -2208,9 +2207,6 @@ abstract class ExecutionUnit extends Module {
           selMul,
           selCvt,
           selSingle,
-          // The target's binary64 split may exceed a native binary32
-          // significand. Use balanced 12-bit halves in that configuration.
-          productSplit: fpProductSplit >= 24 ? 12 : fpProductSplit,
           exponentWidth: 8,
           mantissaWidth: 23,
           rm: fpUnitRm,

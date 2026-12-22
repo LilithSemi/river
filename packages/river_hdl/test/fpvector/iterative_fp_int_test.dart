@@ -380,4 +380,120 @@ void main() {
       expect(got[i].sticky, ref.sticky, reason: 'sticky job $i: ${srcs[i]}');
     }
   }, timeout: const Timeout(Duration(minutes: 20)));
+
+  // The registers the execution unit reads, against the truncated magnitude
+  // and the round and sticky bits that the cases above prove.
+  test('rounded magnitude registers follow each rounding mode', () async {
+    final clk = SimpleClockGenerator(10).clk;
+    final reset = Logic();
+    final start = Logic();
+    final fpIn = Logic(width: 64);
+    final narrow = Logic();
+    final rm = Logic(width: 3);
+    final dut = IterativeFpIntConvert(
+      clk,
+      reset,
+      start,
+      fpIn,
+      Const(0, width: 64),
+      Const(0),
+      Const(1),
+      narrow,
+      rm: rm,
+    );
+    await dut.build();
+    reset.inject(1);
+    start.inject(0);
+    fpIn.inject(0);
+    narrow.inject(0);
+    rm.inject(0);
+    unawaited(Simulator.run());
+    for (var i = 0; i < 3; i++) {
+      await clk.nextPosedge;
+    }
+    reset.inject(0);
+    await clk.nextPosedge;
+
+    final rnd = math.Random(4711);
+    final sources = <(int, bool)>[
+      for (final v in [0.0, -0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0.75, 1e18])
+        (f64Bits(v), false),
+      (f64Bits(18446744073709551615.0), false),
+      (f64Bits(1.8446744073709550e19), false),
+      (f64Bits(double.infinity), false),
+      (f64Bits(-double.infinity), false),
+      (f64Bits(double.nan), false),
+      (0x3fc00000, true), // 1.5f
+      (0xbf000000, true), // -0.5f
+      (0x7fc00000, true), // NaN
+      (0xff800000, true), // -infinity
+      for (var i = 0; i < 40; i++)
+        (
+          f64Bits(
+            (rnd.nextBool() ? 1 : -1) *
+                rnd.nextDouble() *
+                math.pow(2.0, rnd.nextInt(70) - 4),
+          ),
+          false,
+        ),
+    ];
+    final mask = (BigInt.one << 64) - BigInt.one;
+    for (final (bits, isNarrow) in sources) {
+      for (final mode in [0, 1, 2, 3, 4]) {
+        fpIn.inject(bits);
+        narrow.inject(isNarrow ? 1 : 0);
+        rm.inject(mode);
+        start.inject(1);
+        var guard = 0;
+        while (dut.done.value.toInt() == 0) {
+          await clk.nextPosedge;
+          guard++;
+          if (guard > 400) {
+            fail('convert never finished');
+          }
+        }
+        final sign = isNarrow ? (bits >> 31) & 1 : (bits >> 63) & 1;
+        final exp = isNarrow ? (bits >> 23) & 0xff : (bits >> 52) & 0x7ff;
+        final man = isNarrow ? bits & 0x7fffff : bits & 0xfffffffffffff;
+        final expMax = exp == (isNarrow ? 0xff : 0x7ff);
+        final mag = dut.intMag.value.toBigInt();
+        final round = dut.roundBit.value.toInt();
+        final sticky = dut.sticky.value.toInt();
+        final up = switch (mode) {
+          1 => 0,
+          2 => sign & (round | sticky),
+          3 => (1 - sign) & (round | sticky),
+          4 => round,
+          _ => round & (sticky | (mag.isOdd ? 1 : 0)),
+        };
+        final rounded = mag + BigInt.from(up);
+        final why =
+            'source ${bits.toRadixString(16)} narrow $isNarrow rm $mode';
+        expect(dut.roundedMag.value.toBigInt(), rounded & mask, reason: why);
+        expect(dut.negatedMag.value.toBigInt(), (-rounded) & mask, reason: why);
+        expect(
+          dut.roundedOverflow.value.toInt(),
+          dut.overflow.value.toInt() | (rounded > mask ? 1 : 0),
+          reason: why,
+        );
+        expect(dut.inexact.value.toInt(), round | sticky, reason: why);
+        expect(dut.srcSign.value.toInt(), sign, reason: why);
+        expect(
+          dut.srcNaN.value.toInt(),
+          expMax && man != 0 ? 1 : 0,
+          reason: why,
+        );
+        expect(
+          dut.srcInf.value.toInt(),
+          expMax && man == 0 ? 1 : 0,
+          reason: why,
+        );
+        start.inject(0);
+        for (var i = 0; i < 2; i++) {
+          await clk.nextPosedge;
+        }
+      }
+    }
+    await Simulator.endSimulation();
+  }, timeout: const Timeout(Duration(minutes: 20)));
 }
