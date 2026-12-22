@@ -46,4 +46,15 @@ void main() {
       expect(f.pins[p], b.pins[p], reason: p);
     }
   });
+
+  test('the kc705 DDR board uses the Harbor SODIMM config and pins', () {
+    final d = DdrBoard.byName['kc705']!;
+    expect(d.config, const HarborDdrConfig.kc705());
+    final want = Map.fromEntries(
+      HarborBoard.get(
+        'kc705',
+      ).pins.entries.where((e) => e.key.startsWith('sdram_')),
+    );
+    expect(d.pins, want);
+  });
 }
