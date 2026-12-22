@@ -5,11 +5,9 @@ import 'package:river/river.dart';
 import 'data_port.dart';
 
 import 'core/csr.dart';
-import 'core/csr_read_response.dart';
 import 'core/fence_flush_control.dart';
 import 'core/mmu.dart';
 import 'core/misaligned_load.dart';
-import 'core/memory_request_buffer.dart';
 import 'core/pipeline.dart';
 import 'inferred_rom.dart';
 
@@ -46,12 +44,10 @@ class RiverCore extends BridgeModule {
     Logic? timeIn,
     List<String> staticInstructions = const [],
     WishboneConfig? busConfig,
-    int? physicalAddressWidth,
     HarborFabricKind fabricKind = HarborFabricKind.wishbone,
+    // The fabric runs on its own clock. The memory port crosses to it.
     bool crossFabricClock = false,
     HarborDeviceTarget? target,
-    Logic? resetAssert,
-    Logic? resetRelease,
     bool withDebug = false,
     // Number of hardware execute-breakpoint triggers (RISC-V mcontrol, type 2)
     // exposed to the Debug Module. 0 = no triggers (byte-identical to before).
@@ -84,9 +80,6 @@ class RiverCore extends BridgeModule {
     Logic? invalValid,
     Logic? invalAddr,
     Logic? invalHold,
-    // Test-only: selects the Xilinx negate structure without the target.
-    // Null takes it from the target.
-    bool? prefixNegate,
     super.name = 'river_core',
   }) : super('RiverCore') {
     // Lockstep scalar debug entry drains the current instruction rather than
@@ -104,58 +97,34 @@ class RiverCore extends BridgeModule {
           dataWidth: config.mxlen.size,
           selWidth: config.mxlen.size ~/ 8,
         );
-    final portAddressWidth = physicalAddressWidth ?? wbConfig.addressWidth;
-    if (portAddressWidth < 32 || portAddressWidth > wbConfig.addressWidth) {
-      throw ArgumentError(
-        'physical address width must be between 32 and '
-        '${wbConfig.addressWidth}',
-      );
-    }
-    if (portAddressWidth < wbConfig.addressWidth &&
-        config.executionMode != ExecutionMode.inOrder) {
-      throw ArgumentError('a narrow physical port needs access fault support');
-    }
 
     createPort('clk', PortDirection.input);
     createPort('reset', PortDirection.input);
 
     final clk = input('clk');
     final reset = input('reset');
-    if ((resetAssert == null) != (resetRelease == null)) {
-      throw ArgumentError('reset branch inputs must be supplied together');
-    }
-    if (resetAssert != null) {
-      createPort('reset_assert', PortDirection.input);
-      createPort('reset_release', PortDirection.input);
-      input('reset_assert').srcConnection! <= resetAssert;
-      input('reset_release').srcConnection! <= resetRelease!;
-    }
 
-    Logic resetBranch(String name) {
+    // Each block gets a local flop copy of reset, one cycle late on both
+    // edges. The copy holds run, so a flop at power up holds the block in reset.
+    var resetCopies = 0;
+    Logic resetBranch() {
       if (target is! HarborFpgaTarget) return reset;
-      final hasDomainRelease = resetAssert != null;
-      if (!hasDomainRelease && target.vendor != HarborFpgaVendor.openXc7) {
-        return reset;
-      }
-      final branch = HarborRegisteredResetBranch(name: name);
-      addSubModule(branch);
-      branch.input('clk').srcConnection! <= clk;
-      branch.input('reset_assert').srcConnection! <=
-          (hasDomainRelease ? input('reset_assert') : reset);
-      branch.input('release_in').srcConnection! <=
-          (hasDomainRelease ? input('reset_release') : ~reset);
-      return branch.output('reset_out');
+      final run = Logic(name: 'core_reset_run_${resetCopies++}');
+      run <= flop(clk, ~reset);
+      return ~run;
     }
 
     final microcode = MicrocodeRom(
       config.isa,
       encodings: kMicroOpTable,
       slotRows: config.microcodeSlotRows,
+      endInRow: config.microcodeEndInRow,
+      stepBits: config.microcodeStepBits,
+      aluBits: config.microcodeAluBits,
     );
 
     final pipelineEnable = Logic(name: 'pipelineEnable');
     final pc = Logic(name: 'pc', width: config.mxlen.size);
-    final pcNext = Logic(name: 'pcNext', width: config.mxlen.size);
     final sp = Logic(name: 'sp', width: config.mxlen.size);
     final mode = Logic(name: 'mode', width: 3);
     // Virtualization (V) mode bit, only meaningful with H. Pushed to
@@ -197,7 +166,6 @@ class RiverCore extends BridgeModule {
     Logic? dbgIsGpr; // regno is a GPR (bit 12 set)
     Logic? dbgRegAddr12; // low 12 bits of the regno = the CSR address
     Logic? dbgCsrSel; // halted && the regno is a CSR (borrow the CSR read port)
-    Logic? dbgCsrReady;
     Logic? dbgCsrData; // CSR file read result for a debug CSR access
     Logic? dbgCsrWrite; // halted && an abstract write names a CSR
     // Hardware execute triggers (mcontrol, type 2). Present only when
@@ -288,7 +256,6 @@ class RiverCore extends BridgeModule {
       dbgRegAddr12 = regAddr.getRange(0, 12);
       if (config.hasCsrs) {
         dbgCsrSel = ~isGpr & debugHalted;
-        dbgCsrReady = Logic(name: 'dbgCsrReady');
         dbgCsrData = Logic(name: 'dbgCsrData', width: config.mxlen.size);
         dbgCsrWrite = input('debug_reg_write') & ~isGpr & debugHalted;
       }
@@ -441,8 +408,16 @@ class RiverCore extends BridgeModule {
               (config.mxlen == RiscVMxlen.rv64 && m == RiscVPagingMode.sv39),
         ) &&
         wbConfig.dataWidth == config.mxlen.size &&
-        wbConfig.addressWidth == config.mxlen.size &&
+        wbConfig.addressWidth <= config.mxlen.size &&
         wbConfig.effectiveSelWidth == config.mxlen.size ~/ 8;
+    // The tags need the 16 identifier bits of an RV64 satp. The caches in
+    // front of the MMU have virtual tags and no identifier, so a satp write
+    // must empty them.
+    final asidTlb =
+        config.tlbAsid && physicalCaches && config.mxlen == RiscVMxlen.rv64;
+    final satpAsidWire = asidTlb
+        ? Logic(name: 'satpAsidWire', width: 16)
+        : null;
 
     // Cached misaligned loads remain disabled, including on the physical path.
     // Do not advertise this path with unimplemented PMP/PBMT or H/OoO contexts.
@@ -459,7 +434,7 @@ class RiverCore extends BridgeModule {
               (config.mxlen == RiscVMxlen.rv64 && m == RiscVPagingMode.sv39),
         ) &&
         wbConfig.dataWidth == config.mxlen.size &&
-        wbConfig.addressWidth == config.mxlen.size &&
+        wbConfig.addressWidth <= config.mxlen.size &&
         wbConfig.effectiveSelWidth == config.mxlen.size ~/ 8 &&
         config.mmu.pma.regions.any(
           (r) =>
@@ -478,7 +453,7 @@ class RiverCore extends BridgeModule {
     final loadUnit = enableMisalignedLoads
         ? MisalignedLoad(
             clk,
-            reset,
+            resetBranch(),
             pipeExecRead.en,
             pipeExecRead.addr,
             loadSize,
@@ -532,62 +507,29 @@ class RiverCore extends BridgeModule {
       ),
     );
 
-    final readSize = loadUnit == null
-        ? (physicalCaches ? loadSize : Const(2, width: 3))
-        : mux<Logic>(
-            loadUnit.restricted,
-            Const((config.mxlen.size ~/ 8).bitLength - 1, width: 3),
-            Const(2, width: 3),
-          );
-    final requestEn = mux<Logic>(execWriteActive, Const(1), mmuExecRead.en);
-    final requestAddr = mux<Logic>(
+    final dportEn = mux<Logic>(execWriteActive, Const(1), mmuExecRead.en);
+    final dportAddr = mux<Logic>(
       execWriteActive,
       pipeExecWrite.addr,
       mmuExecRead.addr,
     );
-    final requestWdata = mux<Logic>(
+    final dportWe = execWriteActive;
+    final dportWdata = mux<Logic>(
       execWriteActive,
       writeValue.zeroExtend(config.mxlen.size),
       Const(0, width: config.mxlen.size),
     );
-    final requestSize = mux<Logic>(execWriteActive, writeLog2Size, readSize);
-    final requestBufferDone = Logic(name: 'requestBufferDone');
-    final requestBufferValid = Logic(name: 'requestBufferValid');
-    final requestBufferData = Logic(
-      name: 'requestBufferData',
-      width: config.mxlen.size,
+    final dportSize = mux<Logic>(
+      execWriteActive,
+      writeLog2Size,
+      loadUnit == null
+          ? (physicalCaches ? loadSize : Const(2, width: 3))
+          : mux<Logic>(
+              loadUnit.restricted,
+              Const((config.mxlen.size ~/ 8).bitLength - 1, width: 3),
+              Const(2, width: 3),
+            ),
     );
-    final requestBuffer = physicalCaches
-        ? RiverMemoryRequestBuffer(
-            clk,
-            resetBranch('memory_request_reset_buffer'),
-            requestEnable: requestEn,
-            requestAddress: requestAddr,
-            requestControl: [
-              loadUnit?.restricted ?? Const(0),
-              requestSize,
-            ].concat(),
-            requestWrite: execWriteActive,
-            requestWriteData: writeValue.zeroExtend(config.mxlen.size),
-            memoryDone: requestBufferDone,
-            memoryValid: requestBufferValid,
-            memoryData: requestBufferData,
-          )
-        : null;
-    final dportEn = requestBuffer?.memoryEnable ?? requestEn;
-    final dportAddr = requestBuffer?.memoryAddress ?? requestAddr;
-    final dportWe = requestBuffer?.memoryWrite ?? execWriteActive;
-    // Mask with the saved request type so the execution write-enable does not
-    // also drive the full data word across the request-register boundary.
-    final dportWdata = requestBuffer == null
-        ? requestWdata
-        : mux<Logic>(
-            requestBuffer.memoryWrite,
-            requestBuffer.memoryWriteData,
-            Const(0, width: config.mxlen.size),
-          );
-    final dportSize =
-        requestBuffer?.memoryControl.getRange(0, 3) ?? requestSize;
 
     // Wishbone responses from the external bus
     final wbAckExt = Logic(name: 'wbAckExt');
@@ -715,7 +657,7 @@ class RiverCore extends BridgeModule {
       icBeats = _CacheBeats(
         'ic',
         clk,
-        reset,
+        resetBranch(),
         icache.memEn,
         icache.memAddr,
         icache.memLen,
@@ -723,7 +665,7 @@ class RiverCore extends BridgeModule {
         wordBytes: config.mxlen.size ~/ 8,
       );
       icache.input('clk').srcConnection! <= clk;
-      icache.input('reset').srcConnection! <= reset;
+      icache.input('reset').srcConnection! <= resetBranch();
       icache.input('req_addr').srcConnection! <= pipeFetchRead.addr;
       icache.input('req_valid').srcConnection! <= pipeFetchRead.en;
       if (iCtx != null) icache.input('req_ctx').srcConnection! <= iCtx;
@@ -738,16 +680,6 @@ class RiverCore extends BridgeModule {
         icache.input('req_valid1').srcConnection! <= pipeFetchRead1.en;
       }
     }
-    final bufferedPhysicalFetch =
-        config.pipelineStages == RiverPipelineStages.five &&
-        config.executionMode == ExecutionMode.inOrder &&
-        config.fastRestart &&
-        config.fetchAhead &&
-        physicalCaches &&
-        l1?.i != null;
-    final nextFetchOnDone = bufferedPhysicalFetch
-        ? Logic(name: 'nextFetchOnDone')
-        : null;
     final ifetchEnFinal = useICache ? icBeats!.en : ifetchEnArb;
     final ifetchAddrFinal = useICache ? icBeats!.addr : ifetchAddrArb;
 
@@ -776,7 +708,7 @@ class RiverCore extends BridgeModule {
       dcBeats = _CacheBeats(
         'dc',
         clk,
-        reset,
+        resetBranch(),
         dcache.memEn,
         dcache.memAddr,
         dcache.memLen,
@@ -784,7 +716,7 @@ class RiverCore extends BridgeModule {
         wordBytes: config.mxlen.size ~/ 8,
       );
       dcache.input('clk').srcConnection! <= clk;
-      dcache.input('reset').srcConnection! <= reset;
+      dcache.input('reset').srcConnection! <= resetBranch();
 
       dcache.input('req_addr').srcConnection! <= dportAddr;
       dcache.input('req_valid').srcConnection! <= dportEn;
@@ -808,7 +740,7 @@ class RiverCore extends BridgeModule {
     // MMU.
     final mmu = RiverMmu(
       clk,
-      resetBranch('mmu_reset_buffer'),
+      resetBranch(),
       ifetchEnFinal,
       ifetchAddrFinal,
       dportEnFinal,
@@ -822,12 +754,11 @@ class RiverCore extends BridgeModule {
       busConfig: wbConfig,
       fetchTlbEntries: config.fetchTlbEntries,
       dataTlbEntries: config.dataTlbEntries,
-      restrictedRead: loadUnit == null
-          ? null
-          : (requestBuffer?.memoryControl[3] ?? loadUnit.restricted),
+      restrictedRead: loadUnit?.restricted,
       wbErr: wbErrExt,
       satpMode: config.mmu.hasPaging ? satpModeWire : null,
       satpRoot: config.mmu.hasPaging ? satpRootWire : null,
+      satpAsid: satpAsidWire,
       virtIn: config.hasHypervisor ? guestAccessWire : null,
       gMode: config.hasHypervisor ? gModeWire : null,
       gRoot: config.hasHypervisor ? gRootWire : null,
@@ -846,18 +777,21 @@ class RiverCore extends BridgeModule {
       tlbFlush: config.mmu.hasPaging ? mmuTlbFlush : null,
       dtlbFlushOnPrivChange: config.mmu.hasPaging ? dtlbFlushOnPriv : null,
       physicalL1: physicalCaches ? l1 : null,
+      walkDataCache: physicalCaches && config.walkDataCache,
+      postStores: physicalCaches && config.postedStores,
+      earlyDataDone: physicalCaches && config.postedStores,
       cacheTarget: target,
       cacheFlush: physicalCaches ? physFlush : null,
       invalValid: hasDataSnoop ? addInput('inval_valid', invalValid!) : null,
       invalAddr: hasDataSnoop
-          ? addInput('inval_addr', invalAddr!, width: config.mxlen.size)
+          ? addInput('inval_addr', invalAddr!, width: wbConfig.addressWidth)
           : null,
       invalHold: hasDataSnoop ? addInput('inval_hold', invalHold!) : null,
       userProbe: userProbe,
     );
     if (hasDataSnoop) {
       addOutput('inval_busy') <= mmu.output('inval_busy');
-      addOutput('fill_line', width: config.mxlen.size) <=
+      addOutput('fill_line', width: wbConfig.addressWidth) <=
           mmu.output('fill_line');
     }
 
@@ -888,7 +822,7 @@ class RiverCore extends BridgeModule {
       pipeFetchRead1.data <= mmu.ifetchRdata;
       Sequential(clk, [
         If(
-          reset,
+          resetBranch(),
           then: [fetchActive < 0, fetchGrantP1 < 0, lastGrantP1 < 0],
           orElse: [
             If(
@@ -939,20 +873,12 @@ class RiverCore extends BridgeModule {
           (dcache.respValid | dcache.respFault) & execWriteActive;
       pipeExecWrite.valid <= dcache.respValid & execWriteActive;
     } else {
-      if (requestBuffer != null) {
-        requestBufferDone <= mmu.dportDone;
-        requestBufferValid <= mmu.dportValid;
-        requestBufferData <= mmu.dportRdata;
-      }
-      final responseDone = requestBuffer?.done ?? mmu.dportDone;
-      final responseValid = requestBuffer?.valid ?? mmu.dportValid;
-      final responseData = requestBuffer?.data ?? mmu.dportRdata;
-      final responseWrite = requestBuffer?.memoryWrite ?? execWriteActive;
-      mmuExecRead.done <= responseDone & ~responseWrite;
-      mmuExecRead.valid <= responseValid & ~responseWrite;
-      mmuExecRead.data <= responseData;
-      pipeExecWrite.done <= responseDone & responseWrite;
-      pipeExecWrite.valid <= responseValid & responseWrite;
+      mmuExecRead.done <= mmu.dportDone & ~execWriteActive;
+      mmuExecRead.valid <= mmu.dportValid & ~execWriteActive;
+      mmuExecRead.data <= mmu.dportRdata;
+
+      pipeExecWrite.done <= mmu.dportDone & execWriteActive;
+      pipeExecWrite.valid <= mmu.dportValid & execWriteActive;
     }
 
     // A core with physical caches sends a line refill as one burst, so it
@@ -967,14 +893,6 @@ class RiverCore extends BridgeModule {
             'busAddress',
           )
         : mmu.wbAdr;
-    // Keep the full physical address through translation and cache lookup.
-    // An address above the port range must not reach a low address device.
-    final addressOverflow = portAddressWidth == wbConfig.addressWidth
-        ? Const(0)
-        : busAddress.getRange(portAddressWidth, wbConfig.addressWidth).or();
-    final addressFault = mmu.wbStb & addressOverflow;
-    final busStb = mmu.wbStb & ~addressOverflow;
-    final portAddress = busAddress.getRange(0, portAddressWidth);
     final Logic busAck;
 
     final Logic busErr;
@@ -984,15 +902,15 @@ class RiverCore extends BridgeModule {
         module: this,
         name: 'dataBus',
         kind: fabricKind,
-        addressWidth: portAddressWidth,
+        addressWidth: wbConfig.addressWidth,
         dataWidth: wbConfig.dataWidth,
         clk: clk,
-        reset: resetBranch('register_bus_reset_buffer'),
+        reset: resetBranch(),
         useErr: wbConfig.useErr,
       );
-      port.stb <= busStb;
+      port.stb <= mmu.wbStb;
       port.we <= mmu.wbWe;
-      port.addr <= portAddress;
+      port.addr <= busAddress;
       port.dataOut <= mmu.wbDatMosi;
       port.sel <= mmu.wbSel;
       busAck = port.ack;
@@ -1004,7 +922,7 @@ class RiverCore extends BridgeModule {
       final wb = addInterface(
         WishboneInterface(
           WishboneConfig(
-            addressWidth: portAddressWidth,
+            addressWidth: wbConfig.addressWidth,
             dataWidth: wbConfig.dataWidth,
             useErr: wbConfig.useErr,
             useCti: true,
@@ -1014,10 +932,10 @@ class RiverCore extends BridgeModule {
         name: 'dataBus',
         role: PairRole.provider,
       ).internalInterface!;
-      wb.cyc <= busStb;
-      wb.stb <= busStb;
+      wb.cyc <= mmu.wbStb;
+      wb.stb <= mmu.wbStb;
       wb.we <= mmu.wbWe;
-      wb.adr <= portAddress;
+      wb.adr <= mmu.wbAdr;
       wb.datMosi <= mmu.wbDatMosi;
       wb.sel <= mmu.wbSel;
       wb.cti! <=
@@ -1037,11 +955,11 @@ class RiverCore extends BridgeModule {
         name: 'dataBus',
         kind: fabricKind,
         config: HarborMemoryWaistConfig(
-          addressWidth: portAddressWidth,
+          addressWidth: wbConfig.addressWidth,
           dataWidth: wbConfig.dataWidth,
         ),
         clk: clk,
-        reset: resetBranch('memory_bus_reset_buffer'),
+        reset: resetBranch(),
         fabricClock: crossFabricClock
             ? BusSlavePort.fabricClockInputs(this, cross: true)
             : null,
@@ -1053,12 +971,12 @@ class RiverCore extends BridgeModule {
       // Read beats still to come. They also come after an error, when the
       // MMU side has ended the request, and the port then drops them.
       final reading = Logic(name: 'busReading');
-      final stb = busStb;
+      final stb = mmu.wbStb;
       final write = stb & mmu.wbWe;
       waist.reqValid <= stb & ~sent & ~reading;
       waist.reqId <= Const(0, width: waist.config.idWidth);
       waist.reqWrite <= mmu.wbWe;
-      waist.reqAddr <= portAddress;
+      waist.reqAddr <= busAddress;
       waist.reqLen <= mmu.wbLen;
       waist.reqSize <=
           Const(
@@ -1086,7 +1004,7 @@ class RiverCore extends BridgeModule {
       busDataIn = waist.rdataData;
       Sequential(clk, [
         If(
-          reset,
+          resetBranch(),
           then: [sent < 0, dataSent < 0, reading < 0],
           orElse: [
             If(reqFire, then: [sent < 1, reading < ~mmu.wbWe]),
@@ -1100,8 +1018,8 @@ class RiverCore extends BridgeModule {
         ),
       ]);
     }
-    wbAckExt <= busAck | addressFault;
-    wbErrExt <= (handleAccessFaults ? busErr | addressFault : Const(0));
+    wbAckExt <= busAck;
+    wbErrExt <= (handleAccessFaults ? busErr : Const(0));
     wbDatMisoExt <= busDataIn;
 
     // Logic-analyzer bus taps: mirror the consumer-direction signals (ACK, read
@@ -1150,7 +1068,7 @@ class RiverCore extends BridgeModule {
     );
     addSubModule(regs);
     regs.input('clk').srcConnection! <= clk;
-    regs.input('reset').srcConnection! <= reset;
+    regs.input('reset').srcConnection! <= resetBranch();
     // While halted, the Debug Module borrows read/write port 0 to service
     // abstract register-access commands (the pipeline is frozen).
     regs.input('rd0_addr').srcConnection! <=
@@ -1241,28 +1159,20 @@ class RiverCore extends BridgeModule {
     // combinational/iCE40 negedge-EBR read, 1 for the ECP5 posedge-EBR read).
     // Delay done/valid by the same latency so the operand-read handshake latches
     // the data on the cycle it is valid. Writes are single-cycle, unaffected.
-    Logic delayReadHandshake(Logic en, Logic addr, String name) {
-      var d = en;
-      var address = addr;
-      var stable = en;
+    Logic delayReadHandshake(Logic en, String name) {
+      var s = en;
       for (var i = 0; i < regs.readLatency; i++) {
         final q = Logic(name: '${name}_q$i');
-        Sequential(clk, [q < d]);
-        d = q;
-        if (regs.readLatency > 1) {
-          final tag = Logic(name: '${name}_addr_q$i', width: addr.width);
-          Sequential(clk, [tag < address]);
-          stable = stable & q & tag.eq(addr);
-          address = tag;
-        }
+        Sequential(clk, [q < s]);
+        s = q;
       }
-      return regs.readLatency > 1 ? stable : d;
+      return s;
     }
 
-    rs1Read.done <= delayReadHandshake(rs1Read.en, rs1Read.addr, 'rs1RdDone');
-    rs1Read.valid <= delayReadHandshake(rs1Read.en, rs1Read.addr, 'rs1RdValid');
-    rs2Read.done <= delayReadHandshake(rs2Read.en, rs2Read.addr, 'rs2RdDone');
-    rs2Read.valid <= delayReadHandshake(rs2Read.en, rs2Read.addr, 'rs2RdValid');
+    rs1Read.done <= delayReadHandshake(rs1Read.en, 'rs1RdDone');
+    rs1Read.valid <= delayReadHandshake(rs1Read.en, 'rs1RdValid');
+    rs2Read.done <= delayReadHandshake(rs2Read.en, 'rs2RdDone');
+    rs2Read.valid <= delayReadHandshake(rs2Read.en, 'rs2RdValid');
     rdWrite.done <= rdWrite.en;
     rdWrite.valid <= rdWrite.en;
 
@@ -1303,7 +1213,7 @@ class RiverCore extends BridgeModule {
       // does not change the synthesised result, and the file is still built
       // with the device target, which is the point of moving it here.
       fpRegs.input('clk').srcConnection! <= clk;
-      fpRegs.input('reset').srcConnection! <= reset;
+      fpRegs.input('reset').srcConnection! <= resetBranch();
       fpRegs.input('rd0_addr').srcConnection! <= fp1.addr;
       fpRegs.input('rd1_addr').srcConnection! <= fp2.addr;
       fpRegs.input('wr_en').srcConnection! <= fpw.en;
@@ -1313,28 +1223,20 @@ class RiverCore extends BridgeModule {
       fp2.data <= fpRegs.rd1Data;
       // Read data is [fpRegs.readLatency] cycles behind the address, the same
       // as the integer file, so delay the handshake by the same amount.
-      Logic delayFpRead(Logic en, Logic addr, String name) {
+      Logic delayFpRead(Logic en, String name) {
         var d = en;
-        var address = addr;
-        var stable = en;
         for (var i = 0; i < fpRegs.readLatency; i++) {
           final q = Logic(name: '${name}_q$i');
           Sequential(clk, [q < d]);
           d = q;
-          if (fpRegs.readLatency > 1) {
-            final tag = Logic(name: '${name}_addr_q$i', width: addr.width);
-            Sequential(clk, [tag < address]);
-            stable = stable & q & tag.eq(addr);
-            address = tag;
-          }
         }
-        return fpRegs.readLatency > 1 ? stable : d;
+        return d;
       }
 
-      fp1.done <= delayFpRead(fp1.en, fp1.addr, 'fpRs1RdDone');
-      fp1.valid <= delayFpRead(fp1.en, fp1.addr, 'fpRs1RdValid');
-      fp2.done <= delayFpRead(fp2.en, fp2.addr, 'fpRs2RdDone');
-      fp2.valid <= delayFpRead(fp2.en, fp2.addr, 'fpRs2RdValid');
+      fp1.done <= delayFpRead(fp1.en, 'fpRs1RdDone');
+      fp1.valid <= delayFpRead(fp1.en, 'fpRs1RdValid');
+      fp2.done <= delayFpRead(fp2.en, 'fpRs2RdDone');
+      fp2.valid <= delayFpRead(fp2.en, 'fpRs2RdValid');
       fpw.done <= fpw.en;
       fpw.valid <= fpw.en;
       fpRs1Port = fp1;
@@ -1347,24 +1249,11 @@ class RiverCore extends BridgeModule {
     // delay the operand read applies), otherwise the DM latches stale read data on
     // a registered-BRAM regfile (readLatency >= 1, e.g. the Xilinx/ECP5 builds).
     if (withDebug) {
-      final registerReady = delayReadHandshake(
-        input('debug_reg_read') | input('debug_reg_write'),
-        input('debug_reg_addr'),
-        'dbgRegReady',
-      );
-      // General CSR reads use the registered CSR response. Special debug
-      // registers and GPRs retain their existing data and handshake paths.
-      final generalCsrRead =
-          input('debug_reg_read') &
-          ~dbgIsGpr! &
-          ~dbgIsDpc! &
-          ~dbgIsDcsr! &
-          ~dbgIsMisa! &
-          ~(dbgIsTrigCsr ?? Const(0));
       output('debug_reg_ready') <=
-          (dbgCsrReady == null
-              ? registerReady
-              : mux(generalCsrRead, dbgCsrReady, registerReady));
+          delayReadHandshake(
+            input('debug_reg_read') | input('debug_reg_write'),
+            'dbgRegReady',
+          );
     }
 
     // Interrupts.
@@ -1379,7 +1268,7 @@ class RiverCore extends BridgeModule {
     // that path out of the sequencer. The line is a level, so the cycle of
     // delay changes nothing for software.
     if (srcIrqs.isNotEmpty) {
-      externalPending = flop(clk, externalPending, reset: reset);
+      externalPending = flop(clk, externalPending, reset: resetBranch());
     }
     // Supervisor external line -> mip.SEIP. Named `seiPending` at the module
     // boundary, the name the SoC and the CSR file both use for it.
@@ -1388,7 +1277,7 @@ class RiverCore extends BridgeModule {
         : flop(
             clk,
             addInput('seiPending', supervisorExternalPending),
-            reset: reset,
+            reset: resetBranch(),
           );
     // Per-cause CLINT lines: timer -> mip.MTIP, software -> mip.MSIP. Kept
     // distinct from externalPending (MEIP) so the SBI timer and IPIs reach the
@@ -1411,7 +1300,6 @@ class RiverCore extends BridgeModule {
     // takes the port for one cycle per abstract write. dcsr, dpc and the trigger
     // registers live in the core, so those addresses stay out of the CSR file.
     final DataPortInterface csrWritePipe;
-    Logic csrWriteAddressBypass = Const(0);
     if (dbgCsrWrite != null) {
       csrWritePipe = DataPortInterface(config.mxlen.size, 12);
       final page = dbgRegAddr12!.getRange(4, 12);
@@ -1419,9 +1307,8 @@ class RiverCore extends BridgeModule {
         'dbgCsrWrReq',
       );
       final seen = Logic(name: 'dbgCsrWrSeen');
-      Sequential(clk, reset: reset, [seen < request]);
+      Sequential(clk, reset: resetBranch(), [seen < request]);
       final pulse = (request & ~seen).named('dbgCsrWrPulse');
-      csrWriteAddressBypass = pulse;
       csrWrite.en <= mux<Logic>(pulse, Const(1), csrWritePipe.en);
       csrWrite.addr <= mux<Logic>(pulse, dbgRegAddr12, csrWritePipe.addr);
       csrWrite.data <= mux<Logic>(pulse, dbgRegWdata!, csrWritePipe.data);
@@ -1435,35 +1322,15 @@ class RiverCore extends BridgeModule {
     // while halted the Debug Module borrows the frozen read port: it presents
     // the debug regno (the CSR address) and routes the result back.
     final DataPortInterface csrReadCsr;
-    if (config.hasCsrs) {
+    if (dbgCsrData != null) {
       csrReadCsr = DataPortInterface(config.mxlen.size, 12);
-      csrReadCsr.addr <=
-          (dbgCsrSel == null
-              ? csrRead.addr
-              : mux<Logic>(dbgCsrSel, dbgRegAddr12!, csrRead.addr));
-      csrReadCsr.en <=
-          (dbgCsrSel == null
-              ? csrRead.en
-              : mux<Logic>(dbgCsrSel, input('debug_reg_read'), csrRead.en));
-      final response = RiverCsrReadResponse(
-        clk,
-        reset,
-        enable: csrReadCsr.en,
-        address: csrReadCsr.addr,
-        readDone: csrReadCsr.done,
-        readValid: csrReadCsr.valid,
-        readData: csrReadCsr.data,
-      );
-      // One read cycle separates CSR selection from execution operands and
-      // the debug return bus. The address tag prevents a stale completion
-      // when the debugger changes addresses or returns the port to the core.
-      csrRead.data <= response.data;
-      csrRead.done <= response.done;
-      csrRead.valid <= response.valid;
-      if (dbgCsrData != null) {
-        dbgCsrData <= response.data;
-        dbgCsrReady! <= response.done;
-      }
+      csrReadCsr.addr <= mux<Logic>(dbgCsrSel!, dbgRegAddr12!, csrRead.addr);
+      csrReadCsr.en <= mux<Logic>(dbgCsrSel, Const(1), csrRead.en);
+      // Feed the CSR read result back to the pipeline and to the debugger.
+      csrRead.data <= csrReadCsr.data;
+      csrRead.done <= csrReadCsr.done;
+      csrRead.valid <= csrReadCsr.valid;
+      dbgCsrData <= csrReadCsr.data;
     } else {
       csrReadCsr = csrRead;
     }
@@ -1476,7 +1343,7 @@ class RiverCore extends BridgeModule {
     if (config.mmu.hasPaging) {
       Sequential(clk, [
         If(
-          reset,
+          resetBranch(),
           then: [satpShadow < 0],
           orElse: [
             If(
@@ -1500,7 +1367,7 @@ class RiverCore extends BridgeModule {
     if (config.hasHypervisor && config.mmu.hasPaging) {
       Sequential(clk, [
         If(
-          reset,
+          resetBranch(),
           then: [vsatpShadow < 0],
           orElse: [
             If(
@@ -1527,7 +1394,7 @@ class RiverCore extends BridgeModule {
     if (config.hasHypervisor && config.mmu.hasPaging) {
       Sequential(clk, [
         If(
-          reset,
+          resetBranch(),
           then: [hgatpShadow < 0],
           orElse: [
             If(
@@ -1564,20 +1431,15 @@ class RiverCore extends BridgeModule {
     // multi-cycle microcoded instruction counts once.
     final csrRetire = config.hasCsrs ? Logic(name: 'csrRetire') : null;
     final csrFpFlags = Logic(name: 'csrFpFlags', width: 5);
-
-    final csrReadAddressNext =
-        config.hasCsrs && config.executionMode != ExecutionMode.outOfOrder
-        ? Logic(name: 'csrReadAddressNext', width: 12)
-        : null;
-    final csrWriteAddressNext =
-        config.hasCsrs && config.executionMode != ExecutionMode.outOfOrder
-        ? Logic(name: 'csrWriteAddressNext', width: 12)
-        : null;
+    // Decode and execute busy, for the event counters. Driven after the
+    // pipeline exists.
+    final perfDecode = Logic(name: 'perfDecode');
+    final perfExecute = Logic(name: 'perfExecute');
 
     final csrs = config.hasCsrs
         ? RiscVCsrFile(
             clk,
-            resetBranch('csr_reset_buffer'),
+            resetBranch(),
             mode,
             mxlen: config.mxlen,
             misa: config.isa.misaValue,
@@ -1586,10 +1448,6 @@ class RiverCore extends BridgeModule {
             mimpid: config.impId,
             mhartid: config.hartId,
             rpipelineCap: config.rpipelineCap,
-            readAddressNext: csrReadAddressNext,
-            readAddressBypass: dbgCsrSel,
-            writeAddressNext: csrWriteAddressNext,
-            writeAddressBypass: csrWriteAddressBypass,
             externalPending: externalPending,
             supervisorExternalPending: seiPendingIn,
             // An FP register-file write makes the FP context dirty. The CSR
@@ -1649,6 +1507,8 @@ class RiverCore extends BridgeModule {
                     },
                     if (csrTrapActive != null)
                       RiscVHpmEvent.trapTaken: csrTrapActive,
+                    RiscVHpmEvent.decodeCycle: perfDecode,
+                    RiscVHpmEvent.executeCycle: perfExecute,
                   },
             hasPaging: config.mmu.hasPaging,
             hasMxr: config.mmu.hasMakeExecutableReadable,
@@ -1700,6 +1560,9 @@ class RiverCore extends BridgeModule {
     satpRootWire <=
         (effectiveSatp &
             Const(config.mxlen.satpPpnMask, width: config.mxlen.size));
+    if (satpAsidWire != null) {
+      satpAsidWire <= effectiveSatp.getRange(44, 60);
+    }
 
     if (gModeWire != null) {
       gModeWire <=
@@ -1811,7 +1674,7 @@ class RiverCore extends BridgeModule {
       // bit[XLEN-1] of the address selects the decode ROM (1) vs exec ROM (0).
       final targetDecode = patchAddr[xlen - 1];
 
-      Sequential(clk, reset: reset, [
+      Sequential(clk, reset: resetBranch(), [
         If(
           clear,
           then: [staging < 0],
@@ -1885,7 +1748,7 @@ class RiverCore extends BridgeModule {
         decodeRaw.addr <= microcodeDecodeRead.addr;
         RegisterFile<Logic>(
           clk,
-          reset,
+          resetBranch(),
           decodeWrite != null ? [wrapWriteForRegisterFile(decodeWrite)] : [],
           [wrapReadForRegisterFile(decodeRaw)],
           numEntries: decodeWords,
@@ -1901,7 +1764,9 @@ class RiverCore extends BridgeModule {
       }
 
       final decodeHsReg = Logic(name: 'microcodeDecodeHsReg');
-      Sequential(clk, reset: reset, [decodeHsReg < microcodeDecodeRead.en]);
+      Sequential(clk, reset: resetBranch(), [
+        decodeHsReg < microcodeDecodeRead.en,
+      ]);
       microcodeDecodeRead.done <= microcodeDecodeRead.en & decodeHsReg;
       microcodeDecodeRead.valid <= microcodeDecodeRead.en & decodeHsReg;
 
@@ -1936,7 +1801,7 @@ class RiverCore extends BridgeModule {
         keyRaw.addr <= microcodeKeyRead.addr;
         RegisterFile<Logic>(
           clk,
-          reset,
+          resetBranch(),
           [],
           [wrapReadForRegisterFile(keyRaw)],
           numEntries: MicrocodeRom.decodeKeyCount,
@@ -1951,7 +1816,7 @@ class RiverCore extends BridgeModule {
         microcodeKeyRead.data <= keyDataReg;
       }
       final keyHsReg = Logic(name: 'microcodeKeyHsReg');
-      Sequential(clk, reset: reset, [keyHsReg < microcodeKeyRead.en]);
+      Sequential(clk, reset: resetBranch(), [keyHsReg < microcodeKeyRead.en]);
       microcodeKeyRead.done <= microcodeKeyRead.en & keyHsReg;
       microcodeKeyRead.valid <= microcodeKeyRead.en & keyHsReg;
     }
@@ -2010,7 +1875,7 @@ class RiverCore extends BridgeModule {
 
         RegisterFile<Logic>(
           clk,
-          reset,
+          resetBranch(),
           execWrite != null ? [wrapWriteForRegisterFile(execWrite)] : [],
           [wrapReadForRegisterFile(execRaw)],
           numEntries: mops.length,
@@ -2027,7 +1892,7 @@ class RiverCore extends BridgeModule {
       }
 
       final execHsReg = Logic(name: 'microcodeExecHsReg');
-      Sequential(clk, reset: reset, [execHsReg < microcodeExecRead.en]);
+      Sequential(clk, reset: resetBranch(), [execHsReg < microcodeExecRead.en]);
       microcodeExecRead.done <= microcodeExecRead.en & execHsReg;
       microcodeExecRead.valid <= microcodeExecRead.en & execHsReg;
     }
@@ -2069,6 +1934,7 @@ class RiverCore extends BridgeModule {
     // a clean instruction boundary and uses the ordinary trap-retirement path.
     Logic? interruptTake;
     Logic? interruptCause;
+    Logic? chainHold;
     if (csrs != null &&
         !config.hasHypervisor &&
         config.executionMode != ExecutionMode.outOfOrder) {
@@ -2108,49 +1974,17 @@ class RiverCore extends BridgeModule {
       final candidateCause = Logic(name: 'interruptCauseReg', width: 6);
       Sequential(clk, [
         If(
-          reset,
+          resetBranch(),
           then: [candidateValid < 0, candidateCause < 0],
           orElse: [candidateValid < take, candidateCause < cause],
         ),
       ]);
-      // Revalidate the selected source directly. This preserves current-state
-      // priority checks without encoding a cause and comparing it on the
-      // interrupt-to-execution control path.
-      // Resolve priority inside each target before applying global enables.
-      // Privilege changes then select between the two resolved matches instead
-      // of propagating through the source-priority tree.
-      final machineSources = <Logic>[];
-      final supervisorSources = <Logic>[];
-      for (final bit in order) {
-        machineSources.add(pending[bit] & ~delegated[bit]);
-        supervisorSources.add(pending[bit] & delegated[bit]);
-      }
-      Logic matchesPriority(List<Logic> sources) {
-        final selectedTerms = <Logic>[];
-        for (var i = sources.length - 1; i >= 0; i--) {
-          final higherSources = sources.sublist(i + 1);
-          final higher = higherSources.isEmpty
-              ? Const(0)
-              : higherSources.swizzle().or();
-          selectedTerms.add(
-            sources[i] & ~higher & candidateCause.eq(Const(order[i], width: 6)),
-          );
-        }
-        return selectedTerms.swizzle().or();
-      }
-
-      Logic anyMachine = Const(0);
-      for (final source in machineSources) {
-        anyMachine |= source;
-      }
-      final selectedIsCurrent =
-          (mGlobal & matchesPriority(machineSources)) |
-          (~(mGlobal & anyMachine) &
-              sGlobal &
-              matchesPriority(supervisorSources));
-      interruptTake = (candidateValid & selectedIsCurrent).named(
+      interruptTake = (candidateValid & take & candidateCause.eq(cause)).named(
         'interruptTake',
       );
+      // The chain holds on the registered take, so the privilege mode stays
+      // off the fetch buffer load. A stale take only delays the interrupt.
+      chainHold = candidateValid;
       interruptCause = candidateCause.named('interruptCause');
     } else if (csrs != null) {
       // Preserve the existing H/OoO delivery path; guest interrupt targeting
@@ -2210,7 +2044,7 @@ class RiverCore extends BridgeModule {
       final interruptCauseReg = Logic(name: 'interruptCauseReg', width: 6);
       Sequential(clk, [
         If(
-          reset,
+          resetBranch(),
           then: [interruptTakeReg < 0, interruptCauseReg < 0],
           orElse: [interruptTakeReg < take, interruptCauseReg < cause],
         ),
@@ -2230,27 +2064,33 @@ class RiverCore extends BridgeModule {
         mGlobal,
       ).named('curIntGlobal');
       interruptTake = (interruptTakeReg & curGlobal).named('interruptTake');
+      // The chain only needs a safe copy of the take. A one cycle old
+      // enable only delays the take, and keeps the privilege mode off the
+      // fetch buffer load.
+      chainHold =
+          (interruptTakeReg & flop(clk, curGlobal, reset: resetBranch())).named(
+            'chainHold',
+          );
       interruptCause = interruptCauseReg.named('interruptCause');
     }
 
     loadPageFault <= mmu.dportFault;
 
+    // High in the cycle of a commit after which the next sequential
+    // instruction runs with no restart of the pipeline. Driven after the
+    // pipeline exists.
+    final keepNext = config.decodedBuffer ? Logic(name: 'keepNext') : null;
+    // High while nothing in the core stops a commit from keeping the next
+    // instruction. Driven after the pipeline exists.
+    final keepAllow = config.decodedBuffer ? Logic(name: 'keepAllow') : null;
+
     // Drops the fetch unit's buffered words. Driven after the pipeline exists.
     final fetchFlush = Logic(name: 'fetchFlush');
-
-    // Give arithmetic blocks local reset drivers where the target supports
-    // them. ECP5 uses the registered domain-release taps; the existing Xilinx
-    // fallback remains available for integrations without those taps.
-    final localArithmeticReset =
-        target is HarborFpgaTarget &&
-        config.executionMode == ExecutionMode.inOrder &&
-        (target.vendor == HarborFpgaVendor.openXc7 ||
-            (target.vendor == HarborFpgaVendor.ecp5 && resetAssert != null));
 
     // Pipeline.
     pipeline = RiverPipeline(
       clk,
-      resetBranch('pipeline_reset_buffer'),
+      resetBranch(),
       pipelineEnable,
       sp,
       pc,
@@ -2272,36 +2112,6 @@ class RiverCore extends BridgeModule {
       config.microcodeMode.onExec != MicrocodePipelineMode.none
           ? microcodeExecRead
           : null,
-      bufferedPhysicalFetch: bufferedPhysicalFetch,
-      fetchCacheLineBytes: bufferedPhysicalFetch ? l1!.i!.lineSize : null,
-      fpProductSplit: target is HarborFpgaTarget
-          ? switch (target.vendor) {
-              HarborFpgaVendor.ecp5 => 18,
-              HarborFpgaVendor.openXc7 || HarborFpgaVendor.vivado => 27,
-              _ => 0,
-            }
-          : 0,
-      usePrefixNegate:
-          prefixNegate ??
-          (target is HarborFpgaTarget &&
-              (target.vendor == HarborFpgaVendor.openXc7 ||
-                  target.vendor == HarborFpgaVendor.vivado)),
-      executionReset:
-          target is HarborFpgaTarget &&
-              resetAssert != null &&
-              config.executionMode == ExecutionMode.inOrder
-          ? resetBranch('execution_reset_buffer')
-          : null,
-      arithmeticReset: localArithmeticReset
-          ? resetBranch('arithmetic_reset_buffer')
-          : null,
-      fpArithmeticReset: localArithmeticReset
-          ? resetBranch('fp_arithmetic_reset_buffer')
-          : null,
-      fpSqrtReset: localArithmeticReset
-          ? resetBranch('fp_sqrt_reset_buffer')
-          : null,
-      currentPcNext: pcNext,
       useOoO: config.executionMode == ExecutionMode.outOfOrder,
       useMixedDecoders:
           config.microcodeMode.onDecoder == MicrocodePipelineMode.inParallel,
@@ -2311,9 +2121,9 @@ class RiverCore extends BridgeModule {
       microcodeInvalidate: execWrite?.en,
       fetchAhead: config.fetchAhead,
       fastRestart: config.fastRestart,
-      // PC/SP updates, including PC lookahead and debug retirement, are gated
-      // by pipeline.done. Keep its live signal off these wide idle payloads.
-      maskIdleNextPcSp: false,
+      decodedBuffer: config.decodedBuffer,
+      keep: config.decodedBuffer ? keepNext : null,
+      keepAllow: keepAllow,
       fetchFlush: config.fetchAhead ? fetchFlush : null,
       microcode: microcode,
       mxlen: config.mxlen,
@@ -2336,6 +2146,8 @@ class RiverCore extends BridgeModule {
       stvec: csrs?.stvec,
       interruptTake: interruptTake,
       interruptCause: interruptCause,
+      chainHold: chainHold,
+      memDoneReg: useDCache ? null : mmu.output('dport_done_reg'),
       fpRs1Port: fpRs1Port,
       fpRs2Port: fpRs2Port,
       fpRdPort: fpRdPort,
@@ -2347,6 +2159,7 @@ class RiverCore extends BridgeModule {
       memFaultGuest: config.hasHypervisor ? mmu.dportFaultGuest : null,
       enableMisalignedLoads: enableMisalignedLoads,
       exactMemoryReads: physicalCaches,
+      satpWriteFence: !asidTlb,
       loadFaultTval: loadUnit?.faultAddress,
       memAccessFault: !handleAccessFaults
           ? null
@@ -2386,16 +2199,8 @@ class RiverCore extends BridgeModule {
       memFetchRead1: pipeFetchRead1,
       staticInstructions: staticInstructions,
     );
-    if (nextFetchOnDone != null) {
-      nextFetchOnDone <= pipeline.output('next_fetch_on_done');
-    }
-
-    if (csrReadAddressNext != null) {
-      csrReadAddressNext <= pipeline.output('csrReadAddressNext');
-    }
-    if (csrWriteAddressNext != null) {
-      csrWriteAddressNext <= pipeline.output('csrWriteAddressNext');
-    }
+    perfDecode <= (pipeline.tryOutput('perf_decode') ?? Const(0));
+    perfExecute <= (pipeline.tryOutput('perf_execute') ?? Const(0));
 
     // Legacy L1 caches sit in FRONT of the MMU, so they are indexed and tagged by
     // VIRTUAL address. FENCE.I, SFENCE.VMA and satp writes invalidate both cache
@@ -2426,6 +2231,20 @@ class RiverCore extends BridgeModule {
     // under, and a CSR write can change translation or protection. The flop
     // keeps the execute cone out of the fetch hit path. The next fetch starts
     // two or more cycles after any of these events.
+    //
+    // The CSRs at 0x140 to 0x147 and 0x340 to 0x347 are the scratch, epc,
+    // cause, tval and ip registers of supervisor and machine mode. A write
+    // to one of them changes no translation, protection or privilege, so
+    // the buffered words stay.
+    final csrFetchFlush = !config.hasCsrs
+        ? Const(0)
+        : !config.fetchAhead
+        ? csrWrite.en
+        : (csrWrite.en &
+                  (csrWrite.addr & Const(0xDF8, width: 12)).neq(
+                    Const(0x140, width: 12),
+                  ))
+              .named('csrFetchFlush');
     fetchFlush <=
         flop(
           clk,
@@ -2433,10 +2252,46 @@ class RiverCore extends BridgeModule {
               pipeline.xlateFence |
               pipeline.trap |
               pipeline.isReturn |
-              (config.hasCsrs ? csrWrite.en : Const(0)) |
+              csrFetchFlush |
               (debugHalted ?? Const(0)),
-          reset: reset,
+          reset: resetBranch(),
         );
+    if (keepNext != null) {
+      // A CSR write that drops the buffered words also stops the next
+      // instruction from the decoded buffer. The write can be some cycles
+      // before the commit, so a register holds it until then.
+      final csrStop = Logic(name: 'csrStop');
+      Sequential(clk, [
+        If(
+          reset | ~pipelineEnable | pipeline.done,
+          then: [csrStop < 0],
+          orElse: [
+            If(csrFetchFlush, then: [csrStop < 1]),
+          ],
+        ),
+      ]);
+      // The debug logic acts between two instructions with the pipeline
+      // off, so a request from it ends the run of sequential instructions.
+      final debugStop =
+          (debugHalted ?? Const(0)) |
+          (stepping ?? Const(0)) |
+          (haltReqIn ?? Const(0)) |
+          (boundaryHaltRequest ?? Const(0));
+      keepNext <=
+          ~interruptHold &
+              pipeline.done &
+              pipelineEnable &
+              pipeline.output('seqOk') &
+              ~csrStop &
+              ~csrFetchFlush &
+              ~debugStop;
+      keepAllow! <=
+          ~interruptHold &
+              pipelineEnable &
+              ~csrStop &
+              ~csrFetchFlush &
+              ~debugStop;
+    }
     mmuTlbFlush <= flushControl.translationFlush;
     loadMisaligned <= pipeline.output('misalignedLoad');
     loadSize <= pipeline.output('loadSize');
@@ -2621,7 +2476,7 @@ class RiverCore extends BridgeModule {
               // Lockstep commits once then drops enable to force a re-fetch.
               // Speculative fetch keeps the pipeline enabled and self-sequences,
               // so the commit fires every `done` cycle (distinct instructions).
-              if (!config.speculativeFetch) pipelineEnable < 0,
+              if (!config.speculativeFetch) pipelineEnable < (keepNext ?? 0),
               // Single-step: this commit is the one stepped instruction; re-enter
               // Debug Mode at the next PC (cause 4) and freeze the pipeline.
               if (withDebug)
@@ -2663,9 +2518,9 @@ class RiverCore extends BridgeModule {
       ),
     ];
 
-    final coreStateUpdate = <Conditional>[
+    Sequential(clk, [
       If(
-        reset,
+        resetBranch(),
         then: [
           pipelineEnable < 0,
           pc < config.resetVector,
@@ -2678,6 +2533,13 @@ class RiverCore extends BridgeModule {
           interruptHold < 0,
           if (withDebug) debugHalted! < 0,
           if (withDebug) stepping! < Const(0),
+          // Trigger reset: type=2 (mcontrol), no control bits, no match addr.
+          if (hasTriggers) tselect! < Const(0, width: tselectW),
+          if (hasTriggers)
+            for (var i = 0; i < debugTriggers; i++) ...[
+              tdata1[i] < Const(2 << 28, width: 32),
+              tdata2[i] < Const(0, width: config.mxlen.size),
+            ],
           if (withDebug) debugDpc! < config.resetVector,
           // dcsr reset: debugver=4 (0.13.2), prv=3 (machine), cause=0.
           if (withDebug) debugDcsr! < Const(0x40000003, width: 32),
@@ -2709,6 +2571,40 @@ class RiverCore extends BridgeModule {
                                 (debugDcsr & Const(0x000001C0, width: 32)),
                       ],
                     ),
+                    // A debugger programs the hardware triggers. tselect picks
+                    // one. tdata1 is the mcontrol config with type forced to 2.
+                    // tdata2 is the match address.
+                    if (hasTriggers) ...[
+                      If(
+                        dbgTselWrite!,
+                        then: [tselect! < dbgRegWdata!.getRange(0, tselectW)],
+                      ),
+                      If(
+                        dbgTdata1Write!,
+                        then: [
+                          for (var i = 0; i < debugTriggers; i++)
+                            If(
+                              tselect!.eq(i),
+                              then: [
+                                tdata1[i] <
+                                    (dbgRegWdata!.getRange(0, 32) &
+                                            Const(0x0FFFFFFF, width: 32)) |
+                                        Const(2 << 28, width: 32),
+                              ],
+                            ),
+                        ],
+                      ),
+                      If(
+                        dbgTdata2Write!,
+                        then: [
+                          for (var i = 0; i < debugTriggers; i++)
+                            If(
+                              tselect!.eq(i),
+                              then: [tdata2[i] < dbgRegWdata!],
+                            ),
+                        ],
+                      ),
+                    ],
                     If(
                       boundaryDebug
                           ? (resumeReqIn! & ~haltReqIn!)
@@ -2795,94 +2691,7 @@ class RiverCore extends BridgeModule {
               ]
             : coreBody,
       ),
-    ];
-    Sequential(clk, coreStateUpdate);
-
-    if (hasTriggers) {
-      // The trigger bank has a local reset driver. Writes still require the
-      // core to be halted, including on the edge that accepts a resume.
-      Sequential(clk, [
-        If(
-          resetBranch('trigger_reset_buffer'),
-          then: [
-            tselect! < 0,
-            for (var i = 0; i < debugTriggers; i++) ...[
-              tdata1[i] < Const(2 << 28, width: 32),
-              tdata2[i] < 0,
-            ],
-          ],
-          orElse: [
-            If(
-              debugHalted!,
-              then: [
-                If(
-                  dbgTselWrite!,
-                  then: [tselect! < dbgRegWdata!.getRange(0, tselectW)],
-                ),
-                for (var i = 0; i < debugTriggers; i++)
-                  If(
-                    tselect!.eq(i),
-                    then: [
-                      If(
-                        dbgTdata1Write!,
-                        then: [
-                          tdata1[i] <
-                              (dbgRegWdata!.getRange(0, 32) &
-                                      Const(0x0FFFFFFF, width: 32)) |
-                                  Const(2 << 28, width: 32),
-                        ],
-                      ),
-                      If(dbgTdata2Write!, then: [tdata2[i] < dbgRegWdata!]),
-                    ],
-                  ),
-              ],
-            ),
-          ],
-        ),
-      ]);
-    }
-
-    // Use the same update tree for the next fetch address comparison.
-    late List<Conditional> Function(List<Conditional>) pcUpdates;
-    Conditional? selectPc(Conditional node) {
-      if (!node.receivers.any((receiver) => identical(receiver, pc))) {
-        return null;
-      }
-      if (node is ConditionalAssign) return pcNext < node.driver;
-      if (node is If) {
-        return If.block([
-          for (final arm in node.iffs)
-            if (arm is Else)
-              Else(pcUpdates(arm.then))
-            else
-              Iff(arm.condition, pcUpdates(arm.then)),
-        ]);
-      }
-      if (node is Case) {
-        return Case(
-          node.expression,
-          [
-            for (final arm in node.items)
-              CaseItem(arm.value, pcUpdates(arm.then)),
-          ],
-          defaultItem: node.defaultItem == null
-              ? null
-              : pcUpdates(node.defaultItem!),
-          conditionalType: node.conditionalType,
-          exactMatch: node.exactMatch,
-        );
-      }
-      if (node is ConditionalGroup) {
-        return ConditionalGroup(pcUpdates(node.conditionals));
-      }
-      throw StateError('Unsupported PC conditional: ${node.runtimeType}');
-    }
-
-    pcUpdates = (nodes) => [
-      for (final node in nodes)
-        if (selectPc(node) case final selected?) selected,
-    ];
-    Combinational([pcNext < pc, ...pcUpdates(coreStateUpdate)]);
+    ]);
 
     // Sticky witnesses for HOW the core entered user mode, so the probe gives a
     // diagnosis rather than a yes or no. Each sets once and never clears.
@@ -2899,7 +2708,7 @@ class RiverCore extends BridgeModule {
           .named('probeRetToUser');
       Sequential(clk, [
         If(
-          reset,
+          resetBranch(),
           then: [fromMret < 0, fromSret < 0, fromTrap < 0],
           orElse: [
             If(retToUser & csrReturnFromM, then: [fromMret < 1]),

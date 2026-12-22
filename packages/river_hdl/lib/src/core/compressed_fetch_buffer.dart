@@ -275,9 +275,10 @@ class CompressedFetchBuffer extends Module {
       memRead.en <= reading;
       output('next_request_on_done') <= relaunch;
       final offsetAddr = mux(relaunch, nFetchPc, requestPc);
-      memRead.addr <= (pageSplit
-          ? [requestPc.getRange(12), offsetAddr.getRange(0, 12)].concat()
-          : offsetAddr);
+      memRead.addr <=
+          (pageSplit
+              ? [requestPc.getRange(12), offsetAddr.getRange(0, 12)].concat()
+              : offsetAddr);
       Sequential(clk, reset: reset, [
         If(
           redirect | ~started,

@@ -286,11 +286,6 @@ class RiverMmu extends Module {
     // Internal registers
     final arbState = Logic(name: 'arbState', width: 2);
     final busActive = Logic(name: 'busActive');
-    // Set for one cycle after a transaction completes so arbitration pauses,
-    // letting the requester (e.g. the fetch unit redirecting to a straddle's
-    // second word) present its next address before the next grant. Without it
-    // the arbiter would re-grant the stale address the moment the bus frees.
-    final justCompleted = Logic(name: 'justCompleted');
 
     final ifDoneR = Logic(name: 'ifDoneR');
     final ifValidR = Logic(name: 'ifValidR');
@@ -707,6 +702,7 @@ class RiverMmu extends Module {
                   ~posted &
                   ~wbAck &
                   ~wbErr &
+                  (narrow ? ~adrHigh! : Const(1)) &
                   inMemory)
               .named('postNow');
     }
@@ -891,7 +887,6 @@ class RiverMmu extends Module {
         then: [
           arbState < 0,
           busActive < 0,
-          justCompleted < 0,
           ifDoneR < 0,
           ifValidR < 0,
           ifRdataR < 0,
@@ -951,7 +946,6 @@ class RiverMmu extends Module {
           dpFaultR < 0,
           dpFaultGuestR < 0,
           ifFaultR < 0,
-          justCompleted < 0,
           If(
             postNow,
             then: [
@@ -1025,7 +1019,6 @@ class RiverMmu extends Module {
                   cycR < 0,
                   stbR < 0,
                   busActive < 0,
-                  justCompleted < 1,
                   posted < 0,
                   arbState < 0,
                 ]),
@@ -1036,7 +1029,6 @@ class RiverMmu extends Module {
                   cycR < 0,
                   stbR < 0,
                   busActive < 0,
-                  justCompleted < 1,
                   dpDoneR < arbState.eq(1) & ~posted,
                   posted < 0,
                   ifDoneR < arbState.eq(2),
@@ -1070,7 +1062,6 @@ class RiverMmu extends Module {
                         walking < 0,
                         walkArmed < 0,
                         busActive < 0,
-                        justCompleted < 1,
                         dpDoneR < 1,
                         dpValidR < 0,
                         dpFaultR < 1,
@@ -1091,7 +1082,6 @@ class RiverMmu extends Module {
                             walking < 0,
                             walkArmed < 0,
                             busActive < 0,
-                            justCompleted < 1,
                             dpDoneR < 1,
                             dpValidR < 0,
                             dpFaultR < 1,
@@ -1116,7 +1106,6 @@ class RiverMmu extends Module {
                         walking < 0,
                         walkArmed < 0,
                         busActive < 0,
-                        justCompleted < 1,
                         dpDoneR < 1,
                         dpValidR < 0,
                         dpFaultR < 1,
@@ -1153,7 +1142,6 @@ class RiverMmu extends Module {
                           walking < 0,
                           walkArmed < 0,
                           busActive < 0,
-                          justCompleted < 1,
                           dpDoneR < ~isFetchWalk,
                           dpValidR < 0,
                           dpFaultR < ~isFetchWalk,
@@ -1180,7 +1168,6 @@ class RiverMmu extends Module {
                               walking < 0,
                               walkArmed < 0,
                               busActive < 0,
-                              justCompleted < 1,
                               dpDoneR < ~isFetchWalk,
                               dpValidR < 0,
                               dpFaultR < ~isFetchWalk,
@@ -1245,7 +1232,6 @@ class RiverMmu extends Module {
                           walking < 0,
                           walkArmed < 0,
                           busActive < 0,
-                          justCompleted < 1,
                           dpDoneR < ~isFetchWalk,
                           dpValidR < 0,
                           dpFaultR < ~isFetchWalk,
@@ -1303,7 +1289,6 @@ class RiverMmu extends Module {
                     cycR < 0,
                     stbR < 0,
                     busActive < 0,
-                    justCompleted < 1,
                     If(
                       arbState.eq(1),
                       then: [
@@ -1343,7 +1328,6 @@ class RiverMmu extends Module {
                     cycR < 0,
                     stbR < 0,
                     busActive < 0,
-                    justCompleted < 1,
                     If(
                       arbState.eq(1),
                       then: [
@@ -1406,7 +1390,7 @@ class RiverMmu extends Module {
                     walkArmed < 0,
                     If(
                       fetchRetry,
-                      then: [busActive < 0, arbState < 0, justCompleted < 1],
+                      then: [busActive < 0, arbState < 0],
                       orElse: [
                         cycR < 1,
                         stbR < 1,
@@ -1465,7 +1449,6 @@ class RiverMmu extends Module {
                       dpDoneR < 1,
                       dpValidR < 0,
                       dpFaultR < 1,
-                      justCompleted < 1,
                       arbState < 0,
                     ],
                   ),
@@ -1489,7 +1472,6 @@ class RiverMmu extends Module {
                               then: [
                                 // Permission violation -> page fault.
                                 busActive < 0,
-                                justCompleted < 1,
                                 dpDoneR < 1,
                                 dpValidR < 0,
                                 dpFaultR < 1,
@@ -1584,7 +1566,6 @@ class RiverMmu extends Module {
                                   isFetchWalk < 0,
                                   walking < 0,
                                   busActive < 0,
-                                  justCompleted < 1,
                                   ifDoneR < 1,
                                   ifValidR < 0,
                                   ifFaultR < 1,

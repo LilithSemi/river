@@ -8,6 +8,7 @@ import 'package:river_hdl/river_hdl.dart';
 import 'package:test/test.dart';
 
 import 'adversarial_memory.dart';
+import 'settle.dart';
 
 Future<void> coreTest(
   String memString,
@@ -50,8 +51,6 @@ Future<void> coreTest(
   // RIVER_MEM_* set the harness keeps the instantaneous MemoryModel it always
   // had. See adversarial_memory.dart.
   AdversarialMemory? memory,
-  // See RiverCore.prefixNegate.
-  bool? prefixNegate,
 }) async {
   final behaviour = memory ?? AdversarialMemory.fromEnvironment();
   final clk = SimpleClockGenerator(20).clk;
@@ -78,7 +77,6 @@ Future<void> coreTest(
     resetPrivilege: startPriv?.id,
     timerPending: timerIrq,
     timeIn: timeIn,
-    prefixNegate: prefixNegate,
   );
   timerIrq?.inject(0);
 
@@ -254,19 +252,20 @@ Future<void> coreTest(
     }
     onCycle?.call(core, i);
     final pc = core.pipeline.nextPc.value;
-    // Retirement payloads may be present before the instruction completes.
-    // Observe the PC only when the pipeline marks that payload valid.
-    final retired = core.pipeline.done.value.isValid &&
-        core.pipeline.done.value.toBool();
-    if (trace && retired && pc.isValid) {
+    if (trace && pc.isValid) {
       final v = pc.toInt();
       if (distinctPcs.isEmpty || distinctPcs.last != v) distinctPcs.add(v);
     }
-    if (retired && pc.isValid && pc.toInt() == nextPc) {
+    if (pc.isValid && pc.toInt() == nextPc) {
       reached = true;
       break;
     }
   }
+  // The state of the commit, before the settle cycle.
+  final doneAtStop = core.pipeline.done.value;
+  final pcAtStop = core.pipeline.nextPc.value;
+  await settleCommit(clk);
+
   if (trace && !reached) {
     final tail = distinctPcs.length > 40
         ? distinctPcs.sublist(distinctPcs.length - 40)
@@ -290,8 +289,8 @@ Future<void> coreTest(
   await Simulator.endSimulation();
   await Simulator.simulationEnded;
 
-  expect(core.pipeline.done.value.toBool(), isTrue);
-  expect(core.pipeline.nextPc.value.toInt(), nextPc);
+  expect(doneAtStop.toBool(), isTrue);
+  expect(pcAtStop.toInt(), nextPc);
 
   for (final regState in regStates.entries) {
     final value = core.regs.getData(LogicValue.ofInt(regState.key.value, 5))!;

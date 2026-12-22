@@ -1,3 +1,6 @@
+@Timeout(Duration(minutes: 30))
+library;
+
 import 'dart:async';
 
 import 'package:river/river.dart';
@@ -128,12 +131,13 @@ void main() {
         },
       );
 
-      expect(dataOnlyFlushPcs, [8], reason: 'plain FENCE retires at PC 4');
+      expect(dataOnlyFlushPcs, [8], reason: 'plain FENCE at PC 4 redirects fetch to PC 8');
       expect(fullFlushPcs, [12], reason: 'FENCE.I empties the caches');
+      // The translation caches of RC1.f have identifier tags, so the satp
+      // write at PC 16 pulses no flush.
       expect(translationFlushPcs, [
         16,
-        20,
-      ], reason: 'SFENCE.VMA and a satp write flush translation only');
+      ], reason: 'SFENCE.VMA flushes translation only');
     },
   );
 

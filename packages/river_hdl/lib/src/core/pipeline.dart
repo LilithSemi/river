@@ -9,8 +9,6 @@ import 'decoder.dart';
 import 'exec.dart';
 import 'compressed_fetch_buffer.dart';
 import 'fetcher.dart';
-import 'in_order_fetch.dart';
-import 'in_order_stage.dart';
 import 'prefetch_fetcher.dart';
 import 'pipelined_fetcher.dart';
 import 'fu_alu.dart';
@@ -77,21 +75,12 @@ class RiverPipeline extends Module {
     DataPortInterface? microcodeDecodeRead,
     DataPortInterface? microcodeKeyRead,
     DataPortInterface? microcodeExecRead, {
-    int fpProductSplit = 0,
-    bool usePrefixNegate = false,
-    bool localIdleClear = false,
-    Logic? executionReset,
-    Logic? arithmeticReset,
-    Logic? fpArithmeticReset,
-    Logic? fpSqrtReset,
     bool useOoO = false,
     bool speculative = false,
     bool dualDispatch = false,
     bool prefetchFetch = false,
     int prefetchDepth = 2,
     int fetchOutstanding = 1,
-    bool bufferedPhysicalFetch = false,
-    int? fetchCacheLineBytes,
     FetchReadInterface? fetchReadPort,
     BranchPredictor branchPredictor = BranchPredictor.none,
     LoadStoreQueue loadStoreQueue = LoadStoreQueue.none,
@@ -103,14 +92,19 @@ class RiverPipeline extends Module {
     bool microcodePrefetch = false,
     bool fetchAhead = false,
     bool fastRestart = false,
-    // With fastRestart, consumers may opt out of zeroing these wide payloads
-    // while idle if they use nextPc/nextSp only when done is asserted.
-    bool maskIdleNextPcSp = true,
+    // Hold the next decoded instruction in registers while the current one
+    // executes. [keep] is high in the cycle of a commit after which the
+    // next sequential instruction runs.
+    bool decodedBuffer = false,
+    Logic? keep,
+    // High while the core lets a commit keep the next instruction, for the
+    // start of that instruction in the commit cycle. Only with [keep].
+    Logic? keepAllow,
     Logic? fetchFlush,
-    Logic? currentPcNext,
     bool hasSupervisor = false,
     bool enableMisalignedLoads = false,
     bool exactMemoryReads = false,
+    bool satpWriteFence = true,
     Logic? loadFaultTval,
     bool hasUser = false,
     bool hasCompressed = false,
@@ -123,6 +117,8 @@ class RiverPipeline extends Module {
     Logic? stvec,
     Logic? interruptTake,
     Logic? interruptCause,
+    Logic? chainHold,
+    Logic? memDoneReg,
     // Floating-point register ports, owned by the core module next to the
     // integer file. Null on a core without F/D.
     DataPortInterface? fpRs1Port,
@@ -170,29 +166,10 @@ class RiverPipeline extends Module {
   }) {
     clk = addInput('clk', clk);
     reset = addInput('reset', reset);
-    final executionResetIn = executionReset == null
-        ? reset
-        : addInput('executionReset', executionReset);
-    if (arithmeticReset != null) {
-      arithmeticReset = addInput('arithmeticReset', arithmeticReset);
-    }
-    if (fpArithmeticReset != null) {
-      fpArithmeticReset = addInput('fpArithmeticReset', fpArithmeticReset);
-    }
-    if (fpSqrtReset != null) {
-      fpSqrtReset = addInput('fpSqrtReset', fpSqrtReset);
-    }
     enable = addInput('enable', enable);
 
     currentSp = addInput('currentSp', currentSp, width: mxlen.size);
     currentPc = addInput('currentPc', currentPc, width: mxlen.size);
-    if (currentPcNext != null) {
-      currentPcNext = addInput(
-        'currentPcNext',
-        currentPcNext,
-        width: mxlen.size,
-      );
-    }
     currentMode = addInput('currentMode', currentMode, width: 3);
 
     if (csrRead != null) {
@@ -390,6 +367,10 @@ class RiverPipeline extends Module {
       interruptTake = addInput('interruptTake', interruptTake);
       interruptCause = addInput('interruptCause', interruptCause!, width: 6);
     }
+    if (chainHold != null) chainHold = addInput('chainHold', chainHold);
+    if (memDoneReg != null) {
+      memDoneReg = addInput('memDoneReg', memDoneReg);
+    }
     if (mepc != null) mepc = addInput('mepc', mepc, width: mxlen.size);
     if (sepc != null) sepc = addInput('sepc', sepc, width: mxlen.size);
     final prfSeedEnIn = prfSeedEn == null
@@ -483,27 +464,21 @@ class RiverPipeline extends Module {
     // cycle via consume0/consume1 (driven in the OoO section below). This
     // replaces the old two-FetchUnit lane1=lane0+4 scheme, which could not align
     // variable-length instructions. See project_hdl_dualissue / prefetch buffer.
-    final independentFrontend = !useOoO && fastRestart && fetchAhead;
-    final fetchConsume = independentFrontend
-        ? Logic(name: 'fetchConsume')
+    // The front end of the decoded buffer has its own enable and pc.
+    final frontEnable = decodedBuffer ? Logic(name: 'frontEnable') : enable;
+    final frontPc = decodedBuffer
+        ? Logic(name: 'frontPc', width: mxlen.size)
+        : currentPc;
+    // With the pipeline off, the front end follows the pc of the core.
+    final frontFetchPc = decodedBuffer
+        ? mux(enable, frontPc, currentPc).named('frontFetchPc')
+        : currentPc;
+    final frontStep = decodedBuffer && fetchAhead
+        ? Logic(name: 'frontStep')
         : null;
-    final frontFlush = independentFrontend ? Logic(name: 'frontFlush') : null;
-    final decodeBubble = independentFrontend
-        ? Logic(name: 'decodeBubble')
-        : null;
-    final retireStage = independentFrontend ? Logic(name: 'retireStage') : null;
-    final frontFlushInput = independentFrontend && fetchFlush != null
-        ? addInput('fetchFlush', fetchFlush)
-        : Const(0);
-    final useBufferedInOrderFetch =
-        bufferedPhysicalFetch && independentFrontend;
-    final useCompressedFetch = dualDispatch || useBufferedInOrderFetch;
-    final bufConsume0 = useBufferedInOrderFetch
-        ? fetchConsume
-        : dualDispatch
-        ? Logic(name: 'bufConsume0')
-        : null;
-    final bufConsume1 = dualDispatch ? Logic(name: 'bufConsume1') : null;
+    final useCompressedFetch = dualDispatch;
+    final bufConsume0 = useCompressedFetch ? Logic(name: 'bufConsume0') : null;
+    final bufConsume1 = useCompressedFetch ? Logic(name: 'bufConsume1') : null;
 
     // The pipelined prefetch fetcher (single-issue, non-compressed, speculative
     // OoO only, see config validation) fetches one ahead into a FIFO so fetch
@@ -529,38 +504,21 @@ class RiverPipeline extends Module {
         !usePipelined;
     CompressedFetchBuffer? cfb;
     final Logic fetchOutDone, fetchOutValid, fetchOutResult, fetchOutPc;
-    final nextFetchOnDone = bufferedPhysicalFetch
-        ? addOutput('next_fetch_on_done')
-        : null;
-    if (nextFetchOnDone != null && !useBufferedInOrderFetch) {
-      nextFetchOnDone <= Const(0);
-    }
     if (useCompressedFetch) {
       cfb = CompressedFetchBuffer(
         clk,
         reset,
-        useBufferedInOrderFetch ? Const(1) : enable,
+        enable,
         currentPc,
         memFetchRead,
-        redirect: useBufferedInOrderFetch ? frontFlush : fetchRedirect,
-        redirectPc: useBufferedInOrderFetch ? currentPc : fetchRedirectPc,
+        redirect: fetchRedirect,
+        redirectPc: fetchRedirectPc,
         consume0: bufConsume0,
         consume1: bufConsume1,
         fault: ifetchFaultIn,
-        accessFault: ifetchAccessFaultIn,
-        preciseInOrder: useBufferedInOrderFetch,
-        continuousRequests: useBufferedInOrderFetch,
-        cacheLineBytes: fetchCacheLineBytes,
-        depth: useBufferedInOrderFetch && memFetchRead.data.width == 64
-            ? 2
-            : prefetchDepth < 4
-            ? 4
-            : prefetchDepth,
+        depth: prefetchDepth < 4 ? 4 : prefetchDepth,
       );
       fetcher = cfb;
-      if (useBufferedInOrderFetch) {
-        nextFetchOnDone! <= cfb.output('next_request_on_done');
-      }
       // Lane 0 = the buffer's first instruction. valid0 already gates on enable,
       // so present `done` high → fetchDone == valid0.
       fetchOutDone = Const(1);
@@ -607,26 +565,20 @@ class RiverPipeline extends Module {
               redirectPc: fetchRedirectPc,
               depth: prefetchDepth,
             )
-          : independentFrontend
-          ? InOrderFetch(
-              clk,
-              reset,
-              currentPc,
-              memFetchRead,
-              consume: fetchConsume!,
-              flush: frontFlush!,
-              hasCompressed: hasCompressed,
-              fault: ifetchFaultIn,
-              accessFault: ifetchAccessFaultIn,
-            )
           : FetchUnit(
               clk,
               reset,
-              enable,
-              currentPc,
+              frontEnable,
+              frontFetchPc,
               memFetchRead,
               hasCompressed: hasCompressed,
               fetchAhead: fetchAhead,
+              step: frontStep,
+              shiftWhenOff: decodedBuffer,
+              pcOutIsLatch:
+                  decodedBuffer &&
+                  fetchAdvance == null &&
+                  fetchRedirect == null,
               flush: fetchFlush == null
                   ? null
                   : addInput('fetchFlush', fetchFlush),
@@ -653,7 +605,7 @@ class RiverPipeline extends Module {
         ? cfb!.fetchFault
         : Const(0);
 
-    final fetchAccessFaultSig = usePlainFetchUnit || useBufferedInOrderFetch
+    final fetchAccessFaultSig = usePlainFetchUnit
         ? fetcher.output('fetch_access_fault')
         : Const(0);
 
@@ -664,10 +616,11 @@ class RiverPipeline extends Module {
       return sig.zeroExtend(targetWidth);
     }
 
-    final fetchDone =
-        fetchOutDone &
-        fetchOutValid &
-        (independentFrontend ? ~decodeBubble! & ~frontFlush! : enable);
+    // With the decoded buffer the decoder follows the registers of the
+    // fetch unit only.
+    final fetchDone = decodedBuffer
+        ? (fetchOutDone & fetchOutValid)
+        : (fetchOutDone & fetchOutValid & enable);
 
     // The fetcher's PC of the delivered instruction flows through the decoder
     // (pcIn → pcOut), registered with the decode, so PC + instruction + decode
@@ -696,118 +649,11 @@ class RiverPipeline extends Module {
             staticInstructions: staticInstructions,
             counterWidth: counterWidth,
             pcIn: fetchOutPc,
+            flat: decodedBuffer,
           );
 
     final decodeDone = decoder0.done;
     final decodeValid = decoder0.valid;
-
-    Logic execInputDone = fetchOutDone & decodeDone;
-    Logic execInputValid = fetchOutValid & decodeValid;
-    Logic execIndex = decoder0.index;
-    Logic execIndexEarly = decoder0.indexEarly;
-    Logic? execIndexNext = decoder0.indexNext;
-    var execFields = decoder0.fields;
-    var execTypes = decoder0.instrTypeMap;
-    Logic execFetchFault = fetchFaultSig;
-    Logic execFetchAccessFault = fetchAccessFaultSig;
-    Logic? execFetchFaultTval = usePlainFetchUnit || useBufferedInOrderFetch
-        ? fetcher.output('fetch_fault_tval')
-        : null;
-    Logic execInstruction = decoder0.instructionOut;
-    Logic execPcMatches = Const(1);
-    Logic queuedMismatch = Const(0);
-    Logic? queuedIllegal;
-    Logic? queuedReady;
-    if (independentFrontend) {
-      final payloads = <String, Logic>{
-        'index': decoder0.index,
-        'valid': decodeValid,
-        'pc': decoder0.pcOut,
-        'instruction': decoder0.instructionOut,
-        'fault': fetchFaultSig,
-        'accessFault': fetchAccessFaultSig,
-        'faultTval': fetcher.output('fetch_fault_tval'),
-        for (final e in decoder0.fields.entries) 'field_${e.key}': e.value,
-        for (final e in decoder0.instrTypeMap.entries) 'type_${e.key}': e.value,
-      };
-      final decodedValid = decodeDone & fetchDone;
-      final decoded = InOrderStage(
-        clk,
-        reset,
-        frontFlush!,
-        decodedValid,
-        payloads.values.toList().reversed.toList().swizzle(),
-        retireStage!,
-        name: 'decode_stage',
-      );
-      final values = <String, Logic>{};
-      var offset = 0;
-      for (final e in payloads.entries) {
-        values[e.key] = decoded.outputData.getRange(
-          offset,
-          offset + e.value.width,
-        );
-        offset += e.value.width;
-      }
-      final accepted = decodedValid & decoded.inputReady;
-      fetchConsume! <= accepted;
-      Sequential(clk, [
-        If(
-          reset | frontFlush,
-          then: [decodeBubble! < 0],
-          orElse: [decodeBubble! < accepted],
-        ),
-      ]);
-      execInputDone = decoded.outputValid;
-      execInputValid = values['valid']!;
-      execIndex = mux(
-        decoded.outputValid,
-        values['index']!,
-        Const(0, width: values['index']!.width),
-      );
-      execIndexEarly = execIndex;
-      execIndexNext = decoded.outputDataNextUnreset.getRange(
-        0,
-        execIndex.width,
-      );
-      execInstruction = values['instruction']!;
-      execFields = {
-        for (final e in decoder0.fields.entries)
-          e.key: values['field_${e.key}']!,
-      };
-      execTypes = {
-        for (final e in decoder0.instrTypeMap.entries)
-          e.key: values['type_${e.key}']!,
-      };
-      execFetchFault = values['fault']!;
-      execFetchAccessFault = values['accessFault']!;
-      execFetchFaultTval = values['faultTval']!;
-      if (currentPcNext == null) {
-        execPcMatches = values['pc']!.eq(currentPc);
-      } else {
-        final pcOffset = payloads['index']!.width + payloads['valid']!.width;
-        final queuedPcNext = decoded.outputDataNext.getRange(
-          pcOffset,
-          pcOffset + mxlen.size,
-        );
-        final match = Logic(name: 'execPcMatch');
-        final illegal = Logic(name: 'execIllegal');
-        final ready = Logic(name: 'execReady');
-        final matchNext = queuedPcNext.eq(currentPcNext);
-        final validNext = decoded.outputDataNext[payloads['index']!.width];
-        // Predict the next head's illegal-instruction decision with its PC
-        // match, so fence and cache control do not repeat the decode cone.
-        Sequential(clk, [
-          match < matchNext,
-          illegal < decoded.outputPresentNext & ~validNext & matchNext,
-          ready < decoded.outputPresentNext & validNext & matchNext,
-        ]);
-        execPcMatches = match;
-        queuedIllegal = illegal & ~reset & ~frontFlush;
-        queuedReady = ready & ~reset & ~frontFlush;
-      }
-      queuedMismatch = decoded.outputValid & ~execPcMatches;
-    }
 
     // Lane-1 decoder (dual-dispatch). Static decoder only (dual-dispatch
     // requires speculative + non-microcoded; see config validation).
@@ -832,18 +678,284 @@ class RiverPipeline extends Module {
       // Classic in-order pipeline (fetch → decode → execute)
       // =======================================================================
 
-      final readyExecution =
-          ((queuedReady ?? (execInputDone & execInputValid & execPcMatches)) &
-                  (independentFrontend ? enable : Const(1)))
-              .named('readyExecution');
+      // What the execute unit reads. With the decoded buffer these are the
+      // registers of the current instruction, and the decoder and the fetch
+      // unit hold the next one.
+      Logic execIndex = decoder0.index;
+      Map<String, Logic> execTypes = decoder0.instrTypeMap;
+      Map<String, Logic> execFields = decoder0.fields;
+      Logic execFetchFault = fetchFaultSig;
+      Logic execAccessFault = fetchAccessFaultSig;
+      Logic? execFaultTval = usePlainFetchUnit
+          ? fetcher.output('fetch_fault_tval')
+          : null;
+      Logic? execIndexNext = decoder0.indexNext;
+      Logic? curValid;
+      Logic? curIllegal;
+      // Outputs of the execute unit, for logic that is in front of it.
+      Logic? execDoneEarly;
+      Logic? execNextPcEarly;
+      Logic? execStopEarly;
+      Logic? execJumpedEarly;
+      Logic? doneEarly;
+      Logic? execChainEarly;
+      Logic? execChainedEarly;
+      Logic? chainOkW;
+      if (decodedBuffer) {
+        final execDoneW = execDoneEarly = Logic(name: 'execDoneEarly');
+        final execNextPcW = execNextPcEarly = Logic(
+          name: 'execNextPcEarly',
+          width: mxlen.size,
+        );
+        final execStopW = execStopEarly = Logic(name: 'execStopEarly');
+        final doneW = doneEarly = Logic(name: 'doneEarly');
+        final keepIn = addInput('keep', keep!);
+        final chainNowW = execChainEarly = Logic(name: 'execChainEarly');
+        final chainedW = execChainedEarly = Logic(name: 'execChainedEarly');
+        final keepAllowIn = addInput('keepAllow', keepAllow!);
+        final chainOk = chainOkW = Logic(name: 'chainOk');
+        final valid = curValid = Logic(name: 'curValid');
+        final illegal = curIllegal = Logic(name: 'curIllegal');
+        final curFault = Logic(name: 'curFetchFault');
+        final curAccess = Logic(name: 'curAccessFault');
+        final curTval = Logic(name: 'curFaultTval', width: mxlen.size);
+        final curIndex = Logic(name: 'curIndex', width: decoder0.index.width);
+        final curFields = {
+          for (final e in decoder0.fields.entries)
+            e.key: Logic(name: 'cur_${e.key}', width: e.value.width),
+        };
+        final curTypes = {
+          for (final e in decoder0.instrTypeMap.entries)
+            e.key: Logic(name: 'curType_${e.key}'),
+        };
+        // The decoder registers belong to the instruction that the fetch
+        // unit holds when it held it in the cycle before too.
+        final fetchHeld = flop(
+          clk,
+          fetchDone & ~(frontStep ?? Const(0)),
+          reset: reset,
+        );
+        final bufFull = (fetchDone & fetchHeld & decodeDone).named('bufFull');
+        // High while the front end can fetch at its pc: the pc of the core,
+        // or the next sequential pc in the same page.
+        final frontGo = Logic(name: 'frontGo');
+        final frontSpec = Logic(name: 'frontSpec');
+        // The pc of the instruction that the front end fetches or holds. The
+        // fetch unit takes the front pc in each cycle that it is off, and it
+        // is off in the cycle of a load, so its pc register has this value.
+        final workPc = fetchOutPc;
+        final take = keepIn & bufFull & ~chainedW;
+        final fill = enable & ~valid & bufFull;
+        final load = (take | fill | chainNowW).named('bufLoad');
+        // A load steps the fetch unit to the front pc when that pc is good.
+        if (frontStep != null) {
+          frontStep <= enable & frontGo & frontSpec & load;
+          frontEnable <= enable & frontGo & (~load | frontSpec);
+        } else {
+          frontEnable <= enable & frontGo & ~load;
+        }
+        final tval = usePlainFetchUnit
+            ? fetcher.output('fetch_fault_tval')
+            : Const(0, width: mxlen.size);
+        Sequential(clk, [
+          If(
+            reset | ~enable,
+            then: [valid < 0],
+            orElse: [
+              If.block([
+                Iff(load, [
+                  valid < 1,
+                  illegal < ~decodeValid,
+                  curFault < fetchFaultSig,
+                  curAccess < fetchAccessFaultSig,
+                  curTval < tval,
+                  curIndex < decoder0.index,
+                  for (final e in curFields.entries)
+                    e.value < decoder0.fields[e.key]!,
+                  for (final e in curTypes.entries)
+                    e.value < decoder0.instrTypeMap[e.key]!,
+                ]),
+                // A commit with no next instruction in the buffer.
+                Iff(doneW & ~chainedW, [valid < 0]),
+              ]),
+            ],
+          ),
+        ]);
+        // The next sequential pc after the instruction that the fetch unit
+        // holds. The front end goes there with no wait when the whole
+        // instruction is in the same page, so it needs no new translation
+        // and can have no fault of another page.
+        final length = hasCompressed
+            ? mux<Logic>(
+                fetcher.output('compressed'),
+                Const(2, width: mxlen.size),
+                Const(4, width: mxlen.size),
+              )
+            : Const(4, width: mxlen.size);
+        final seqPc = (fetchOutPc + length).named('frontSeqPc');
+        final samePage = ~(seqPc[12] ^ fetchOutPc[12]);
+        final wholeInPage = ~seqPc.slice(11, 1).and();
+        var frontNext = seqPc;
+        var frontNextSpec = samePage & wholeInPage & ~fetchFaultSig;
+        // With BTFN the front end goes to the target of a jal or of a
+        // backward branch when the target is in the same page.
+        final predict = branchPredictor == BranchPredictor.btfn;
+        final predGo = Logic(name: 'frontPredGo');
+        final predPc = Logic(name: 'frontPredPc', width: mxlen.size);
+        if (predict) {
+          final ins = fetchOutResult;
+          final isJal = ins.slice(6, 0).eq(0x6F);
+          final isBranch = ins.slice(6, 0).eq(0x63);
+          final jImm = [
+            ins[31],
+            ins.slice(19, 12),
+            ins[20],
+            ins.slice(30, 21),
+            Const(0),
+          ].concat();
+          final bImm = [
+            ins[31],
+            ins[7],
+            ins.slice(30, 25),
+            ins.slice(11, 8),
+            Const(0),
+          ].concat();
+          var taken = isJal | (isBranch & ins[31]);
+          var imm = mux<Logic>(isJal, jImm.signExtend(22), bImm.signExtend(22));
+          if (hasCompressed) {
+            final quad1 = ins.slice(1, 0).eq(1);
+            final f3 = ins.slice(15, 13);
+            final isCj = quad1 & f3.eq(5);
+            final isCb = quad1 & (f3.eq(6) | f3.eq(7));
+            final cjImm = [
+              ins[12],
+              ins[8],
+              ins.slice(10, 9),
+              ins[6],
+              ins[7],
+              ins[2],
+              ins[11],
+              ins.slice(5, 3),
+              Const(0),
+            ].concat();
+            final cbImm = [
+              ins[12],
+              ins.slice(6, 5),
+              ins[2],
+              ins.slice(11, 10),
+              ins.slice(4, 3),
+              Const(0),
+            ].concat();
+            taken = taken | isCj | (isCb & ins[12]);
+            imm = mux<Logic>(
+              isCj,
+              cjImm.signExtend(22),
+              mux<Logic>(isCb, cbImm.signExtend(22), imm),
+            );
+          }
+          final sum = (fetchOutPc.slice(11, 0).zeroExtend(22) + imm).named(
+            'frontPredSum',
+          );
+          predPc <=
+              [fetchOutPc.slice(mxlen.size - 1, 12), sum.slice(11, 0)].concat();
+          predGo <= taken & sum.slice(21, 12).eq(0) & ~sum.slice(11, 1).and();
+          frontNext = mux(predGo, predPc, seqPc);
+          frontNextSpec = mux(predGo, ~fetchFaultSig, frontNextSpec);
+        } else {
+          predGo <= Const(0);
+          predPc <= Const(0, width: mxlen.size);
+        }
+        Sequential(clk, [
+          If(
+            reset | ~enable,
+            then: [frontPc < currentPc, frontGo < 1, frontSpec < 1],
+            orElse: [
+              If(load, then: [frontGo < frontSpec]),
+              If(
+                fetchDone,
+                then: [
+                  frontPc < frontNext,
+                  // No fetch goes on after an instruction with a fetch fault.
+                  frontSpec < frontNextSpec,
+                ],
+              ),
+            ],
+          ),
+        ]);
+        // The compare of the next pc is a register. A branch, a jump or a
+        // trap in the last step sets the stop flag in its place. A predicted
+        // jump compares the target that the front end went to.
+        final match = flop(clk, execNextPcW.eq(workPc), reset: reset);
+        final jumpedW = execJumpedEarly = Logic(name: 'execJumpedEarly');
+        var nextOk = match & ~jumpedW;
+        if (predict) {
+          final curPred = Logic(name: 'curPred');
+          final curTarget = Logic(name: 'curTarget', width: mxlen.size);
+          final predOk = Logic(name: 'predOk');
+          Sequential(clk, [
+            If(
+              reset | ~enable,
+              then: [curPred < 0, curTarget < 0, predOk < 0],
+              orElse: [
+                If(
+                  load,
+                  then: [curPred < predGo, curTarget < predPc, predOk < 0],
+                  orElse: [predOk < curTarget.eq(workPc)],
+                ),
+              ],
+            ),
+          ]);
+          nextOk = mux(curPred, predOk & jumpedW, nextOk);
+        }
+        addOutput('seqOk') <=
+            (valid & ~illegal & nextOk & frontGo & ~execStopW) | chainedW;
+        // The checks of a commit that keeps the next instruction, from the
+        // values in the last row of the current one.
+        chainOk <=
+            valid &
+                enable &
+                bufFull &
+                decodeValid &
+                ~fetchFaultSig &
+                ~fetchAccessFaultSig &
+                frontGo &
+                execNextPcW.eq(workPc) &
+                ~execStopW &
+                ~jumpedW &
+                keepAllowIn &
+                ~(chainHold ?? interruptTake ?? Const(0));
+        execIndex = curIndex;
+        execTypes = curTypes;
+        execFields = curFields;
+        execFetchFault = curFault;
+        execAccessFault = curAccess;
+        execFaultTval = usePlainFetchUnit ? curTval : null;
+        execIndexNext = mux(
+          valid & enable & ~chainNowW & (~execDoneW | chainedW),
+          curIndex,
+          decoder0.index,
+        ).named('execIndexNext');
+      }
+
+      final readyExecution = decodedBuffer
+          ? (curValid! & ~curIllegal! & enable).named('readyExecution')
+          : (fetchOutValid & fetchOutDone & decodeValid & decodeDone).named(
+              'readyExecution',
+            );
+
+      addOutput('perf_execute') <= readyExecution;
+      addOutput('perf_decode') <=
+          fetchOutValid & fetchOutDone & ~decodeDone;
 
       final exec = microcodeExecRead != null
           ? DynamicExecutionUnit(
               clk,
-              executionResetIn,
+              reset,
               readyExecution,
               currentSp,
-              currentPc,
+              execChainedEarly == null
+                  ? currentPc
+                  : mux(execChainedEarly, execNextPcEarly!, currentPc),
               currentMode,
               execIndex,
               execTypes,
@@ -856,12 +968,6 @@ class RiverPipeline extends Module {
               rs2Read,
               rdWrite,
               microcodeExecRead,
-              fpProductSplit: fpProductSplit,
-              usePrefixNegate: usePrefixNegate,
-              localIdleClear: localIdleClear,
-              arithmeticReset: arithmeticReset,
-              fpArithmeticReset: fpArithmeticReset,
-              fpSqrtReset: fpSqrtReset,
               hasSupervisor: hasSupervisor,
               hasUser: hasUser,
               microcode: microcode,
@@ -872,16 +978,18 @@ class RiverPipeline extends Module {
               stvec: stvec,
               interruptTake: interruptTake,
               interruptCause: interruptCause,
+              memDoneReg: memDoneReg,
               virtIn: virt,
               mstateen0Se0: mstateen0Se0,
               hstateen0Se0: hstateen0Se0,
               memFaultGuest: memFaultGuest,
               fetchFault: execFetchFault,
-              fetchAccessFault: execFetchAccessFault,
-              fetchFaultTval: execFetchFaultTval,
+              fetchAccessFault: execAccessFault,
+              fetchFaultTval: execFaultTval,
               memAccessFault: memAccessFaultIn,
               enableMisalignedLoads: enableMisalignedLoads,
               exactMemoryReads: exactMemoryReads,
+              satpWriteFence: satpWriteFence,
               loadFaultTval: loadFaultTvalIn,
               frm: frmIn,
               tsr: tsrIn,
@@ -894,20 +1002,31 @@ class RiverPipeline extends Module {
               fpRdPort: fpRdPort,
               microcodePrefetch: microcodePrefetch,
               microcodeInvalidate: rowFlushIn,
-              instrIndexEarly: execIndexEarly,
+              instrIndexEarly: decoder0.indexEarly,
               instrIndexNext: execIndexNext,
+              instrEarly: microcode.earlyRegRead && !decodedBuffer
+                  ? fetchOutResult
+                  : null,
+              restartOnDone: decodedBuffer,
+              readGuess1: decodedBuffer
+                  ? decoder0.fields['rs1']!.slice(4, 0)
+                  : null,
+              readGuess2: decodedBuffer
+                  ? decoder0.fields['rs2']!.slice(4, 0)
+                  : null,
+              chainOk: chainOkW,
               counterWidth: counterWidth,
             )
           : StaticExecutionUnit(
               clk,
-              executionResetIn,
+              reset,
               readyExecution,
               currentSp,
               currentPc,
               currentMode,
-              execIndex,
-              execTypes,
-              execFields,
+              decoder0.index,
+              decoder0.instrTypeMap,
+              decoder0.fields,
               csrRead,
               csrWrite,
               memExecRead,
@@ -915,12 +1034,6 @@ class RiverPipeline extends Module {
               rs1Read,
               rs2Read,
               rdWrite,
-              fpProductSplit: fpProductSplit,
-              usePrefixNegate: usePrefixNegate,
-              localIdleClear: localIdleClear,
-              arithmeticReset: arithmeticReset,
-              fpArithmeticReset: fpArithmeticReset,
-              fpSqrtReset: fpSqrtReset,
               hasSupervisor: hasSupervisor,
               hasUser: hasUser,
               microcode: microcode,
@@ -932,16 +1045,20 @@ class RiverPipeline extends Module {
               stvec: stvec,
               interruptTake: interruptTake,
               interruptCause: interruptCause,
+              memDoneReg: memDoneReg,
               virtIn: virt,
               mstateen0Se0: mstateen0Se0,
               hstateen0Se0: hstateen0Se0,
               memFaultGuest: memFaultGuest,
-              fetchFault: execFetchFault,
-              fetchAccessFault: execFetchAccessFault,
-              fetchFaultTval: execFetchFaultTval,
+              fetchFault: fetchFaultSig,
+              fetchAccessFault: fetchAccessFaultSig,
+              fetchFaultTval: usePlainFetchUnit
+                  ? fetcher.output('fetch_fault_tval')
+                  : null,
               memAccessFault: memAccessFaultIn,
               enableMisalignedLoads: enableMisalignedLoads,
               exactMemoryReads: exactMemoryReads,
+              satpWriteFence: satpWriteFence,
               loadFaultTval: loadFaultTvalIn,
               frm: frmIn,
               tsr: tsrIn,
@@ -955,15 +1072,6 @@ class RiverPipeline extends Module {
               counterWidth: counterWidth,
             );
 
-      if (csrRead != null) {
-        addOutput('csrReadAddressNext', width: 12) <=
-            exec.output('csrReadAddressNext');
-      }
-      if (csrWrite != null) {
-        addOutput('csrWriteAddressNext', width: 12) <=
-            exec.output('csrWriteAddressNext');
-      }
-
       final execDone = exec.done;
       final execValid = exec.valid;
 
@@ -974,12 +1082,26 @@ class RiverPipeline extends Module {
       // memory lands on. The pipeline asserts the illegal-instruction exception
       // here so the core faults at once instead of silently advancing past it
       // (which let a bad PC sled forward through zeroed memory).
-      final decodeIllegal =
-          (independentFrontend
-                  ? (queuedIllegal ??
-                        (execInputDone & ~execInputValid & execPcMatches))
-                  : fetchOutValid & fetchOutDone & decodeDone & ~decodeValid)
-              .named('decodeIllegal');
+      final decodeIllegal = decodedBuffer
+          ? (curValid! & curIllegal! & enable).named('decodeIllegal')
+          : (fetchOutValid & fetchOutDone & decodeDone & ~decodeValid).named(
+              'decodeIllegal',
+            );
+      if (decodedBuffer) {
+        execDoneEarly! <= execDone;
+        final chains = exec.outputs.containsKey('chain');
+        execChainEarly! <= (chains ? exec.output('chain') : Const(0));
+        execChainedEarly! <= (chains ? exec.output('chained') : Const(0));
+        execNextPcEarly! <= exec.nextPc;
+        doneEarly! <= done;
+        execJumpedEarly! <= exec.output('jumped');
+        execStopEarly! <=
+            exec.trap |
+                exec.isReturn |
+                exec.fence |
+                exec.xlateFence |
+                exec.interruptHold;
+      }
       final illegalCause = Const(2, width: 6); // illegal instruction
       final illegalIsIntr = Const(0);
       final Logic illegalTrapMode;
@@ -1027,16 +1149,46 @@ class RiverPipeline extends Module {
           Const(0, width: normal.width),
         );
         Logic zero(Logic like) => Const(0, width: like.width);
-        done <= pick(Const(1), execInputDone & execDone) & enable;
-        valid <= pick(Const(1), execInputValid & execValid);
-        nextSp <=
-            (maskIdleNextPcSp
-                ? pick(currentSp, exec.nextSp)
-                : mux(decodeIllegal, currentSp, exec.nextSp));
-        nextPc <=
-            (maskIdleNextPcSp
-                ? pick(illegalTrapPc, exec.nextPc)
-                : mux(decodeIllegal, illegalTrapPc, exec.nextPc));
+        done <=
+            pick(
+                  Const(1),
+                  decodedBuffer
+                      ? execDone
+                      : fetchOutDone & decodeDone & execDone,
+                ) &
+                enable;
+        valid <=
+            pick(
+              Const(1),
+              decodedBuffer
+                  ? execValid
+                  : fetchOutValid & decodeValid & execValid,
+            );
+        nextSp <= pick(currentSp, exec.nextSp);
+        if (exec.lateTrapPc && mtvec != null) {
+          // One vector for the trap of the execute unit and for the illegal
+          // instruction trap, from the mode and the cause of the commit.
+          final toMachine = mux(
+            decodeIllegal,
+            illegalTrapMode,
+            exec.nextMode,
+          ).eq(Const(PrivilegeMode.machine.id, width: 3));
+          final vector = computeTrapVectorPcTop(
+            stvec == null ? mtvec : mux(toMachine, mtvec, stvec),
+            mux(decodeIllegal, illegalCause, exec.trapCause),
+            ~decodeIllegal & exec.trapInterrupt,
+            mxlen,
+            suffix: 'Commit',
+          );
+          nextPc <=
+              mux(
+                live,
+                mux(decodeIllegal | exec.trap, vector, exec.nextPc),
+                zero(nextPc),
+              );
+        } else {
+          nextPc <= pick(illegalTrapPc, exec.nextPcOut);
+        }
         nextMode <= pick(illegalTrapMode, exec.nextMode);
         trap <= pick(Const(1), exec.trap);
         trapCause <= pick(illegalCause, exec.trapCause);
@@ -1117,10 +1269,11 @@ class RiverPipeline extends Module {
                   If(enable, then: [counter < (counter + 1)]),
                 ],
                 orElse: [
-                  doneHeld < execInputDone & execDone & stillEnabled,
-                  valid < execInputValid & execValid,
+                  doneHeld <
+                      fetchOutDone & decodeDone & execDone & stillEnabled,
+                  valid < fetchOutValid & decodeValid & execValid,
                   nextSp < exec.nextSp,
-                  nextPc < exec.nextPc,
+                  nextPc < exec.nextPcOut,
                   nextMode < exec.nextMode,
                   trap < exec.trap,
                   trapCause < exec.trapCause,
@@ -1146,45 +1299,6 @@ class RiverPipeline extends Module {
       output('memGuest') <= exec.memGuest;
       output('misalignedLoad') <= exec.misalignedLoad;
       output('loadSize') <= exec.loadSize;
-      if (independentFrontend) {
-        final commit = done & enable;
-        retireStage! <= commit;
-        final pendingFlush = Logic(name: 'frontFlushPending');
-        final externalFlush = frontFlushInput | (rowFlushIn ?? Const(0));
-        final instructionLength = mux<Logic>(
-          execInstruction.getRange(0, 2).eq(3),
-          Const(4, width: mxlen.size),
-          Const(2, width: mxlen.size),
-        );
-        // The same test as nextPc != currentPc + length. A full subtract maps
-        // to the carry chain, the add of a small constant does not. With
-        // fastRestart the commit is in the same cycle as the execution unit,
-        // and a decode trap sets trap, so its PC is enough here.
-        final committedPc = fastRestart ? exec.nextPc : nextPc;
-        final redirectCommit =
-            commit &
-            (trap |
-                isReturn |
-                fence |
-                xlateFence |
-                (committedPc - currentPc).neq(instructionLength));
-        Sequential(clk, [
-          If(
-            reset,
-            then: [frontFlush! < 1, pendingFlush < 0],
-            orElse: [
-              frontFlush! < 0,
-              If(externalFlush, then: [pendingFlush < 1]),
-              If(
-                queuedMismatch |
-                    redirectCommit |
-                    ((pendingFlush | externalFlush) & (commit | ~enable)),
-                then: [frontFlush! < 1, pendingFlush < 0],
-              ),
-            ],
-          ),
-        ]);
-      }
     } else {
       // =======================================================================
       // OoO dual-issue pipeline

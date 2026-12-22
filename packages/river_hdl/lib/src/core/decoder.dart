@@ -734,8 +734,15 @@ class StaticInstructionDecoder extends InstructionDecoder {
     super.staticInstructions,
     super.counterWidth = 32,
     super.pcIn,
+    this.flat = false,
     super.name = 'river_static_instruction_decoder',
   });
+
+  /// Makes each output from an OR of the operations that give it a value,
+  /// in place of one priority chain for all outputs. A pattern takes the
+  /// inverse of each pattern before it that it can overlap, so the result
+  /// is the same.
+  final bool flat;
 
   @override
   Logic? get indexNext => output('indexNext');
@@ -759,6 +766,7 @@ class StaticInstructionDecoder extends InstructionDecoder {
           Const(0, width: index.width),
           next,
         );
+    if (flat) return _decodeFlat(instr, decodeMap);
 
     return [
       If.block([
@@ -801,6 +809,115 @@ class StaticInstructionDecoder extends InstructionDecoder {
         ]),
       ]),
     ];
+  }
+
+  List<Conditional> _decodeFlat(
+    Logic instr,
+    Map<OperationDecodePattern, Logic> decodeMap,
+  ) {
+    final patterns = decodeMap.keys.toList();
+    final ops = [for (final p in patterns) microcode.execLookup[p.opIndex]!];
+    final hit = <Logic>[];
+    for (var i = 0; i < patterns.length; i++) {
+      var h = decodeMap[patterns[i]]!;
+      for (var j = 0; j < i; j++) {
+        final a = patterns[i];
+        final b = patterns[j];
+        if (((a.value ^ b.value) & a.mask & b.mask) == 0) {
+          h &= ~decodeMap[b]!;
+        }
+      }
+      hit.add(h);
+    }
+    Logic any(Iterable<int> of) {
+      final list = [for (final i in of) hit[i]];
+      if (list.isEmpty) return Const(0);
+      return list.length == 1 ? list.first : list.swizzle().or();
+    }
+
+    // The value of an output is the OR of the values of its groups. Each
+    // group has the operations that give the output the same value.
+    Logic merge(int width, Map<String, (Logic, List<int>)> groups) {
+      Logic? out;
+      for (final g in groups.values) {
+        final term = mux(any(g.$2), g.$1, Const(0, width: width));
+        out = out == null ? term : out | term;
+      }
+      return out ?? Const(0, width: width);
+    }
+
+    final all = [for (var i = 0; i < patterns.length; i++) i];
+    final indexBits = [
+      for (var b = index.width - 1; b >= 0; b--)
+        any(all.where((i) => (patterns[i].opIndex >> b) & 1 == 1)),
+    ];
+    final fieldGroups = {
+      for (final name in fields.keys) name: <String, (Logic, List<int>)>{},
+    };
+    void put(String field, String key, Logic Function() value, int i) {
+      fieldGroups[field]!.putIfAbsent(key, () => (value(), <int>[])).$2.add(i);
+    }
+
+    for (final i in all) {
+      final op = ops[i];
+      final isComp = (op.opcode & 0x3) != 0x3;
+      for (final e in op.format.fields.entries) {
+        if (e.key == 'imm') continue;
+        if (isComp && const ['rd', 'rs1', 'rs2'].contains(e.key)) continue;
+        final width = fields[e.key]!.width;
+        put(e.key, '${e.value.start}_${e.value.end}', () {
+          final extracted = instr.getRange(e.value.start, e.value.end + 1);
+          return extracted.width <= width
+              ? extracted.zeroExtend(width)
+              : extracted.slice(width - 1, 0);
+        }, i);
+      }
+      if (isComp) {
+        for (final role in const ['rd', 'rs1', 'rs2']) {
+          put(role, _compRegKey(op, role), () => compReg(op, instr, role), i);
+        }
+      }
+      put(
+        'imm',
+        op.immKind != null ? 'k${op.immKind}' : MicrocodeRom.instrType(op),
+        () => immFor(op, instr),
+        i,
+      );
+    }
+    return [
+      valid < any(all),
+      done < 1,
+      index < indexBits.swizzle(),
+      for (final t in instrTypeMap.entries)
+        t.value <
+            any(all.where((i) => MicrocodeRom.instrType(ops[i]) == t.key)),
+      for (final f in fields.entries)
+        f.value < merge(f.value.width, fieldGroups[f.key]!),
+    ];
+  }
+
+  // A name for the value that [compReg] gives. Two operations with the same
+  // name have the same value.
+  String _compRegKey(RiscVOperation op, String role) {
+    final fixed = switch (role) {
+      'rd' => op.fixedRd,
+      'rs1' => op.fixedRs1,
+      'rs2' => op.fixedRs2,
+      _ => null,
+    };
+    if (fixed != null) return 'x$fixed';
+    final f = op.format.fields;
+    final order = switch (role) {
+      'rd' => const ['rd_rs1_prime', 'rd_prime', 'rd_rs1', 'rd'],
+      'rs1' => const ['rd_rs1_prime', 'rs1_prime', 'rd_rs1', 'rs1'],
+      _ => const ['rs2_prime', 'rs2'],
+    };
+    for (final key in order) {
+      if (f.containsKey(key)) {
+        return '${key.endsWith('prime')}_${f[key]!.start}_${f[key]!.end}';
+      }
+    }
+    return 'x0';
   }
 
   Map<OperationDecodePattern, Logic> lookupDecode(Logic input) =>

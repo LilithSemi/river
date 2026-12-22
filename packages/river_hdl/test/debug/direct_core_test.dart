@@ -95,12 +95,20 @@ void main() {
               dm.regRead.value.toBool() && dm.regAddr.value.toInt() == 0x340;
           if (scratchRead && !lastScratchRead) {
             scratchReadStarts++;
-            expect(
-              core.output('debug_reg_ready').value.toInt(),
-              0,
-              reason:
-                  'a CSR read must sample after its request, not while idle',
-            );
+            // The CSR file reads in the cycle of the address. With a
+            // combinational register file the core completes the read in its
+            // first cycle, and the data must be the data of this read.
+            final ready = core.output('debug_reg_ready').value.toBool();
+            if (latency != 0) {
+              expect(ready, isFalse, reason: 'ready must follow the latency');
+            } else if (ready) {
+              expect(
+                core.output('debug_reg_rdata').value.toInt(),
+                0x4321,
+                reason:
+                    'a CSR read that completes at once must return its data',
+              );
+            }
           }
           lastScratchRead = scratchRead;
           if (ack.value.toBool()) {

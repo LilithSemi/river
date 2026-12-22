@@ -1,3 +1,6 @@
+@Timeout(Duration(minutes: 30))
+library;
+
 import 'dart:async';
 
 import 'package:rohd/rohd.dart';
@@ -5,6 +8,8 @@ import 'package:rohd_hcl/rohd_hcl.dart' hide DataPortInterface, DataPortGroup;
 import 'package:river/river.dart';
 import 'package:river_hdl/river_hdl.dart';
 import 'package:test/test.dart';
+
+import '../settle.dart';
 
 /// Sstc gives the supervisor its own timer compare. Without it every supervisor
 /// tick costs an SBI call into machine-mode firmware, which arms the CLINT and
@@ -149,6 +154,7 @@ Future<Map<String, int>> runSstc({
       break;
     }
   }
+  await settleCommit(clk);
 
   int reg(Register r) =>
       core.regs.getData(LogicValue.ofInt(r.value, 5))?.toInt() ?? -1;

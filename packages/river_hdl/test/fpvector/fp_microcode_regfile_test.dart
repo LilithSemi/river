@@ -73,7 +73,14 @@ void main() {
     return sb.toString();
   }
 
+  // mstatus.FS on, or each FP instruction is illegal.
+  final fpOn = <int>[
+    lui(5, 6), // x5 = 0x6000
+    0x3002A073, // csrrs x0, mstatus, x5
+  ];
+
   final body = <int>[
+    ...fpOn,
     lui(10, 2), // x10 = 0x2000
     addi(19, 0, 0x123), // x19 = sentinel
     fld(19, 10, 0), // f19 = mem[0x2000]
@@ -85,6 +92,7 @@ void main() {
   // The store side of the same hole: `fsd f19` must store f19, which is 0 out
   // of reset, and not integer x19.
   final storeBody = <int>[
+    ...fpOn,
     lui(10, 2), // x10 = 0x2000
     addi(19, 0, 0x123), // integer x19 = sentinel
     fsd(19, 10, 8), // mem[0x2008] = f19

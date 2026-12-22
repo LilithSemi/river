@@ -2,6 +2,7 @@ import 'package:rohd/rohd.dart';
 import 'package:river/river.dart';
 
 import '../compat.dart' show MicroOpAluFunct;
+import '../microcode_rom.dart' show MicrocodeRom;
 import 'alu_ops.dart' show bmSignedLt;
 
 /// Shared, control-driven integer ALU for the microcode exec datapath.
@@ -13,31 +14,6 @@ import 'alu_ops.dart' show bmSignedLt;
 /// own). Multiply/divide stay on their own units (BmMulSet / IterativeDivider);
 /// this covers single-cycle integer ops only.
 class MicrocodeAlu extends Module {
-  static const singleCycleFuncts = [
-    MicroOpAluFunct.add,
-    MicroOpAluFunct.sub,
-    MicroOpAluFunct.addw,
-    MicroOpAluFunct.subw,
-    MicroOpAluFunct.and,
-    MicroOpAluFunct.or,
-    MicroOpAluFunct.xor,
-    MicroOpAluFunct.masked,
-    MicroOpAluFunct.sll,
-    MicroOpAluFunct.srl,
-    MicroOpAluFunct.sra,
-    MicroOpAluFunct.sllw,
-    MicroOpAluFunct.srlw,
-    MicroOpAluFunct.sraw,
-    MicroOpAluFunct.slt,
-    MicroOpAluFunct.sltu,
-    MicroOpAluFunct.minOp,
-    MicroOpAluFunct.maxOp,
-    MicroOpAluFunct.minuOp,
-    MicroOpAluFunct.maxuOp,
-    MicroOpAluFunct.czeroEqz,
-    MicroOpAluFunct.czeroNez,
-  ];
-
   /// The selected ALU result, XLEN wide.
   Logic get result => output('result');
 
@@ -47,7 +23,9 @@ class MicrocodeAlu extends Module {
     Logic funct, {
     required RiscVMxlen mxlen,
     Set<int>? functs,
-    Map<int, Logic>? decodedFuncts,
+    // The ALU bits of the microcode row. See MicrocodeRom.aluBits. With
+    // them the selects below come from these bits and not from [funct].
+    Logic? select,
     super.name = 'microcode_alu',
   }) {
     final xlen = mxlen.size;
@@ -56,19 +34,17 @@ class MicrocodeAlu extends Module {
     funct = addInput('funct', funct, width: MicroOpAluFunct.width);
     final result = addOutput('result', width: xlen);
 
-    // A row-register boundary may supply the operation decode. The caller
-    // keeps these bits coherent with funct, including row reset and reload.
-    final decoded = decodedFuncts == null
-        ? null
-        : {
-            for (final fn in singleCycleFuncts)
-              fn: addInput('decoded_$fn', decodedFuncts[fn]!),
-          };
-    Logic f(int v) =>
-        decoded?[v] ?? funct.eq(Const(v, width: MicroOpAluFunct.width));
+    Logic f(int v) => funct.eq(Const(v, width: MicroOpAluFunct.width));
+    if (select != null) {
+      select = addInput('select', select, width: MicrocodeRom.aluBitCount);
+    }
+    final modifier = select?[MicrocodeRom.aluModifier];
+    final arithmetic = select?[MicrocodeRom.aluArithmetic];
+    final word = select?[MicrocodeRom.aluWord];
 
     // ONE shared adder: add/sub/addw/subw. sub-family inverts b and carries in.
-    final isSub = f(MicroOpAluFunct.sub) | f(MicroOpAluFunct.subw);
+    final isSub =
+        modifier ?? (f(MicroOpAluFunct.sub) | f(MicroOpAluFunct.subw));
     final addB = mux(isSub, ~b, b);
     // The carry in is an extra low bit on each operand, so this is one adder
     // of two operands and it maps to one carry chain. A third operand makes
@@ -89,12 +65,15 @@ class MicrocodeAlu extends Module {
     // for left shifts. Its extra top bit selects sign or zero fill. Word
     // operations first discard the upper operand bits and mask shamt to five
     // bits, then sign-extend the low word of the result.
-    final shiftLeft = f(MicroOpAluFunct.sll) | f(MicroOpAluFunct.sllw);
-    final shiftArithmetic = f(MicroOpAluFunct.sra) | f(MicroOpAluFunct.sraw);
+    final shiftLeft =
+        modifier ?? (f(MicroOpAluFunct.sll) | f(MicroOpAluFunct.sllw));
+    final shiftArithmetic =
+        arithmetic ?? (f(MicroOpAluFunct.sra) | f(MicroOpAluFunct.sraw));
     final shiftWord =
-        f(MicroOpAluFunct.sllw) |
-        f(MicroOpAluFunct.srlw) |
-        f(MicroOpAluFunct.sraw);
+        word ??
+        (f(MicroOpAluFunct.sllw) |
+            f(MicroOpAluFunct.srlw) |
+            f(MicroOpAluFunct.sraw));
     final wordOperand = mux(
       shiftArithmetic,
       a.slice(31, 0).signExtend(xlen),
@@ -144,14 +123,70 @@ class MicrocodeAlu extends Module {
     // chain) selecting the precomputed shared-datapath result.
     // With [functs], only the functions the ROM emits get an arm.
     CaseItem? item(int fn, Logic value) => functs == null || functs.contains(fn)
-        ? CaseItem(
-            decoded == null ? Const(fn, width: MicroOpAluFunct.width) : f(fn),
-            [result < value],
-          )
+        ? CaseItem(Const(fn, width: MicroOpAluFunct.width), [result < value])
         : null;
+    if (select != null) {
+      // The functions with no code of their own keep the decode of [funct].
+      const coded = {
+        MicroOpAluFunct.add,
+        MicroOpAluFunct.sub,
+        MicroOpAluFunct.addw,
+        MicroOpAluFunct.subw,
+        MicroOpAluFunct.and,
+        MicroOpAluFunct.or,
+        MicroOpAluFunct.xor,
+        MicroOpAluFunct.sll,
+        MicroOpAluFunct.srl,
+        MicroOpAluFunct.sra,
+        MicroOpAluFunct.sllw,
+        MicroOpAluFunct.srlw,
+        MicroOpAluFunct.sraw,
+        MicroOpAluFunct.slt,
+        MicroOpAluFunct.sltu,
+      };
+      final other = Logic(name: 'otherResult', width: xlen);
+      CaseItem? rest(int fn, Logic value) =>
+          !coded.contains(fn) && (functs == null || functs.contains(fn))
+          ? CaseItem(Const(fn, width: MicroOpAluFunct.width), [other < value])
+          : null;
+      Combinational([
+        Case(
+          funct,
+          <CaseItem?>[
+            rest(MicroOpAluFunct.masked, masked),
+            rest(MicroOpAluFunct.minOp, minR),
+            rest(MicroOpAluFunct.maxOp, maxR),
+            rest(MicroOpAluFunct.minuOp, minuR),
+            rest(MicroOpAluFunct.maxuOp, maxuR),
+            rest(MicroOpAluFunct.czeroEqz, czE),
+            rest(MicroOpAluFunct.czeroNez, czN),
+          ].nonNulls.toList(),
+          defaultItem: [other < Const(0, width: xlen)],
+        ),
+      ]);
+      final code = select.slice(2, 0);
+      CaseItem pick(int c, Logic value) =>
+          CaseItem(Const(c, width: 3), [result < value]);
+      Combinational([
+        Case(
+          code,
+          [
+            pick(MicrocodeRom.aluSum, mux(word!, sumW, sum)),
+            pick(MicrocodeRom.aluAnd, andR),
+            pick(MicrocodeRom.aluOr, orR),
+            pick(MicrocodeRom.aluXor, xorR),
+            pick(MicrocodeRom.aluShift, shiftResult),
+            pick(MicrocodeRom.aluSlt, slt),
+            pick(MicrocodeRom.aluSltu, sltu),
+          ],
+          defaultItem: [result < other],
+        ),
+      ]);
+      return;
+    }
     Combinational([
       Case(
-        decoded == null ? funct : Const(1),
+        funct,
         <CaseItem?>[
           item(MicroOpAluFunct.add, sum),
           item(MicroOpAluFunct.sub, sum), // shared adder (b inverted)
@@ -176,7 +211,6 @@ class MicrocodeAlu extends Module {
           item(MicroOpAluFunct.czeroEqz, czE),
           item(MicroOpAluFunct.czeroNez, czN),
         ].nonNulls.toList(),
-        conditionalType: ConditionalType.unique,
         defaultItem: [result < Const(0, width: xlen)],
       ),
     ]);

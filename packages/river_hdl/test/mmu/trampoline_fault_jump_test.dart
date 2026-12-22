@@ -6,6 +6,8 @@ import 'package:river/river.dart';
 import 'package:river_hdl/river_hdl.dart';
 import 'package:test/test.dart';
 
+import '../settle.dart';
+
 /// Reproduces the delta HW trampoline sequence exactly: a fetch FAULTS (current
 /// low PC unmapped by the just-written satp), the pipeline traps to stvec = a
 /// HIGH virtual address that IS mapped (2MB L1 leaf), and the fetch there must
@@ -166,6 +168,7 @@ ef 00 08 00 00 00 00 00
           }
         }
       }
+      await settleCommit(clk);
       expect(
         faults,
         greaterThan(0),

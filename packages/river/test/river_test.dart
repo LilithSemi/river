@@ -71,28 +71,6 @@ void main() {
       expect(c.issueWidth.lanes, 1);
     });
 
-    test('RC1 profiles fix their pipeline stage counts', () {
-      final mmu64 = HarborMmuConfig(
-        mxlen: RiscVMxlen.rv64,
-        pagingModes: const [RiscVPagingMode.bare],
-        pmp: HarborPmpConfig.none,
-      );
-      final profiles = [
-        RiverCoreConfigV1.nano(mmu: mmu, interrupts: [], clock: sysclk),
-        RiverCoreConfigV1.micro(mmu: mmu, interrupts: [], clock: sysclk),
-        RiverCoreConfigV1.small(mmu: mmu64, interrupts: [], clock: sysclk),
-        RiverCoreConfigV1.full(mmu: mmu64, interrupts: [], clock: sysclk),
-        RiverCoreConfigV1.macro(mmu: mmu64, interrupts: [], clock: sysclk),
-      ];
-      expect(profiles.map((profile) => profile.pipelineStages), [
-        RiverPipelineStages.single,
-        RiverPipelineStages.double,
-        RiverPipelineStages.three,
-        RiverPipelineStages.five,
-        RiverPipelineStages.five,
-      ]);
-    });
-
     test('dual-issue with in-order throws ArgumentError', () {
       expect(
         () => RiverCoreConfig(

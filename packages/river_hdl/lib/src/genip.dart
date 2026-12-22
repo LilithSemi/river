@@ -1909,9 +1909,7 @@ class RiverGenIpConfig {
         .map((e) => buildCoreConfig(coreClock, e.$2, hartId: e.$1))
         .toList();
     final busConfig = buildBusConfig(
-      fullAddress: coreConfigs.any(
-        (c) => c.executionMode != ExecutionMode.inOrder,
-      ),
+      fullAddress: coreConfigs.any((c) => c.hasHypervisor),
     );
     final target = buildTarget();
 
@@ -2134,18 +2132,9 @@ class RiverGenIpConfig {
           coreSeiNets[coreConfig.hartId] = seiNet;
         }
       }
-      final resetBranchSource =
-          target is HarborFpgaTarget &&
-              (target.vendor == HarborFpgaVendor.ecp5 ||
-                  target.vendor == HarborFpgaVendor.openXc7)
-          ? soc.resetBranchSource('core')
-          : null;
       final core = RiverCore(
         coreConfig,
-        busConfig: buildBusConfig(fullAddress: true),
-        physicalAddressWidth: busConfig.addressWidth,
-        resetAssert: resetBranchSource?.hold,
-        resetRelease: resetBranchSource?.release,
+        busConfig: busConfig,
         target: target,
         withDebug: enableDebug,
         debugTriggers: enableDebug ? debugTriggers : 0,
@@ -2158,7 +2147,7 @@ class RiverGenIpConfig {
         fabricKind: fabricKind,
         crossFabricClock: clocks.containsKey('fabric'),
         invalValid: invalValidNet,
-        invalAddr: invalAddrNet?.zeroExtend(coreConfig.mxlen.size),
+        invalAddr: invalAddrNet,
         invalHold: invalHoldNet,
       );
       if (core.hasDataSnoop) snoopCores.add(core);
@@ -2760,7 +2749,7 @@ class RiverGenIpConfig {
       snoopStage.input('inval_busy').srcConnection! <=
           snoopCore.output('inval_busy');
       snoopStage.input('fill_line').srcConnection! <=
-          snoopCore.output('fill_line').getRange(0, busConfig.addressWidth);
+          snoopCore.output('fill_line');
     }
     // The DMA masters must reach main memory. With the ranges the fabric
     // build fails when a master has no route to it.

@@ -46,9 +46,6 @@ enum MicrocodeMode {
 
 enum ExecutionMode { inOrder, outOfOrder }
 
-/// Pipeline depth selected by a core profile.
-enum RiverPipelineStages { single, double, three, five }
-
 /// Number of instructions the front-end issues per cycle. `dual` requires
 /// [ExecutionMode.outOfOrder]: only the OoO backend's ROB and issue queue are
 /// built 2-wide.
@@ -235,6 +232,26 @@ class RiverCoreConfig {
   /// operation index joined with the step, with no adder.
   final int? microcodeSlotRows;
 
+  /// End an instruction in the step of its last microcode row, and give a
+  /// step to the next sequential instruction no row. For the exec unit that
+  /// runs from the ROM with [microcodePrefetch].
+  final bool microcodeEndInRow;
+
+  /// Give each microcode row bits that say what the row waits for, so the
+  /// sequencer finds the end of a step from those bits and from ready
+  /// flags. Needs [microcodeEndInRow].
+  final bool microcodeStepBits;
+
+  /// Give each Alu row of the microcode its own bits for the selects of the
+  /// ALU, so the ALU does not decode the function field. Needs
+  /// [microcodeStepBits].
+  final bool microcodeAluBits;
+
+  /// Hold the next sequential instruction, fetched and decoded, in registers
+  /// while the current one executes. For the in-order core with
+  /// [fetchAhead], [fastRestart] and [microcodeAluBits].
+  final bool decodedBuffer;
+
   /// Keep the last fetched word and read the next word while the instruction
   /// executes, so a sequential fetch needs no memory read. For an in-order
   /// core without [speculativeFetch].
@@ -245,16 +262,25 @@ class RiverCoreConfig {
   final int fetchTlbEntries;
   final int dataTlbEntries;
 
+  /// Tag each entry of the translation caches with the address space
+  /// identifier of satp. A satp write that changes the identifier then keeps
+  /// the entries. For RV64 with the caches behind the MMU.
+  final bool tlbAsid;
+
+  /// Let the page table walker read table entries through the data cache.
+  /// For a core with the caches behind the MMU.
+  final bool walkDataCache;
+
+  /// Let a store to memory finish when it starts on the bus, so the core does
+  /// not wait for the answer. For a core with the caches behind the MMU.
+  final bool postedStores;
+
   /// Enable the next instruction one cycle after a commit. Without it the core
   /// waits two more cycles for the done flag of the pipeline to fall. For an
   /// in-order core without [speculativeFetch].
   final bool fastRestart;
 
   final ExecutionMode executionMode;
-
-  /// Pipeline depth for this configuration. Named core tiers fix this value.
-  final RiverPipelineStages pipelineStages;
-
   final IssueWidth issueWidth;
 
   /// Number of instructions retired (committed) per cycle. Independent of
@@ -363,12 +389,18 @@ class RiverCoreConfig {
     this.microcodeDecodeLanes = 1,
     this.microcodePrefetch = false,
     this.microcodeSlotRows,
+    this.microcodeEndInRow = false,
+    this.microcodeStepBits = false,
+    this.microcodeAluBits = false,
+    this.decodedBuffer = false,
     this.fetchAhead = false,
     this.fetchTlbEntries = 1,
     this.dataTlbEntries = 1,
+    this.tlbAsid = false,
+    this.walkDataCache = false,
+    this.postedStores = false,
     this.fastRestart = false,
     this.executionMode = ExecutionMode.inOrder,
-    this.pipelineStages = RiverPipelineStages.single,
     this.issueWidth = IssueWidth.single,
     IssueWidth? commitWidth,
     this.writeBufferDepth = 0,
@@ -433,9 +465,11 @@ class RiverCoreConfig {
         '(got microcodeMode=$microcodeMode).',
       );
     }
-    // Branch prediction redirects the fetch stream speculatively, which only the
-    // speculative OoO front-end supports.
-    if (branchPredictor != BranchPredictor.none && !speculativeFetch) {
+    // Branch prediction redirects the fetch stream speculatively. The
+    // speculative front end supports it, and the decoded buffer supports BTFN.
+    if (branchPredictor != BranchPredictor.none &&
+        !speculativeFetch &&
+        !(decodedBuffer && branchPredictor == BranchPredictor.btfn)) {
       throw ArgumentError(
         'branchPredictor=$branchPredictor requires speculativeFetch=true.',
       );
@@ -624,8 +658,7 @@ class RiverCoreConfig {
       'RiverCoreConfig(vendorId: $vendorId, archId: $archId, hartId: $hartId,'
       ' resetVector: $resetVector, clock: $clock, isa: ${isa.implementsString},'
       ' interrupts: $interrupts, mmu: $mmu, microcodeMode: $microcodeMode,'
-      ' executionMode: $executionMode, pipelineStages: $pipelineStages,'
-      ' issueWidth: $issueWidth,'
+      ' executionMode: $executionMode, issueWidth: $issueWidth,'
       ' commitWidth: $commitWidth,'
       ' l1Cache: $l1cache, type: $type,'
       ' icsVersion: $icsVersion, threads: $threads)';

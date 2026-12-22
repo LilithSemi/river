@@ -8,6 +8,7 @@ import 'package:river_hdl/river_hdl.dart';
 import 'package:test/test.dart';
 
 import 'adversarial_memory.dart';
+import 'settle.dart';
 import 'matrix_configs.dart';
 
 /// Shared engine for the River test matrix. A matrix FILE is one config; it calls
@@ -569,6 +570,7 @@ class _MatrixCore {
         break;
       }
     }
+    await settleCommit(clk);
 
     if (!reached) {
       return 'did not reach nextPc=0x${cell.nextPc.toRadixString(16)} '

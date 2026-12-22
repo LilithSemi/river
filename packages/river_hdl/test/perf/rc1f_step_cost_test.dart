@@ -6,22 +6,26 @@ import '../core_harness.dart';
 
 /// What a microcode step costs, as a regression guard.
 ///
-/// Three instructions with known step counts run as straight-line blocks under
-/// mcycle. A three-point fit over the measured cycles gives 1.64 cycles per
-/// microcode step and 20.71 cycles that do not scale with steps, the latter
-/// being the serialized fetch and decode. The fit holds to 0.2 cycles:
+/// Three instructions with known step counts run as straight-line blocks of
+/// 48 under mcycle. The cycles between the two mcycle reads are:
 ///
-///     steps  measured  fit
-///       2      24.06   23.99     lui
-///       4      27.06   27.28     addi
-///       5      29.06   28.92     add
+///     rows  cycles  for each instruction
+///       1     359     7.5     lui
+///       1     359     7.5     addi
+///       1     359     7.5     add
+///
+/// A row is one microcode row. On rc1-f the register reads at the start of
+/// an operation, the write of the result and the step to the next
+/// sequential instruction have no row.
 ///
 /// Each case here is one-sided: the block must finish inside a bound a little
-/// above what it measures today, so a change that makes an instruction slower
+/// above its count today, so a change that makes an instruction slower
 /// fails and a change that makes it faster does not. The program computes the
 /// comparison itself, because the harness only checks register equality.
 ///
-/// To re-read the actual counts, set a bound of 1 and the failure prints x7.
+/// Each bound is less than one cycle for each instruction above the count,
+/// so one more cycle in an instruction fails the case. To read the counts
+/// again, expect x7 to be 0 and the failure prints x7.
 RiverCoreConfig _rc1f() => RiverCoreConfigV1.full(
   interrupts: [],
   mmu: HarborMmuConfig(
@@ -98,18 +102,18 @@ void main() {
     );
   }
 
-  // lui is 2 microcode steps. Measured 1155 cycles for 48, bound 1300.
-  test('lui, 2 steps, stays under 1300 cycles for 48', () async {
-    await guard(0x00000037, 0x5143B413);
+  // lui is 1 microcode row. It takes 359 cycles for 48, bound 375.
+  test('lui, 1 row, stays under 375 cycles for 48', () async {
+    await guard(0x00000037, 0x1773B413);
   }, timeout: Timeout(Duration(minutes: 15)));
 
-  // addi is 4 steps. Measured 1299, bound 1450.
-  test('addi, 4 steps, stays under 1450 cycles for 48', () async {
-    await guard(0x00000093, 0x5AA3B413);
+  // addi is 1 row. It takes 359 cycles, bound 375.
+  test('addi, 1 row, stays under 375 cycles for 48', () async {
+    await guard(0x00000093, 0x1773B413);
   }, timeout: Timeout(Duration(minutes: 15)));
 
-  // add is 5 steps. Measured 1395, bound 1550.
-  test('add, 5 steps, stays under 1550 cycles for 48', () async {
-    await guard(0x003100B3, 0x60E3B413);
+  // add is 1 row. It takes 359 cycles, bound 375.
+  test('add, 1 row, stays under 375 cycles for 48', () async {
+    await guard(0x003100B3, 0x1773B413);
   }, timeout: Timeout(Duration(minutes: 15)));
 }

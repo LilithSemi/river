@@ -1,5 +1,8 @@
 import 'package:harbor/harbor.dart';
 
+import 'compat.dart'
+    show MicroOpAluFunct, MicroOpField, MicroOpFpuFunct, MicroOpSource;
+
 class BitRange {
   final int start;
   final int end;
@@ -180,13 +183,158 @@ class MicrocodeRom {
   /// those bits and needs no adder.
   final int? slotRows;
 
+  /// With this, the last row of an operation has the bit [endBit] set, and
+  /// the sequencer ends the instruction in the step of that row. An
+  /// operation whose last step goes to the next sequential instruction has
+  /// no row for that step. Its header row holds the instruction length in
+  /// the offset field of an UpdatePC row.
+  final bool endInRow;
+
+  /// With [endInRow], an Alu or MemLoad row whose value goes to rd in the
+  /// next and last row has the bit [foldBit] set. The sequencer can then
+  /// write rd and end the instruction in the step of that row.
+  bool get foldWrite => endInRow;
+
+  /// With [endInRow], the sequencer starts an instruction with no header
+  /// row. An operation that starts with a plain read of integer rs1, and of
+  /// rs2 as its second step, has no rows for those reads. The register
+  /// values are in place before its first row.
+  bool get earlyStart => endInRow;
+
+  /// The number of read steps at the start of [op] that have no row with
+  /// [earlyStart].
+  static int leadReads(RiscVOperation op) {
+    bool plain(int i, RiscVMicroOpField field) {
+      if (i >= op.microcode.length) return false;
+      final m = op.microcode[i];
+      return m is RiscVReadRegister &&
+          m.source == field &&
+          m.offset == 0 &&
+          !m.fp;
+    }
+
+    if (!plain(0, RiscVMicroOpField.rs1)) return 0;
+    return plain(1, RiscVMicroOpField.rs2) ? 2 : 1;
+  }
+
+  /// With [earlyStart], the ROM address of an idle sequencer is the first
+  /// row of the operation that the decoder gives in that cycle, so the row
+  /// is on the ROM output in the first cycle of the instruction.
+  bool get earlyRow => earlyStart;
+
+  /// With [earlyStart], an idle sequencer reads the register file at the
+  /// register fields of the instruction bits, so the data of a correct
+  /// guess is there in the first cycle of the instruction.
+  bool get earlyRegRead => earlyStart;
+
+  /// A bit above the fields of an Alu row and of a MemLoad row.
+  static const int foldBit = 20;
+
+  /// With this, each row has bits above [endBit] that say what the row waits
+  /// for before the sequencer goes to the next row. The sequencer then
+  /// finds the end of a step from these bits and from ready flags, with no
+  /// decode of the row. Needs [endInRow]. The bits, from [stepBit]:
+  ///
+  /// - [stepNow]: the step ends in the cycle it starts.
+  /// - [stepReadInt]: a read of an integer register. The step ends in the
+  ///   cycle it starts for a register that needs no read port.
+  /// - [stepCsrWrite]: a CSR write. The step ends in the cycle it starts
+  ///   when the instruction makes no write.
+  /// - [stepMul], [stepDiv], [stepFpSqrt], [stepFpArith], [stepFpIntCvt]:
+  ///   the step ends when that unit is done.
+  /// - [stepFpSettle]: an FP operation with no unit.
+  /// - [stepIsRead]: a ReadRegister row. A register port ends its step.
+  /// - [stepIsRs2]: a ReadRegister row for the second read port.
+  /// - [stepIsLoad]: a MemLoad row. The memory read port ends its step.
+  ///
+  /// A row with none of the first nine bits ends its step through a port,
+  /// or it is the last row of its operation.
+  final bool stepBits;
+
+  static const int stepNow = 0;
+  static const int stepReadInt = 1;
+  static const int stepCsrWrite = 2;
+  static const int stepMul = 3;
+  static const int stepDiv = 4;
+  static const int stepFpSqrt = 5;
+  static const int stepFpArith = 6;
+  static const int stepFpIntCvt = 7;
+  static const int stepFpSettle = 8;
+  static const int stepIsRead = 9;
+  static const int stepIsRs2 = 10;
+  static const int stepIsLoad = 11;
+  static const int stepBitCount = 12;
+
+  /// With this, each Alu row has six bits above the step bits that are the
+  /// selects of the ALU, so the ALU needs no decode of the function field.
+  /// The bits come from their own ROM outputs into their own flops. Needs
+  /// [stepBits]. From [aluBit]: three bits for the result ([aluSum] to
+  /// [aluOther]), then [aluModifier], [aluArithmetic] and [aluWord].
+  final bool aluBits;
+
+  /// The result codes of the ALU bits.
+  static const int aluSum = 0;
+  static const int aluAnd = 1;
+  static const int aluOr = 2;
+  static const int aluXor = 3;
+  static const int aluShift = 4;
+  static const int aluSlt = 5;
+  static const int aluSltu = 6;
+
+  /// The ALU finds the result from the function field, as with no ALU bits.
+  static const int aluOther = 7;
+
+  /// Subtract for a sum, shift left for a shift.
+  static const int aluModifier = 3;
+
+  /// Arithmetic right shift.
+  static const int aluArithmetic = 4;
+
+  /// The 32 bit form of a sum or of a shift.
+  static const int aluWord = 5;
+  static const int aluBitCount = 6;
+
+  /// The ALU bits of an Alu row with function [funct].
+  static int aluBitsOf(int funct) {
+    const m = 1 << aluModifier;
+    const a = 1 << aluArithmetic;
+    const w = 1 << aluWord;
+    return switch (funct) {
+      MicroOpAluFunct.add => aluSum,
+      MicroOpAluFunct.sub => aluSum | m,
+      MicroOpAluFunct.addw => aluSum | w,
+      MicroOpAluFunct.subw => aluSum | m | w,
+      MicroOpAluFunct.and => aluAnd,
+      MicroOpAluFunct.or => aluOr,
+      MicroOpAluFunct.xor => aluXor,
+      MicroOpAluFunct.sll => aluShift | m,
+      MicroOpAluFunct.srl => aluShift,
+      MicroOpAluFunct.sra => aluShift | a,
+      MicroOpAluFunct.sllw => aluShift | m | w,
+      MicroOpAluFunct.srlw => aluShift | w,
+      MicroOpAluFunct.sraw => aluShift | a | w,
+      MicroOpAluFunct.slt => aluSlt,
+      MicroOpAluFunct.sltu => aluSltu,
+      _ => aluOther,
+    };
+  }
+
   MicrocodeRom(
     this.isa, {
     List<MicroOpEncoding> encodings = const [],
     this.slotRows,
+    this.endInRow = false,
+    this.stepBits = false,
+    this.aluBits = false,
   }) : operations = isa.allOperations,
        map = _buildDecodeMap(isa.allOperations, slotRows) {
     if (encodings.isNotEmpty) mopEncodings = encodings;
+    if (stepBits && !endInRow) {
+      throw ArgumentError('stepBits needs endInRow.');
+    }
+    if (aluBits && !stepBits) {
+      throw ArgumentError('aluBits needs stepBits.');
+    }
     final slot = slotRows;
     if (slot == null) return;
     // The sequencer stops one step after the last row and reads two rows
@@ -211,9 +359,38 @@ class MicrocodeRom {
   int get opIndexWidth =>
       decodeLookup.keys.fold(0, (a, b) => a > b ? a : b).bitLength;
 
-  int mopWidth(RiscVMxlen mxlen) => operations
+  int mopWidth(RiscVMxlen mxlen) =>
+      endBit(mxlen) +
+      (endInRow ? 1 : 0) +
+      (stepBits ? stepBitCount : 0) +
+      (aluBits ? aluBitCount : 0);
+
+  /// The first of the ALU bits of a row. See [aluBits].
+  int aluBit(RiscVMxlen mxlen) => stepBit(mxlen) + stepBitCount;
+
+  /// The first of the step bits of a row. See [stepBits].
+  int stepBit(RiscVMxlen mxlen) => endBit(mxlen) + 1;
+
+  /// The bit of a row above the fields of each micro-op.
+  int endBit(RiscVMxlen mxlen) => operations
       .map((op) => _maxMopWidth(op, mxlen))
       .fold(0, (a, b) => a > b ? a : b);
+
+  /// The length in bytes of [op] when [endInRow] drops its last step, or
+  /// null when the ROM holds each step of [op].
+  int? impliedLength(RiscVOperation op) {
+    if (!endInRow || op.microcode.isEmpty) return null;
+    final last = op.microcode.last;
+    if (last is! RiscVUpdatePc ||
+        last.source != RiscVMicroOpField.pc ||
+        last.offsetField != null ||
+        last.offsetSource != null ||
+        last.absolute ||
+        last.align) {
+      return null;
+    }
+    return last.offset;
+  }
 
   int mopIndexWidth(RiscVMxlen mxlen) => encodedMops(mxlen).length.bitLength;
 
@@ -463,14 +640,176 @@ class MicrocodeRom {
         .fold(0, (a, b) => a > b ? a : b);
   }
 
-  static List<BigInt> _encodeMops(RiscVOperation op, RiscVMxlen mxlen) => [
-    BigInt.from(op.microcode.length),
-    ...op.microcode.map((mop) {
+  List<BigInt> _encodeMops(RiscVOperation op, RiscVMxlen mxlen) {
+    BigInt encode(RiscVMicroOp mop) {
       final enc = _findEncoding(mop);
       if (enc != null) return enc.encodeMop(mop, mxlen);
       return BigInt.from(_mopFunct(mop));
-    }),
-  ];
+    }
+
+    final length = impliedLength(op);
+    if (!endInRow) {
+      return [BigInt.from(op.microcode.length), ...op.microcode.map(encode)];
+    }
+    final ops = op.microcode.sublist(
+      earlyStart ? leadReads(op) : 0,
+      op.microcode.length - (length == null ? 0 : 1),
+    );
+    // The count is below the fields of an UpdatePC row.
+    final offset = _findEncoding(
+      const RiscVUpdatePc(RiscVMicroOpField.pc),
+    )!.struct(mxlen).mapping['offset']!;
+    final rows = [
+      BigInt.from(ops.length) | offset.bigEncode(BigInt.from(length ?? 0)),
+      ...ops.map(encode),
+      // The rows of the dropped steps stay in the ROM as empty rows.
+      for (var i = ops.length; i < op.microcode.length; i++) BigInt.zero,
+    ];
+    if (ops.isNotEmpty) rows[ops.length] |= BigInt.one << endBit(mxlen);
+    if (foldWrite && _foldsWrite(ops)) {
+      rows[ops.length - 1] |= BigInt.one << foldBit;
+    }
+    if (stepBits) {
+      for (final (i, mop) in ops.indexed) {
+        final bits = _stepBitsOf(op, mop, i == ops.length - 1);
+        rows[i + 1] |= BigInt.from(bits) << stepBit(mxlen);
+        if (aluBits && mop is RiscVAlu) {
+          rows[i + 1] |=
+              BigInt.from(aluBitsOf(mop.funct.index)) << aluBit(mxlen);
+        }
+      }
+    }
+    return rows;
+  }
+
+  // The step bits of the row of [mop]. A micro-op that the sequencer can
+  // end only as the last row of an operation is an error in another row.
+  static int _stepBitsOf(RiscVOperation op, RiscVMicroOp mop, bool last) {
+    int bit(int n) => 1 << n;
+    Never bad(String why) =>
+        throw ArgumentError('${op.mnemonic}: step bits do not cover $why.');
+    switch (mop) {
+      case RiscVReadRegister():
+        final code = mop.source.id;
+        final second = code == MicroOpField.rs2 || code == MicroOpSource.rs2
+            ? bit(stepIsRs2)
+            : 0;
+        if (mop.fp) return bit(stepIsRead) | second;
+        if (mop.offset != 0 ||
+            (mop.source != RiscVMicroOpField.rs1 &&
+                mop.source != RiscVMicroOpField.rs2)) {
+          bad('this register read');
+        }
+        return bit(stepIsRead) | second | bit(stepReadInt);
+      case RiscVWriteRegister():
+        return mop.fp ? 0 : bit(stepNow);
+      case RiscVAlu():
+        const mul = {
+          MicroOpAluFunct.mul,
+          MicroOpAluFunct.mulw,
+          MicroOpAluFunct.mulh,
+          MicroOpAluFunct.mulhsu,
+          MicroOpAluFunct.mulhu,
+        };
+        const div = {
+          MicroOpAluFunct.div,
+          MicroOpAluFunct.divu,
+          MicroOpAluFunct.divuw,
+          MicroOpAluFunct.divw,
+          MicroOpAluFunct.rem,
+          MicroOpAluFunct.remu,
+          MicroOpAluFunct.remuw,
+          MicroOpAluFunct.remw,
+        };
+        final funct = mop.funct.index;
+        return bit(
+          mul.contains(funct)
+              ? stepMul
+              : div.contains(funct)
+              ? stepDiv
+              : stepNow,
+        );
+      case RiscVFpuOp():
+        const arith = {
+          MicroOpFpuFunct.fadd,
+          MicroOpFpuFunct.fsub,
+          MicroOpFpuFunct.fmul,
+          MicroOpFpuFunct.fdiv,
+          MicroOpFpuFunct.fmadd,
+          MicroOpFpuFunct.fmsub,
+          MicroOpFpuFunct.fnmsub,
+          MicroOpFpuFunct.fnmadd,
+          MicroOpFpuFunct.fcvtSD,
+          MicroOpFpuFunct.fcvtDS,
+        };
+        const intCvt = {
+          MicroOpFpuFunct.fcvtWS,
+          MicroOpFpuFunct.fcvtWD,
+          MicroOpFpuFunct.fcvtSW,
+          MicroOpFpuFunct.fcvtDW,
+        };
+        final funct = mop.funct.index;
+        return bit(
+          funct == MicroOpFpuFunct.fsqrt
+              ? stepFpSqrt
+              : arith.contains(funct)
+              ? stepFpArith
+              : intCvt.contains(funct)
+              ? stepFpIntCvt
+              : stepFpSettle,
+        );
+      case RiscVWriteCsr():
+        return bit(stepCsrWrite);
+      case RiscVMemLoad():
+        return bit(stepIsLoad);
+      case RiscVReadCsr():
+        return 0;
+      case RiscVUpdatePc() ||
+          RiscVWriteLinkRegister() ||
+          RiscVFenceOp() ||
+          RiscVTlbFenceOp() ||
+          RiscVTlbInvalidateOp() ||
+          RiscVWaitForInterrupt() ||
+          RiscVInterruptHold() ||
+          RiscVCopyField() ||
+          RiscVSetField():
+        return bit(stepNow);
+      case RiscVMemStore() ||
+          RiscVLoadReserved() ||
+          RiscVStoreConditional() ||
+          RiscVAtomicMemory() ||
+          RiscVBranch() ||
+          RiscVTrapOp() ||
+          RiscVReturnOp():
+        if (!last) bad('${mop.runtimeType} before the last row');
+        return 0;
+      default:
+        bad('${mop.runtimeType}');
+    }
+  }
+
+  // The last row writes to integer rd the value that the row before it
+  // makes, with no change.
+  static bool _foldsWrite(List<RiscVMicroOp> ops) {
+    if (ops.length < 2) return false;
+    final write = ops.last;
+    final value = ops[ops.length - 2];
+    if (write is! RiscVWriteRegister ||
+        write.dest != RiscVMicroOpField.rd ||
+        write.valueOffset != 0 ||
+        write.fp ||
+        write.nanBox ||
+        write.nanBoxHalf) {
+      return false;
+    }
+    return switch (value) {
+      RiscVAlu() => write.source == RiscVMicroOpSource.alu,
+      RiscVMemLoad() =>
+        value.dest == RiscVMicroOpField.rd &&
+            write.source == RiscVMicroOpSource.rd,
+      _ => false,
+    };
+  }
 
   static MicroOpEncoding? _findEncoding(RiscVMicroOp mop) {
     final funct = _mopFunct(mop);
@@ -570,6 +909,32 @@ class MicrocodeRom {
       for (final mop in op.microcode)
         if (mop is RiscVAlu) mop.funct.index,
   };
+
+  /// With this, a field of a row can only have a value that the same field
+  /// has in some row of this ROM, and the execute unit has no logic for the
+  /// other values. A patched row has the same limit. It comes with
+  /// [stepBits], which already limit what a row can do.
+  bool get fixedFields => stepBits;
+
+  /// The values that [field] of the [type] micro-op has in the rows of this
+  /// ROM. A field that the encoding of a row does not set is 0. With [where],
+  /// only the rows that it accepts count.
+  Set<int> emittedValues(
+    String type,
+    String field, {
+    bool Function(Map<String, int> row)? where,
+  }) {
+    final values = <int>{};
+    for (final op in map.values) {
+      for (final mop in op.microcode) {
+        final enc = _findEncoding(mop);
+        if (enc == null || enc.name != type) continue;
+        final row = enc.toMap(mop);
+        if (where == null || where(row)) values.add(row[field] ?? 0);
+      }
+    }
+    return values;
+  }
 
   static int _mopFunct(RiscVMicroOp mop) => switch (mop) {
     RiscVWriteCsr() => 1,

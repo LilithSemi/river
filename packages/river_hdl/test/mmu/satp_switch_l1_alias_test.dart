@@ -373,7 +373,11 @@ void main() {
           Register.x26: witnessValue,
         },
         cfg(),
-        initRegisters: loopInit,
+        initRegisters: {
+          ...loopInit,
+          // Enough loop for a timer pulse after setup at every period.
+          Register.x4: 2 * iterations,
+        },
         nextPc: parkPc,
         maxCycles: 400000,
         memory: posted,
