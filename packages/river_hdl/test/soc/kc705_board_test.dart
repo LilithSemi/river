@@ -1,5 +1,6 @@
 import 'package:harbor/harbor.dart';
 import 'package:river_hdl/river_hdl.dart';
+import 'package:river_hdl/src/boards.dart';
 import 'package:rohd/rohd.dart';
 import 'package:test/test.dart';
 
@@ -30,5 +31,19 @@ void main() {
             as HarborFpgaTarget;
     expect(h.clockNPortName, 'clk_n');
     expect(h.speedGrade, '2');
+  });
+
+  test('the kc705 flash board has the N25Q128 pins of the Harbor board', () {
+    final f = FlashBoard.byName['kc705']!;
+    final b = HarborBoard.get('kc705');
+    for (final p in [
+      'spi_cs_n',
+      'spi_io[0]',
+      'spi_io[1]',
+      'spi_io[2]',
+      'spi_io[3]',
+    ]) {
+      expect(f.pins[p], b.pins[p], reason: p);
+    }
   });
 }

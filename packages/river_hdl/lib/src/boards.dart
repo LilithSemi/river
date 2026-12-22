@@ -351,8 +351,21 @@ class FlashBoard {
     'orangecrab': _orangeCrab,
     'orangecrab-r01': _orangeCrab, // identical quad-SPI pinout on both revs
     'arty-s7': _artyS7,
+    'kc705': _kc705,
     'ulx3s': _ulx3s,
   };
+
+  /// KC705 N25Q128 (16MB) quad SPI flash, sites from the Harbor kc705 board.
+  /// The CCLK is driven through STARTUPE2.
+  static const _kc705 = FlashBoard(
+    pins: {
+      'spi_cs_n': 'U19 LVCMOS25',
+      'spi_io[0]': 'P24 LVCMOS25',
+      'spi_io[1]': 'R25 LVCMOS25',
+      'spi_io[2]': 'R20 LVCMOS25',
+      'spi_io[3]': 'R21 LVCMOS25',
+    },
+  );
 
   /// Digilent Arty S7-50 (xc7s50csga324) on-board Spansion S25FL128 (16MB) quad
   /// SPI config flash. The CCLK is driven through STARTUPE2 (USRCCLKO -> CCLK, no
