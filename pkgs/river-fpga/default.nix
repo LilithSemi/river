@@ -60,11 +60,22 @@ lib.extendMkDerivation {
       device = builtins.elemAt targetParts 1; # e.g. xc7s50
       package = builtins.elemAt targetParts 2; # e.g. csga324
       part = "${device}${package}";
+      speedField = lib.findFirst (lib.hasPrefix "speed=") null (lib.drop 3 targetParts);
+      speed = if speedField == null then "1" else lib.removePrefix "speed=" speedField;
+      familyByPrefix = {
+        xc7s = "spartan7";
+        xc7a = "artix7";
+        xc7k = "kintex7";
+        xc7z = "zynq7";
+      };
+      family =
+        familyByPrefix.${builtins.substring 0 4 device}
+          or (throw "river-fpga: no openXC7 chipdb family for device ${device}");
       routerSettingsFile = builtins.toFile "router-settings.json" (builtins.toJSON routerSettings);
 
       # Toolchain pieces are all from one openXC7 revision so the Himbächel
       # chipdb schema and router stay in lockstep.
-      chipdb = "${openxc7.nextpnr-xilinx-chipdb.spartan7}/${part}.bin";
+      chipdb = "${openxc7.nextpnr-xilinx-chipdb.${family}}/${part}.bin";
       # Keep the packer and hard-cell placement fixes used by the validated
       # Delta build. The ODDR fix removes an inactive set/reset net before
       # mapping both logical ports onto the single physical SR input.
@@ -143,12 +154,12 @@ lib.extendMkDerivation {
               fi
               ${lib.optionalString (routerSettings != { }) ''
                 make ${ip.socName}.json
-                nextpnr-himbaechel --device ${part}-1 --chipdb ${chipdb} \
+                nextpnr-himbaechel --device ${part}-${speed} --chipdb ${chipdb} \
                   -o xdc=${ip.socName}.xdc --json ${ip.socName}.json \
                   --placer ${placer} --seed ${toString seed} --threads 8 \
                   $clockFlags --no-route --write placed.json
                 python ${./router-settings.py} placed.json ${routerSettingsFile} route-input.json
-                nextpnr-himbaechel --device ${part}-1 --chipdb ${chipdb} \
+                nextpnr-himbaechel --device ${part}-${speed} --chipdb ${chipdb} \
                   --json route-input.json --no-pack --no-place \
                   --threads 8 --seed ${toString seed} $clockFlags \
                   --write ${ip.socName}_routed.json \
@@ -157,7 +168,7 @@ lib.extendMkDerivation {
               make all \
                 CHIPDB=${chipdb} \
                 XRAY_DB=${xrayDb} \
-                PART=${part}-1 \
+                PART=${part}-${speed} \
                 PLACER=${placer} \
                 SEED=${toString seed} \
                 PNRFLAGS="--chipdb ${chipdb} --report ${ip.socName}_timing.json $clockFlags" \
