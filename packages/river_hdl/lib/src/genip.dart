@@ -1700,6 +1700,9 @@ class RiverGenIpConfig {
       HarborFpgaVendor.ecp5 => 'ecp5',
       HarborFpgaVendor.vivado => 'spartan7',
       HarborFpgaVendor.openXc7 => 'spartan7',
+      HarborFpgaVendor.cyclone4 => throw UnsupportedError(
+        'Unknown FPGA vendor: cyclone4',
+      ),
     };
     final xilinx = vendor == 'spartan7';
     return FpgaTarget(
