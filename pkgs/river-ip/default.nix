@@ -65,21 +65,42 @@ lib.extendMkDerivation {
       "tilelink"
     ]) "river-ip: interconnect must be one of [wishbone, axi, tilelink], got ${interconnect}";
     assert lib.assertMsg (!(clocks ? sys)) "river-ip: set the system clock with clockFreq";
+    assert lib.assertMsg (
+      clocks == { } || clocks ? bus
+    ) "river-ip: clocks needs a bus entry, it replaces clockFreq";
 
     let
-      cliArgs = lib.cli.toCommandLineShellGNU { } {
-        name = socName;
-        inherit interconnect;
-        clock-freq = clockFreq;
-        osc-freq = oscFreq;
-      };
+      cliArgs = lib.cli.toCommandLineShellGNU { } (
+        {
+          name = socName;
+          inherit interconnect;
+          osc-freq = oscFreq;
+        }
+        // lib.optionalAttrs (clocks == { }) { clock-freq = clockFreq; }
+      );
 
       coreFlags = lib.concatMapStringsSep " " (c: "--core ${c}") cores;
-      clockFlags = lib.concatStringsSep " " (
-        lib.mapAttrsToList (
-          domain: frequency: "--clock " + lib.escapeShellArg "${domain}=${toString frequency}"
-        ) clocks
-      );
+      clockFlag =
+        n:
+        let
+          c = clocks.${n};
+          parts =
+            if builtins.isAttrs c then
+              (
+                if c ? freq then
+                  [ "freq=${toString c.freq}" ]
+                else
+                  [ "from=${c.from}" ]
+                  ++ lib.optional (c ? mul) "mul=${toString c.mul}"
+                  ++ lib.optional (c ? div) "div=${toString c.div}"
+              )
+              ++ lib.optional (c.gate or false) "gate"
+              ++ lib.optional (c.alwaysOn or false) "always-on"
+            else
+              [ "freq=${toString c}" ];
+        in
+        "--clock " + lib.escapeShellArg "${n}:${lib.concatStringsSep "," parts}";
+      clockFlags = lib.concatMapStringsSep " " clockFlag (builtins.attrNames clocks);
       # Memory regions are devices in the unified genip interface. Reorder the
       # declarative addr:size:type[:board][:params] form to the genip device
       # form type:addr:size[:board][:params] and pass each via --device.

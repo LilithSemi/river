@@ -17,10 +17,14 @@ class RiverDmaSnoopStage extends BridgeModule {
   /// Adds one stage for each entry of [ports], which gives the bus interface
   /// of a DMA master by name. More than one stage needs a merge, and the
   /// merge has rules for the line size and the beat rate of its sources.
+  ///
+  /// [writeWindow] is the memory that the masters normally write. With it an
+  /// AXI4 stage compares only the address bits that differ in that memory.
   RiverDmaSnoopStage({
     required Map<String, PairInterface> ports,
     required this.lineSize,
     required int addressWidth,
+    List<BusAddressRange>? writeWindow,
     super.name = 'dma_snoop',
   }) : super('RiverDmaSnoopStage') {
     if (ports.isEmpty) throw ArgumentError('no DMA master to snoop');
@@ -47,6 +51,7 @@ class RiverDmaSnoopStage extends BridgeModule {
           master: side(b.clone(), '_up', PairRole.consumer),
           slave: side(b.clone(), '_down', PairRole.provider),
           lineSize: lineSize,
+          writeWindow: writeWindow,
           name: tapName,
         ),
         final WishboneInterface b => HarborDmaSnoop.wishbone(
@@ -99,4 +104,9 @@ class RiverDmaSnoopStage extends BridgeModule {
       output('inval_hold') <= merge.invalHold;
     }
   }
+}
+
+extension RiverNonEmptyList<T> on List<T> {
+  /// This list, or null when it has no element.
+  List<T>? get nonEmptyOrNull => isEmpty ? null : this;
 }

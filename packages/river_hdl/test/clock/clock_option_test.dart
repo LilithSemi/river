@@ -34,59 +34,6 @@ void main() {
     await Simulator.reset();
   });
 
-  group('--clock', () {
-    test('gives sys and the other clocks', () {
-      final c = RiverGenIpConfig.parseClocks([
-        'sys=50000000',
-        'periph=25000000',
-        'slow_2=1000000',
-      ]);
-      expect(c.sys, 50000000);
-      expect(c.clocks, {'periph': 25000000, 'slow_2': 1000000});
-    });
-
-    test('has no sys when the list does not set it', () {
-      final c = RiverGenIpConfig.parseClocks(['periph=25000000']);
-      expect(c.sys, isNull);
-      expect(c.clocks, {'periph': 25000000});
-    });
-
-    test('rejects a bad form, a bad rate and a bad name', () {
-      for (final spec in [
-        'periph',
-        'periph=',
-        'periph=fast',
-        'periph=0',
-        'periph=-5',
-        '=25000000',
-        'Periph=25000000',
-        '2x=25000000',
-        'mem=25000000',
-        'usb=48000000',
-        'core=60000000',
-        'bus=60000000',
-      ]) {
-        expect(
-          () => RiverGenIpConfig.parseClocks([spec]),
-          throwsFormatException,
-          reason: spec,
-        );
-      }
-    });
-
-    test('rejects a clock that is defined twice', () {
-      expect(
-        () =>
-            RiverGenIpConfig.parseClocks(['periph=1000000', 'periph=2000000']),
-        throwsFormatException,
-      );
-      expect(
-        () => RiverGenIpConfig.parseClocks(['sys=1000000', 'sys=2000000']),
-        throwsFormatException,
-      );
-    });
-  });
-
   group('clock= device param', () {
     test('parses in the params part', () {
       final d = Device.parse('uart:0x10000000:ns16550a:clock=periph');

@@ -1,5 +1,6 @@
 library;
 
+export 'src/clock_plan.dart';
 export 'src/compat.dart';
 export 'src/data_port.dart';
 export 'src/core/csr.dart';

@@ -1,7 +1,7 @@
 import 'dart:io' show Platform, Directory, File;
 
 import 'package:args/args.dart';
-import 'package:harbor/harbor.dart' show HarborBoard;
+import 'package:harbor/harbor.dart' show HarborBoard, HarborFabricPipeline;
 import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
 import 'package:river_hdl/river_hdl.dart';
@@ -17,9 +17,10 @@ Future<void> main(List<String> arguments) async {
     ..addMultiOption(
       'core',
       abbr: 'c',
-      help: 'Core model',
+      help:
+          'Core model, optionally with its clock: rc1-f or rc1-f@core1. A '
+          'core with no clock uses "core", or "bus" when there is no "core".',
       defaultsTo: ['rc1-mi'],
-      allowed: ['rc1-n', 'rc1-mi', 'rc1-s', 'rc1-ma', 'rc1-f'],
     )
     ..addOption(
       'interconnect',
@@ -30,17 +31,22 @@ Future<void> main(List<String> arguments) async {
     )
     ..addOption(
       'clock-freq',
-      help: 'System clock frequency (Hz)',
+      help:
+          'One frequency (Hz) for the core, the bus and the devices. The '
+          'short form of --clock bus:freq=HZ.',
       defaultsTo: '48000000',
     )
     ..addMultiOption(
       'clock',
       splitCommas: false,
       help:
-          'A named clock, as name=hz. "sys" clocks the core and replaces '
-          '--clock-freq. "fabric" optionally clocks the AXI fabric separately. '
-          'A device uses another clock with clock=<name>, for example '
-          '--clock periph=25000000 and -d uart:0x10000000:ns16550a,clock=periph.',
+          'A clock domain: name:freq=HZ, or name:from=CLOCK[,mul=N][,div=N] '
+          'for a clock related to another. Both take gate, always-on and '
+          'scale=1/2/4. "bus" is required. Cores use "core" and devices use '
+          '"periph" when these exist, else "bus". A device picks another with '
+          'clock=<name>, for example --clock periph:freq=25000000 and '
+          '-d uart:0x10000000:ns16550a,clock=periph. A memory takes its rate '
+          'from its clock=<name>.',
     )
     ..addOption(
       'osc-freq',
@@ -128,6 +134,19 @@ Future<void> main(List<String> arguments) async {
       ],
     )
     ..addOption(
+      'fabric-pipeline',
+      allowed: [for (final p in HarborFabricPipeline.values) p.name],
+      help:
+          'Register stages of an AXI4 fabric. The default comes from the '
+          'target.',
+    )
+    ..addOption(
+      'address-width',
+      help:
+          'Bits of a bus address. The default is the smallest width that '
+          'holds each device, and 32 or more',
+    )
+    ..addOption(
       'output',
       abbr: 'o',
       help: 'Output directory',
@@ -162,24 +181,63 @@ Future<void> main(List<String> arguments) async {
     );
   }
 
-  final clocks = RiverGenIpConfig.parseClocks(args.multiOption('clock'));
-  if (clocks.sys != null && args.wasParsed('clock-freq')) {
-    throw const FormatException(
-      'Give the system clock with --clock sys=<Hz> or with --clock-freq, '
-      'not with the two',
+  final clockSpecs = args.multiOption('clock').map(RiverClockSpec.parse);
+  if (clockSpecs.isNotEmpty && args.wasParsed('clock-freq')) {
+    throw const FormatException('Give --clock or --clock-freq, not both');
+  }
+  final plan = RiverClockPlan(
+    clockSpecs.isNotEmpty
+        ? clockSpecs
+        : [
+            RiverClockSpec(
+              name: 'bus',
+              freq: int.parse(args.option('clock-freq')!),
+            ),
+          ],
+  );
+
+  final cores = <String>[];
+  final coreClocks = <String>{};
+  for (final spec in args.multiOption('core')) {
+    final at = spec.indexOf('@');
+    final model = at < 0 ? spec : spec.substring(0, at);
+    if (!_coreModels.contains(model)) {
+      throw FormatException(
+        'Core "$model" is not one of ${_coreModels.join(', ')}',
+      );
+    }
+    cores.add(model);
+    coreClocks.add(
+      at < 0
+          ? (plan.specs.containsKey('core') ? 'core' : 'bus')
+          : spec.substring(at + 1),
     );
+  }
+  if (coreClocks.length > 1) {
+    throw FormatException(
+      'The cores use more than one clock (${coreClocks.join(', ')}), but '
+      'genip builds one core clock',
+    );
+  }
+  final clocks = plan.lower(
+    coreClock: coreClocks.single,
+    devices: args.multiOption('device').map(Device.parse).toList(),
+  );
+  for (final note in clocks.notes) {
+    print('note: $note');
   }
 
   final config = RiverGenIpConfig(
     name: args.option('name')!,
-    cores: args.multiOption('core'),
+    cores: cores,
     interconnect: args.option('interconnect')!,
-    clockFrequency: clocks.sys ?? int.parse(args.option('clock-freq')!),
+    clockFrequency: clocks.coreHz,
     clocks: clocks.clocks,
+    gatedClocks: clocks.gated,
     oscFrequencyOverride: args.option('osc-freq') == null
         ? null
         : int.parse(args.option('osc-freq')!),
-    devices: args.multiOption('device').map(Device.parse).toList(),
+    devices: clocks.devices,
     target: args.option('target') != null
         ? Target.parse(args.option('target')!)
         : null,
@@ -189,6 +247,12 @@ Future<void> main(List<String> arguments) async {
     pdkRoot: args.option('pdk-root'),
     bootProgram: args.option('boot-program'),
     ddrSingleWord: args.flag('ddr-single-word'),
+    fabricPipeline: args.option('fabric-pipeline') == null
+        ? null
+        : HarborFabricPipeline.values.byName(args.option('fabric-pipeline')!),
+    addressWidthOverride: args.option('address-width') == null
+        ? null
+        : int.parse(args.option('address-width')!),
   );
 
   print('Generating SoC: ${config.name}');
@@ -242,3 +306,5 @@ Future<void> main(List<String> arguments) async {
 
   print('Done: ${args.option('output')}');
 }
+
+const _coreModels = ['rc1-n', 'rc1-mi', 'rc1-s', 'rc1-ma', 'rc1-f'];

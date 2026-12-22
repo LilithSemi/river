@@ -8,6 +8,7 @@ import 'package:river_maskrom/river_maskrom.dart';
 import 'package:rohd_bridge/rohd_bridge.dart';
 
 import 'boards.dart';
+import 'clock_gate.dart';
 import 'core.dart';
 import 'core/debug_subsystem.dart';
 import 'dma_snoop_stage.dart';
@@ -166,6 +167,30 @@ class DeviceParams {
     this.readOnly,
     this.clock,
   });
+
+  /// A copy with a new [clock] and [clockFreq]. Null clears each.
+  DeviceParams withClock({String? clock, int? clockFreq}) => DeviceParams(
+    runtimeTrain: runtimeTrain,
+    ctrlGear: ctrlGear,
+    outstanding: outstanding,
+    clockFreq: clockFreq,
+    oscFreq: oscFreq,
+    mode: mode,
+    path: path,
+    program: program,
+    iface: iface,
+    sdcard: sdcard,
+    triggers: triggers,
+    userProbe: userProbe,
+    dma: dma,
+    dmaShared: dmaShared,
+    sampleFall: sampleFall,
+    cdInverted: cdInverted,
+    pins: pins,
+    ctrl: ctrl,
+    readOnly: readOnly,
+    clock: clock,
+  );
 
   /// Accepted param keys (case-insensitive), for error messages. An unknown
   /// key throws, including every key the old (now-deleted) DDR stack read:
@@ -1093,6 +1118,9 @@ class RiverGenIpConfig {
   /// one with `clock=<name>`. `fabric` optionally sets the AXI fabric clock.
   final Map<String, int> clocks;
 
+  /// The [clocks] that go through a clock gate. `core` and `bus` always do.
+  final Set<String> gatedClocks;
+
   /// The oscillator frequency as given on the command line. Null means "not
   /// set", so [oscFrequency] takes the board's own figure.
   final int? oscFrequencyOverride;
@@ -1136,12 +1164,19 @@ class RiverGenIpConfig {
   /// (isolates a broken read path from BL8-line DM-mask clobber).
   final bool ddrSingleWord;
 
+  /// Bits of a bus address. Null takes [busAddressWidth] from the devices.
+  final int? addressWidthOverride;
+
+  /// Register stages of an AXI4 fabric. Null takes the target default.
+  final HarborFabricPipeline? fabricPipeline;
+
   const RiverGenIpConfig({
     required this.name,
     required this.cores,
     this.interconnect = 'wishbone',
     this.clockFrequency = 48000000,
     this.clocks = const {},
+    this.gatedClocks = const {},
     this.bootImage,
     this.oscFrequencyOverride,
     this.devices = const [],
@@ -1153,6 +1188,8 @@ class RiverGenIpConfig {
     this.bootProgram,
     this.enableMmu = true,
     this.ddrSingleWord = false,
+    this.addressWidthOverride,
+    this.fabricPipeline,
   });
 
   /// A program image for the boot ROM, in place of a built-in boot program.
@@ -1168,39 +1205,7 @@ class RiverGenIpConfig {
   static const _reservedClocks = {'mem', 'usb', 'core', 'bus'};
 
   /// Device types that accept `clock=<name>`.
-  static const _clockedTypes = {'uart', 'sdio', 'clint'};
-
-  /// Parses `--clock name=hz` values. Returns the frequency of `sys`, or null
-  /// when the list does not set it, and the other clocks.
-  static ({int? sys, Map<String, int> clocks}) parseClocks(
-    Iterable<String> specs,
-  ) {
-    int? sys;
-    final clocks = <String, int>{};
-    for (final spec in specs) {
-      final eq = spec.indexOf('=');
-      final name = eq < 0 ? '' : spec.substring(0, eq).trim();
-      final hz = eq < 0 ? null : int.tryParse(spec.substring(eq + 1).trim());
-      if (!clockNameRe.hasMatch(name) || hz == null || hz <= 0) {
-        throw FormatException('Clock format: name=hz, got: $spec');
-      }
-      if (_reservedClocks.contains(name)) {
-        throw FormatException(
-          'Clock name "$name" is reserved '
-          '(reserved: ${_reservedClocks.join(', ')})',
-        );
-      }
-      if (name == 'sys' ? sys != null : clocks.containsKey(name)) {
-        throw FormatException('Clock "$name" is defined twice');
-      }
-      if (name == 'sys') {
-        sys = hz;
-      } else {
-        clocks[name] = hz;
-      }
-    }
-    return (sys: sys, clocks: clocks);
-  }
+  static const clockedTypes = {'uart', 'sdio', 'clint'};
 
   /// The clock domain of a device with [params], or null for `sys`.
   String? clockDomainOf(DeviceParams? params) {
@@ -1239,10 +1244,10 @@ class RiverGenIpConfig {
     for (final d in devices) {
       final name = d.params?.clock;
       if (name == null) continue;
-      if (!_clockedTypes.contains(d.type)) {
+      if (!clockedTypes.contains(d.type)) {
         throw ArgumentError(
           'Device "${d.name}": type "${d.type}" does not take clock=. '
-          'Types that take it: ${_clockedTypes.join(', ')}.',
+          'Types that take it: ${clockedTypes.join(', ')}.',
         );
       }
       if (name != 'sys' && !clocks.containsKey(name)) {
@@ -1609,21 +1614,29 @@ class RiverGenIpConfig {
     );
   }
 
+  /// The smallest bus address width that holds each device, and 32 or more.
+  /// A core gives an access fault for a physical address above it.
   int get busAddressWidth {
     var top = BigInt.from(bootRomBase + 0x10000);
-    for (final device in devices) {
-      if (device.address == null || device.type == 'flash-firmware') continue;
-      final end =
-          BigInt.from(device.address!) + BigInt.from(device.effectiveSize);
+    for (final d in devices) {
+      // The address of a flash-firmware device is an offset in the flash.
+      if (d.address == null || d.type == 'flash-firmware') continue;
+      final end = BigInt.from(d.address!) + BigInt.from(d.effectiveSize);
       if (end > top) top = end;
     }
     final needed = (top - BigInt.one).bitLength;
-    if (needed > mxlen.size) {
-      throw ArgumentError('device map exceeds the core address width');
+    final width = addressWidthOverride ?? (needed < 32 ? 32 : needed);
+    if (width < needed || width > mxlen.size) {
+      throw ArgumentError(
+        'A bus address of $width bits does not fit: the devices need '
+        '$needed and the core has ${mxlen.size}',
+      );
     }
-    return needed < 32 ? 32 : needed;
+    return width;
   }
 
+  /// [fullAddress] gives the address the width of the core. Two-stage
+  /// translation needs it.
   WishboneConfig buildBusConfig({bool fullAddress = false}) => WishboneConfig(
     addressWidth: fullAddress ? mxlen.size : busAddressWidth,
     dataWidth: mxlen.size,
@@ -1989,10 +2002,11 @@ class RiverGenIpConfig {
             rate: HarborFixedClockRate(sdramClockFrequency!),
             sourceFrequency: oscFrequency,
           ),
-        // One domain for each named clock that a device uses.
+        // One domain for each named clock that a device uses. A gated clock
+        // is made as `<name>_src`, and its gate drives `<name>` below.
         for (final name in usedClocks)
           HarborClockConfig(
-            name: name,
+            name: gatedClocks.contains(name) ? '${name}_src' : name,
             rate: HarborFixedClockRate(clocks[name]!),
             sourceFrequency: oscFrequency,
           ),
@@ -2033,6 +2047,25 @@ class RiverGenIpConfig {
       );
     }
 
+    // The enable of a gate stays high until a power controller drives it.
+    for (final name in usedClocks.where(gatedClocks.contains)) {
+      final source = soc.clockDomain('${name}_src')!;
+      final gate = soc.addSubModule(
+        RiverClockGate(
+          target: target ?? const HarborSimTarget(),
+          name: '${name}_gate',
+          frequencyHz: clocks[name],
+        ),
+      );
+      gate.port('clk').getsLogic(source.bufferInput ?? source.clk);
+      gate.port('enable').getsLogic(Const(1));
+      soc.addClockDomainFromNet(
+        HarborClockConfig.fixed(name: name, frequency: clocks[name]!),
+        gate.gatedClock,
+        locked: source.locked ?? Const(1),
+      );
+    }
+
     // The CLINT (if present) drives each hart's machine timer/software interrupt
     // lines. The core is built before the peripherals, so make a net per hart
     // now, feed it to the core, and connect the CLINT output to it after the
@@ -2066,6 +2099,15 @@ class RiverGenIpConfig {
         : null;
     final invalHoldNet = hasDmaMaster ? Logic(name: 'dma_inval_hold') : null;
     final snoopCores = <RiverCore>[];
+    // The snoop nets and the debug halt and resume lines have no crossing
+    // between the bus clock and the core clock yet.
+    if (clocks.containsKey('fabric') && (hasDmaMaster || enableDebug)) {
+      throw ArgumentError(
+        'The core and the bus have different clocks, but the DMA snoop and '
+        'the debug module do not cross clocks yet. Give the core and the bus '
+        'one source, or remove the DMA devices and debug-jtag.',
+      );
+    }
 
     RiverCore? debugCore;
     var hartIndex = 0;
@@ -2706,6 +2748,11 @@ class RiverGenIpConfig {
         },
         lineSize: snoopCore.config.l1cache!.d!.lineSize,
         addressWidth: busConfig.addressWidth,
+        writeWindow: [
+          for (final m in memories)
+            if (m.type == 'dram' || m.type == 'sdram')
+              BusAddressRange(m.address, m.size),
+        ].nonEmptyOrNull,
       );
       invalValidNet! <= snoopStage.output('inval_valid');
       invalAddrNet! <= snoopStage.output('inval_addr');
@@ -2890,7 +2937,7 @@ class RiverGenIpConfig {
             !(dev.params?.dmaShared ?? false),
       );
       if (!hasDmaChannel) {
-        soc.buildFabric(pipeline: true);
+        soc.buildFabric(pipeline: true, axi4Pipeline: fabricPipeline);
         return;
       }
       // The DMA channel reaches main memory only. DRAM is main memory on every
@@ -2918,6 +2965,7 @@ class RiverGenIpConfig {
       }
       soc.buildFabric(
         pipeline: true,
+        axi4Pipeline: fabricPipeline,
         channelSlaves: {
           'primary': {for (final p in soc.peripherals) p.name},
           'dma': dmaSlaves,
@@ -3196,6 +3244,7 @@ class RiverGenIpConfig {
         return HarborClint(
           fabricKind: fabricKind,
           baseAddress: dev.address,
+          hartCount: cores.length,
           busAddressWidth: busConfig.addressWidth,
           busDataWidth: busConfig.dataWidth,
           crossFabricClock: offFabric,
@@ -3256,6 +3305,7 @@ class RiverGenIpConfig {
         // to use SDIO). DAT0..3 + CMD + CLK + CD map to the full PmodSD pinout.
         return HarborSdioController(
           baseAddress: dev.address,
+          target: target,
           config: HarborSdioConfig(
             maxBusWidth: HarborSdioBusWidth.four,
             // Reset default for the read-data sample edge. A real board with a
