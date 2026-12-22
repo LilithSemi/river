@@ -36,6 +36,19 @@ void main() {
       expect((target as FpgaTarget).xilinxLut6Cost, 5);
     });
 
+    test('parses a Spartan-7 speed grade and rejects others', () {
+      final target =
+          Target.parse('spartan7:xc7k325t:ffg900:speed=2') as FpgaTarget;
+      expect(target.speedGrade, '2');
+      expect(target.xilinxLut6Cost, isNull);
+      for (final spec in [
+        'spartan7:xc7k325t:ffg900:speed=4',
+        'spartan7:xc7k325t:ffg900:speed=x',
+      ]) {
+        expect(() => Target.parse(spec), throwsA(isA<FormatException>()));
+      }
+    });
+
     test('keeps the three-component Spartan-7 default', () {
       final target = Target.parse('spartan7:xc7s50:csga324') as FpgaTarget;
       expect(target.xilinxLut6Cost, isNull);

@@ -778,7 +778,7 @@ sealed class Target {
           throw FormatException(
             'FPGA target format: vendor:device:package'
             '${isSpartan7
-                ? '[:lut6cost=N]'
+                ? '[:lut6cost=N|:speed=N]'
                 : isEcp5
                 ? '[:speed=N]'
                 : ''}, got: $spec',
@@ -793,6 +793,13 @@ sealed class Target {
             speedGrade = option.substring('speed='.length);
             if (!const ['6', '7', '8'].contains(speedGrade)) {
               throw FormatException('ECP5 speed must be 6, 7, or 8: $option');
+            }
+          } else if (isSpartan7 && option.startsWith('speed=')) {
+            speedGrade = option.substring('speed='.length);
+            if (!const ['1', '2', '3'].contains(speedGrade)) {
+              throw FormatException(
+                'Spartan-7 speed must be 1, 2, or 3: $option',
+              );
             }
           } else if (isSpartan7 && option.startsWith(prefix)) {
             lut6Cost = int.tryParse(option.substring(prefix.length));
@@ -1635,8 +1642,24 @@ class RiverGenIpConfig {
   /// `--target`). The synthesised target routes through the same [FpgaTarget]
   /// path as `--target`, so the generated RTL is identical.
   Target? get effectiveTarget {
-    if (target != null) return target;
+    final explicit = target;
     final b = board;
+    if (explicit != null) {
+      if (explicit is FpgaTarget &&
+          explicit.vendor == 'spartan7' &&
+          b != null &&
+          b.device == explicit.device) {
+        return FpgaTarget(
+          vendor: explicit.vendor,
+          device: explicit.device,
+          package: explicit.package,
+          xilinxLut6Cost: explicit.xilinxLut6Cost,
+          speedGrade: explicit.speedGrade ?? b.speedGrade,
+          clockNPortName: b.clockNPortName,
+        );
+      }
+      return explicit;
+    }
     if (b == null) return null;
     final vendor = switch (b.vendor) {
       HarborFpgaVendor.ice40 => 'ice40',

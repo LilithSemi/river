@@ -33,6 +33,52 @@ void main() {
     expect(h.speedGrade, '2');
   });
 
+  RiverGenIpConfig withTarget(String target, String board) => RiverGenIpConfig(
+    name: 'x',
+    cores: const ['rc1-f'],
+    interconnect: 'axi',
+    clockFrequency: 75000000,
+    target: Target.parse(target),
+    boardName: board,
+    devices: [Device.parse('sram:0x08000000:64K')],
+  );
+
+  test('an explicit kc705 target takes the board clock and keeps its speed', () {
+    final t =
+        withTarget('spartan7:xc7k325t:ffg900:speed=2', 'kc705').effectiveTarget!
+            as FpgaTarget;
+    expect(t.clockNPortName, 'clk_n');
+    expect(t.speedGrade, '2');
+    final h =
+        t.toHarborTarget(topCell: 'x', frequency: 75000000) as HarborFpgaTarget;
+    expect(h.clockNPortName, 'clk_n');
+    expect(h.speedGrade, '2');
+  });
+
+  test('an explicit target without a speed takes the board speed grade', () {
+    final t =
+        withTarget('spartan7:xc7k325t:ffg900', 'kc705').effectiveTarget!
+            as FpgaTarget;
+    expect(t.speedGrade, '2');
+  });
+
+  test('an arty board target has no differential clock', () {
+    final t =
+        withTarget(
+              'spartan7:xc7s50:csga324:lut6cost=5',
+              'arty-s7-50',
+            ).effectiveTarget!
+            as FpgaTarget;
+    expect(t.clockNPortName, isNull);
+    expect(t.speedGrade, '1');
+    expect(t.xilinxLut6Cost, 5);
+  });
+
+  test('a target of another device than the board stays unchanged', () {
+    final cfg = withTarget('spartan7:xc7k325t:ffg900:speed=3', 'arty-s7-50');
+    expect(identical(cfg.effectiveTarget, cfg.target), isTrue);
+  });
+
   test('the kc705 flash board has the N25Q128 pins of the Harbor board', () {
     final f = FlashBoard.byName['kc705']!;
     final b = HarborBoard.get('kc705');
