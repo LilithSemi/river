@@ -351,6 +351,7 @@
             {
               default = pkgs.river-hdl;
               hdl = pkgs.river-hdl;
+              riverctl = pkgs.callPackage ./pkgs/riverctl { };
               emulator = buildDartApplication {
                 pname = "river-emulator";
                 inherit pubspecLock gitHashes;

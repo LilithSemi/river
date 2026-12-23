@@ -23,7 +23,23 @@ pub fn build(b: *std.Build) void {
     const link_tests = b.addTest(.{ .root_module = link });
     const run_link_tests = b.addRunArtifact(link_tests);
 
+    const exe_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "rcp_proto", .module = proto },
+            .{ .name = "rcp_link", .module = link },
+        },
+    });
+    const exe = b.addExecutable(.{ .name = "riverctl", .root_module = exe_module });
+    b.installArtifact(exe);
+
+    const cli_tests = b.addTest(.{ .root_module = exe_module });
+    const run_cli_tests = b.addRunArtifact(cli_tests);
+
     const test_step = b.step("test", "Run the unit tests");
+    test_step.dependOn(&run_cli_tests.step);
     test_step.dependOn(&run_proto_tests.step);
     test_step.dependOn(&run_link_tests.step);
 
