@@ -13,8 +13,19 @@ pub fn build(b: *std.Build) void {
     const proto_tests = b.addTest(.{ .root_module = proto });
     const run_proto_tests = b.addRunArtifact(proto_tests);
 
+    // The JTAG link uses Linux usbdevfs, so it builds for the host only.
+    const link = b.addModule("rcp_link", .{
+        .root_source_file = b.path("src/link.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const link_tests = b.addTest(.{ .root_module = link });
+    const run_link_tests = b.addRunArtifact(link_tests);
+
     const test_step = b.step("test", "Run the unit tests");
     test_step.dependOn(&run_proto_tests.step);
+    test_step.dependOn(&run_link_tests.step);
 
     const riscv_target = b.resolveTargetQuery(.{
         .cpu_arch = .riscv64,
