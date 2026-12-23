@@ -9,11 +9,15 @@ import 'package:rohd_bridge/rohd_bridge.dart';
 ///
 /// Each DR scan of the chain moves 32 bits each way. The host word has a
 /// byte in bits 8 to 1 when bit 0 is set, and command bits 9 (mode set),
-/// 10 (mode clear) and 11 (reset request). The captured word has a board
-/// byte in bits 8 to 1 when bit 0 is set, the free space of the host FIFO in
-/// bits 18 to 9, the mode bit in bit 19 and [captureMagic] in bits 31 to 20.
-/// A board byte that a capture shows leaves the FIFO at the update of the
-/// same scan.
+/// 10 (mode clear), 11 (core reset request) and 12 (SoC reset request). The
+/// captured word has a board byte in bits 8 to 1 when bit 0 is set, the
+/// free space of the host FIFO in bits 18 to 9, the mode bit in bit 19 and
+/// [captureMagic] in bits 31 to 20. A board byte that a capture shows leaves
+/// the FIFO at the update of the same scan.
+///
+/// A core reset request sets STAGE to 0, because the firmware starts again.
+/// It does not empty the FIFOs, because the device is on the bus side and a
+/// core reset does not reset the bus. A SoC reset empties both FIFOs.
 ///
 /// On a Xilinx target a BSCANE2 on [jtagChain] drives the chain. On other
 /// targets the BSCANE2 signals are `bscan_*` ports.
@@ -59,7 +63,8 @@ class RiverCtrlProto extends BridgeModule
   late final BusSlavePort bus;
 
   Logic get irq => output('interrupt');
-  Logic get resetReq => output('reset_req');
+  Logic get coreResetReq => output('core_reset_req');
+  Logic get socResetReq => output('soc_reset_req');
 
   RiverCtrlProto({
     required this.baseAddress,
@@ -118,7 +123,8 @@ class RiverCtrlProto extends BridgeModule
     createPort('reset', PortDirection.input);
     createPort('por', PortDirection.input);
     addOutput('interrupt');
-    addOutput('reset_req');
+    addOutput('core_reset_req');
+    addOutput('soc_reset_req');
 
     final clk = input('clk');
     final por = input('por');
@@ -304,7 +310,8 @@ class RiverCtrlProto extends BridgeModule
     final modeTck1 = Logic(name: 'mode_tck1');
     final modeSetTog = Logic(name: 'mode_set_tog');
     final modeClearTog = Logic(name: 'mode_clear_tog');
-    final resetTog = Logic(name: 'reset_tog');
+    final coreResetTog = Logic(name: 'core_reset_tog');
+    final socResetTog = Logic(name: 'soc_reset_tog');
 
     final txValid = (~tx.output('rd_empty') & ~tckReset).named('tx_valid');
     final captureWord = [
@@ -332,13 +339,19 @@ class RiverCtrlProto extends BridgeModule
         then: [
           If(sr[9], then: [modeSetTog < ~modeSetTog]),
           If(sr[10], then: [modeClearTog < ~modeClearTog]),
-          If(sr[11], then: [resetTog < ~resetTog]),
+          If(sr[11], then: [coreResetTog < ~coreResetTog]),
+          If(sr[12], then: [socResetTog < ~socResetTog]),
         ],
       ),
     ]);
     // The toggles have no reset. A reset that changed a toggle would look
     // like a command. They start at 0, as the FPGA loads its flops.
-    harborSimPowerUp(tck, [modeSetTog, modeClearTog, resetTog]);
+    harborSimPowerUp(tck, [
+      modeSetTog,
+      modeClearTog,
+      coreResetTog,
+      socResetTog,
+    ]);
     tdo <= sr[0];
 
     // A toggle that changes is one event on clk. The sync flops have no
@@ -354,7 +367,9 @@ class RiverCtrlProto extends BridgeModule
 
     final modeSet = event('mode_set', modeSetTog);
     final modeClear = event('mode_clear', modeClearTog);
-    output('reset_req') <= event('reset_cmd', resetTog);
+    final coreReset = event('core_reset_cmd', coreResetTog);
+    output('core_reset_req') <= coreReset;
+    output('soc_reset_req') <= event('soc_reset_cmd', socResetTog);
 
     // Clk side.
     final rxLevel = mux(
@@ -455,10 +470,12 @@ class RiverCtrlProto extends BridgeModule
             writes(regIrqEn, 1),
             then: [irqEn < bus.selMerge(irqEn, regIrqEn)],
           ),
-          If(
-            writes(regStage, 4),
-            then: [stage < bus.selMerge(stage, regStage)],
-          ),
+          If.block([
+            Iff(coreReset, [stage < 0]),
+            ElseIf(writes(regStage, 4), [
+              stage < bus.selMerge(stage, regStage),
+            ]),
+          ]),
           If(
             writes(regMemSizeLo, 4),
             then: [memSizeLo < bus.selMerge(memSizeLo, regMemSizeLo)],

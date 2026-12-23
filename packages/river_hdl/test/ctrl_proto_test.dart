@@ -240,17 +240,29 @@ void main() {
     },
   );
 
-  test('reset_req gives one pulse of one clk cycle', () async {
-    final h = await _Harness.start();
-    var high = 0;
-    final sub = h.clk.negedge.listen((_) {
-      if (h.dut.resetReq.value.toBool()) high++;
+  for (final (bit, name) in [(11, 'core'), (12, 'soc')]) {
+    test('bit $bit gives one $name reset pulse of one clk cycle, no other '
+        'pulse, and MODE survives', () async {
+      final h = await _Harness.start();
+      await h.scan(1 << 9);
+      await h.settle();
+      await h.write(RiverCtrlProto.regStage, 3);
+      var core = 0;
+      var soc = 0;
+      final sub = h.clk.negedge.listen((_) {
+        if (h.dut.coreResetReq.value.toBool()) core++;
+        if (h.dut.socResetReq.value.toBool()) soc++;
+      });
+      await h.scan(1 << bit);
+      await h.settle();
+      await sub.cancel();
+      expect((core, soc), bit == 11 ? (1, 0) : (0, 1));
+      expect(await h.read(RiverCtrlProto.regMode), 1);
+      // The core reset clears STAGE. The SoC reset clears it through the
+      // bus reset, which this harness does not drive.
+      expect(await h.read(RiverCtrlProto.regStage), bit == 11 ? 0 : 3);
     });
-    await h.scan(1 << 11);
-    await h.settle();
-    await sub.cancel();
-    expect(high, 1);
-  });
+  }
 
   test('the RX interrupt follows the FIFO', () async {
     final h = await _Harness.start();
@@ -322,37 +334,44 @@ void main() {
     expect((await h.scan(0)) & 1, 0);
   });
 
-  // TCK is faster than clk, and each reset_req pulse drives `reset` for 4
-  // clk cycles, as the SoC soft reset does. The TCK offsets 0 to 3 give
+  // TCK is faster than clk, and each reset request pulse drives `reset` for
+  // 4 clk cycles, as the SoC soft reset does. The TCK offsets 0 to 3 give
   // each phase of TCK against clk on the integer time grid. TCK runs free
   // across the reset, so these tests guard the behaviour and do not
   // reproduce the case where TCK stops.
-  for (var offset = 0; offset < 4; offset++) {
-    test('one reset_req scan gives one reset and MODE survives it '
-        '(TCK offset $offset)', () async {
-      final h = await _Harness.start(tckPeriod: 4, tckOffset: offset);
-      var pulses = 0;
-      final sub = h.clk.negedge.listen((_) {
-        if (!h.dut.resetReq.value.toBool()) return;
-        pulses++;
-        h.reset.inject(1);
-        unawaited(h.cycles(4).then((_) => h.reset.inject(0)));
-      });
-      for (final bit in [9, 10, 9]) {
-        await h.scan(1 << bit);
-        await h.settle();
-      }
-      expect(await h.read(RiverCtrlProto.regMode), 1);
-      for (var i = 1; i <= 2; i++) {
-        await h.scan(1 << 11);
-        for (var s = 0; s < 4; s++) {
+  for (final bit in [11, 12]) {
+    for (var offset = 0; offset < 4; offset++) {
+      test('one bit $bit scan gives one reset and MODE survives it '
+          '(TCK offset $offset)', () async {
+        final h = await _Harness.start(tckPeriod: 4, tckOffset: offset);
+        final want = bit == 11 ? h.dut.coreResetReq : h.dut.socResetReq;
+        final other = bit == 11 ? h.dut.socResetReq : h.dut.coreResetReq;
+        var pulses = 0;
+        var others = 0;
+        final sub = h.clk.negedge.listen((_) {
+          if (other.value.toBool()) others++;
+          if (!want.value.toBool()) return;
+          pulses++;
+          h.reset.inject(1);
+          unawaited(h.cycles(4).then((_) => h.reset.inject(0)));
+        });
+        for (final b in [9, 10, 9]) {
+          await h.scan(1 << b);
           await h.settle();
         }
-        expect(pulses, i);
         expect(await h.read(RiverCtrlProto.regMode), 1);
-      }
-      await sub.cancel();
-    });
+        for (var i = 1; i <= 2; i++) {
+          await h.scan(1 << bit);
+          for (var s = 0; s < 4; s++) {
+            await h.settle();
+          }
+          expect(pulses, i);
+          expect(await h.read(RiverCtrlProto.regMode), 1);
+        }
+        expect(others, 0);
+        await sub.cancel();
+      });
+    }
   }
 
   test(
@@ -407,7 +426,8 @@ void main() {
         final h = await _Harness.start();
         var pulses = 0;
         final sub = h.clk.negedge.listen((_) {
-          if (h.dut.resetReq.value.toBool()) pulses++;
+          if (h.dut.coreResetReq.value.toBool()) pulses++;
+          if (h.dut.socResetReq.value.toBool()) pulses++;
         });
         await h.scan(1 << 9);
         await h.settle();
