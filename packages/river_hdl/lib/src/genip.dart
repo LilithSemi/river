@@ -153,6 +153,12 @@ class DeviceParams {
   /// `sys` clock. The name must be a clock of [RiverGenIpConfig.clocks].
   final String? clock;
 
+  // --- ethernet device ---
+
+  /// PHY interface of an `ethernet` device, from `phy=<mode>`. Only `gmii`
+  /// is supported.
+  final String? phy;
+
   const DeviceParams({
     this.runtimeTrain,
     this.ctrlGear,
@@ -176,6 +182,7 @@ class DeviceParams {
     this.ctrl,
     this.readOnly,
     this.clock,
+    this.phy,
   });
 
   /// A copy with a new [clock] and [clockFreq]. Null clears each.
@@ -202,6 +209,7 @@ class DeviceParams {
     ctrl: ctrl,
     readOnly: readOnly,
     clock: clock,
+    phy: phy,
   );
 
   /// Accepted param keys (case-insensitive), for error messages. An unknown
@@ -232,6 +240,7 @@ class DeviceParams {
     'ctrl',
     'ro',
     'clock',
+    'phy',
   ];
 
   static bool _parseBool(String v) {
@@ -276,6 +285,7 @@ class DeviceParams {
     int? ctrl;
     List<String>? readOnly;
     String? clock;
+    String? phy;
     for (final pair in s.split(',')) {
       final eq = pair.indexOf('=');
       if (eq < 0) {
@@ -355,6 +365,8 @@ class DeviceParams {
             throw FormatException('clock must be a clock name, got: $val');
           }
           clock = val;
+        case 'phy':
+          phy = val.toLowerCase();
         default:
           throw FormatException(
             'Unknown device param "$key"; accepted: ${_keys.join(', ')}',
@@ -384,6 +396,7 @@ class DeviceParams {
       ctrl: ctrl,
       readOnly: readOnly,
       clock: clock,
+      phy: phy,
     );
   }
 }
@@ -742,7 +755,8 @@ class Device {
       }
     }
     final dev = Device(
-      name: name ?? type,
+      // The board presets name the first MAC pins `eth0_*`.
+      name: name ?? (type == 'ethernet' ? 'eth0' : type),
       type: type,
       address: address,
       size: size,
@@ -755,6 +769,25 @@ class Device {
   }
 
   static void _validate(Device d, String spec) {
+    final phy = d.params?.phy;
+    if (d.type == 'ethernet') {
+      if (d.address == null) {
+        throw FormatException(
+          'Device "ethernet" needs an address '
+          '(ethernet:addr:phy=gmii), got: $spec',
+        );
+      }
+      if (phy != 'gmii') {
+        throw FormatException(
+          'Device "ethernet" needs phy=gmii, the only PHY interface genip '
+          'supports, got: ${phy == null ? 'no phy' : 'phy=$phy'} in $spec',
+        );
+      }
+    } else if (phy != null) {
+      throw FormatException(
+        'Device "${d.type}" does not take phy=. Only ethernet does, got: $spec',
+      );
+    }
     if (_memBacked.contains(d.type)) {
       if (d.address == null || d.size == null) {
         throw FormatException(
@@ -1269,7 +1302,14 @@ class RiverGenIpConfig {
   static final clockNameRe = RegExp(r'^[a-z][a-z0-9_]*$');
 
   /// Clock names that genip makes itself.
-  static const _reservedClocks = {'mem', 'usb', 'core', 'bus'};
+  static const _reservedClocks = {
+    'mem',
+    'usb',
+    'core',
+    'bus',
+    'eth_tx',
+    'eth_ref',
+  };
 
   /// Device types that accept `clock=<name>`.
   static const clockedTypes = {'uart', 'sdio', 'clint'};
@@ -1361,6 +1401,31 @@ class RiverGenIpConfig {
           compatible: d.compatible,
           params: d.params,
         ),
+  ];
+
+  /// True when the SoC has an `ethernet` device.
+  bool get hasEthernet => _firstDeviceOfType('ethernet') != null;
+
+  /// The GMII TX clock of the ethernet MAC.
+  static const ethTxClockHz = 125000000;
+
+  /// The IDELAYCTRL reference clock of the ethernet MAC.
+  static const ethRefClockHz = 200000000;
+
+  static const _gmiiPins = [
+    'gmii_gtx_clk',
+    'gmii_tx_clk',
+    'gmii_txd',
+    'gmii_tx_en',
+    'gmii_tx_er',
+    'gmii_rx_clk',
+    'gmii_rxd',
+    'gmii_rx_dv',
+    'gmii_rx_er',
+    'gmii_crs',
+    'gmii_col',
+    'mdc',
+    'mdio',
   ];
 
   Device? _firstDeviceOfType(String type) {
@@ -1806,7 +1871,9 @@ class RiverGenIpConfig {
     if (us > 0) {
       final devName = signal.substring(0, us);
       final port = signal.substring(us + 1);
-      if (mmioDevices.any((d) => d.name == devName)) {
+      // genip exposes the ethernet pins itself, so their catalog entries are
+      // only constraints.
+      if (mmioDevices.any((d) => d.name == devName && d.type != 'ethernet')) {
         return PinAssignment(
           externalName: signal,
           deviceName: devName,
@@ -2088,6 +2155,20 @@ class RiverGenIpConfig {
             rate: HarborFixedClockRate(sdramClockFrequency!),
             sourceFrequency: oscFrequency,
           ),
+        // The ethernet TX clock gets its own PLL. The IDELAYCTRL reference is
+        // the buffered oscillator when it is 200 MHz, and a PLL output if not.
+        if (hasEthernet) ...[
+          HarborClockConfig(
+            name: 'eth_tx',
+            rate: const HarborFixedClockRate(ethTxClockHz),
+            sourceFrequency: oscFrequency,
+          ),
+          HarborClockConfig(
+            name: 'eth_ref',
+            rate: const HarborFixedClockRate(ethRefClockHz),
+            sourceFrequency: oscFrequency,
+          ),
+        ],
         // One domain for each named clock that a device uses. A gated clock
         // is made as `<name>_src`, and its gate drives `<name>` below.
         for (final name in usedClocks)
@@ -2177,7 +2258,9 @@ class RiverGenIpConfig {
     // the core needs a snoop. The core is built first, so these nets carry
     // the line invalidates to it from the stage built after the peripherals.
     bool isDmaMaster(DeviceEntry dev) =>
-        dev.type == 'sdio' || (dev.type == 'spi' && (dev.params?.dma ?? false));
+        dev.type == 'sdio' ||
+        dev.type == 'ethernet' ||
+        (dev.type == 'spi' && (dev.params?.dma ?? false));
     final hasDmaMaster = mmioDevices.any(isDmaMaster);
     final invalValidNet = hasDmaMaster ? Logic(name: 'dma_inval_valid') : null;
     final invalAddrNet = hasDmaMaster
@@ -2855,6 +2938,7 @@ class RiverGenIpConfig {
     }
     for (final dev in dmaDevices) {
       final sdio = dev.type == 'sdio';
+      final eth = dev.type == 'ethernet';
       final master = peripheralsByName[dev.name]!;
       soc.addMaster(
         snoopStage ?? master,
@@ -2863,8 +2947,12 @@ class RiverGenIpConfig {
         pipeline: true,
         // The SDIO ADMA is a memory master. Its outstanding depth comes from
         // the controller so the fabric sizes the leg to match.
-        memory: sdio ? true : null,
-        outstanding: sdio ? (dev.params?.outstanding ?? dmaOutstanding) : null,
+        memory: sdio || eth ? true : null,
+        outstanding: sdio
+            ? (dev.params?.outstanding ?? dmaOutstanding)
+            : eth
+            ? dmaOutstanding
+            : null,
         // Put the DMA master on its OWN fabric channel, physically off the
         // primary arbiter. Its wide 64-bit leg was the delta xc7s50 routing
         // hotspot (it smeared the crossbar's arbitration mux through the
@@ -2919,6 +3007,19 @@ class RiverGenIpConfig {
           soc.exposePin(sdio, pad, externalName: '${dev.name}_$pad');
         }
       }
+    }
+
+    // The MAC pins use the names of the board preset: `<name>_gmii_*`,
+    // `<name>_mdc`, `<name>_mdio` and the PHY reset `<name>_rst_n`.
+    for (final dev in mmioDevices) {
+      if (dev.type != 'ethernet') continue;
+      final mac = peripheralsByName[dev.name]!;
+      mac.input('clk125').srcConnection! <= soc.clockDomain('eth_tx')!.clk;
+      mac.input('clk200').srcConnection! <= soc.clockDomain('eth_ref')!.clk;
+      for (final pin in _gmiiPins) {
+        soc.exposePin(mac, pin, externalName: '${dev.name}_$pin');
+      }
+      soc.exposePin(mac, 'phy_rst_n', externalName: '${dev.name}_rst_n');
     }
 
     // Under Verilator the UART has no board pin, so its serial lines are not
@@ -3009,8 +3110,9 @@ class RiverGenIpConfig {
 
       final hasDmaChannel = mmioDevices.any(
         (dev) =>
-            (dev.type == 'spi' || dev.type == 'sdio') &&
-            (dev.params?.dma ?? false) &&
+            (dev.type == 'ethernet' ||
+                ((dev.type == 'spi' || dev.type == 'sdio') &&
+                    (dev.params?.dma ?? false))) &&
             !(dev.params?.dmaShared ?? false),
       );
       if (!hasDmaChannel) {
@@ -3486,6 +3588,25 @@ class RiverGenIpConfig {
           );
         }
         return unit;
+      case 'ethernet':
+        // Gigabit MAC with descriptor DMA and an MDIO pad. The KC705 config
+        // has the Marvell 88E1111 at PHY address 7. Linux sets up the PHY.
+        if (target == null) {
+          throw ArgumentError(
+            'Device "${dev.name}": the ethernet MAC needs a target.',
+          );
+        }
+        return HarborEthernetMac(
+          baseAddress: dev.address,
+          config: HarborEthernetConfig.kc705(),
+          fabricKind: fabricKind,
+          target: target,
+          dmaAddressWidth: busConfig.addressWidth,
+          dmaDataWidth: busConfig.dataWidth,
+          mdioPad: true,
+          clockFrequency: clockHzOf(dev.params),
+          name: dev.name,
+        );
       default:
         // A device type the parser accepts but no case builds would otherwise
         // vanish silently: no RTL, no device-tree node, no bus window, and no
@@ -3494,7 +3615,7 @@ class RiverGenIpConfig {
         throw ArgumentError(
           'Device "${dev.name}": type "${dev.type}" has no peripheral '
           'implementation in genip. Supported MMIO types are '
-          'uart, clint, plic, gpio, spi and sdio.',
+          'uart, clint, plic, gpio, spi, sdio, unit-id and ethernet.',
         );
     }
   }

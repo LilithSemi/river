@@ -274,6 +274,7 @@ in
         devices = estuary-v1-base.devices ++ [
           "sdio:0x10001000:dma=true,samplefall=false,cd-inverted=true"
           "debug-jtag:triggers=4,rcp=true"
+          "ethernet:0x10002000:phy=gmii"
         ];
         bootProgram = "xipboot";
         pins = [
