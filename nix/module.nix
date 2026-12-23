@@ -48,6 +48,14 @@ in
       '';
       type = lib.types.package;
     };
+    builtinModules = lib.mkOption {
+      description = ''
+        The harbor-kmod modules that the kernel image has built in. They are
+        removed from the module package, so modprobe does not load them twice.
+      '';
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -57,6 +65,9 @@ in
     boot.extraModulePackages = [
       (config.boot.kernelPackages.harbor-kmod.overrideAttrs (old: {
         postFixup = (old.postFixup or "") + ''
+          ${lib.concatMapStrings (name: ''
+            find $out/lib/modules -name '${name}.ko*' -delete
+          '') cfg.builtinModules}
           for module in $out/lib/modules/*/extra/harbor/*.ko; do
             ${lib.getExe pkgs.buildPackages.kmodigest} "$module"
           done

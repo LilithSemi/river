@@ -41,6 +41,97 @@ let
   '';
 
   rootPartLabel = "finix";
+
+  # The vendor menus of drivers/net/ethernet and the drivers outside them.
+  ethernetOff = [
+    "CX_ECAT"
+    "DNET"
+    "JME"
+    "KORINA"
+    "LANTIQ_ETOP"
+    "LANTIQ_XRX200"
+    "FEALNX"
+    "ETHOC"
+    "OA_TC6"
+  ]
+  ++ map (v: "NET_VENDOR_${v}") [
+    "3COM"
+    "ADAPTEC"
+    "AGERE"
+    "ALACRITECH"
+    "ALLWINNER"
+    "ALTEON"
+    "AMAZON"
+    "AMD"
+    "AQUANTIA"
+    "ARC"
+    "ASIX"
+    "ATHEROS"
+    "BROADCOM"
+    "CADENCE"
+    "CAVIUM"
+    "CHELSIO"
+    "CISCO"
+    "CORTINA"
+    "DAVICOM"
+    "DEC"
+    "DLINK"
+    "EMULEX"
+    "ENGLEDER"
+    "EZCHIP"
+    "FUJITSU"
+    "FUNGIBLE"
+    "GOOGLE"
+    "HISILICON"
+    "HUAWEI"
+    "I825XX"
+    "INTEL"
+    "ADI"
+    "LITEX"
+    "MARVELL"
+    "MELLANOX"
+    "META"
+    "MICREL"
+    "MICROCHIP"
+    "MICROSEMI"
+    "MICROSOFT"
+    "MYRI"
+    "NI"
+    "NATSEMI"
+    "NETERION"
+    "NETRONOME"
+    "8390"
+    "NVIDIA"
+    "OKI"
+    "PACKET_ENGINES"
+    "PENSANDO"
+    "QLOGIC"
+    "BROCADE"
+    "QUALCOMM"
+    "RDC"
+    "REALTEK"
+    "RENESAS"
+    "ROCKER"
+    "SAMSUNG"
+    "SEEQ"
+    "SILAN"
+    "SIS"
+    "SOLARFLARE"
+    "SMSC"
+    "SOCIONEXT"
+    "SPACEMIT"
+    "STMICRO"
+    "SUN"
+    "SYNOPSYS"
+    "TEHUTI"
+    "TI"
+    "VERTEXCOM"
+    "VIA"
+    "WANGXUN"
+    "WIZNET"
+    "XILINX"
+    "XIRCOM"
+  ];
   imageName = "${config.networking.hostName}-finix-sdcard";
 
   loaderEntry = pkgs.writeText "finix.conf" ''
@@ -139,6 +230,9 @@ in
   imports = [
     ./sdcard-kernel.nix
     modules.bash
+    modules.dhcpcd
+    modules.openssh
+    modules.sysklogd
   ];
 
   boot.kernelParams = [
@@ -147,6 +241,38 @@ in
     "rootfstype=ext4"
     "rootwait"
     "rw"
+    # The kernel gets a DHCP lease before init starts.
+    "ip=dhcp"
+  ];
+
+  # The Harbor Ethernet MAC and its PHY are in the kernel image, because there
+  # is no initrd. kernel.nix sets ETHERNET off with mkForce, so these settings
+  # use a higher priority. The other Ethernet drivers stay off.
+  boot.kernelPatches = [
+    {
+      name = "river-ethernet";
+      patch = null;
+      structuredExtraConfig =
+        let
+          yes = lib.mkOverride 40 lib.kernel.yes;
+          off = lib.mkOverride 40 (lib.kernel.option lib.kernel.no);
+        in
+        lib.genAttrs ethernetOff (_: off)
+        // {
+          NETDEVICES = yes;
+          ETHERNET = yes;
+          PHYLIB = yes;
+          MDIO_BUS = yes;
+          FWNODE_MDIO = yes;
+          OF_MDIO = yes;
+          ACPI_MDIO = yes;
+          MARVELL_PHY = yes;
+          PACKET = yes;
+          INET = yes;
+          IP_PNP = yes;
+          IP_PNP_DHCP = yes;
+        };
+    }
   ];
 
   # The initrd unpacks for more than ten minutes on this core, so the image
@@ -158,10 +284,16 @@ in
         postPatch = (old.postPatch or "") + ''
           cp ${pkgs.linuxPackages.harbor-kmod.src}/sdio/harbor_sdio.c drivers/mmc/host/
           echo 'obj-$(CONFIG_MMC) += harbor_sdio.o' >> drivers/mmc/host/Makefile
+          cp ${pkgs.linuxPackages.harbor-kmod.src}/ethernet/harbor_eth.c drivers/net/ethernet/
+          echo 'obj-$(CONFIG_PHYLIB) += harbor_eth.o' >> drivers/net/ethernet/Makefile
         '';
       });
     }
   );
+  hardware.river.builtinModules = [
+    "harbor_eth"
+    "harbor_sdio"
+  ];
 
   # finix adds module lists for PC hardware (AHCI, NVMe, USB HID, dm_mod). The
   # stripped kernel does not have them, and a missing module stops the initrd
@@ -193,6 +325,15 @@ in
   users.users.root.password = "$6$riverdelta$pmuK6epwkEgo3m5xdKS91p.OhJGtmqPTpuPhjQ1H5Xek1E3eStMIgq3ibs8j0tShWVGftRcrnpk925W8vUBZ81";
   # The login shell of root is bash, and finix installs it only with this.
   programs.bash.enable = true;
+
+  # A lab board on a private network, so root can log in with the password.
+  # dhcpcd and sshd start after syslogd. There is no firewall.
+  services.sysklogd.enable = true;
+  services.dhcpcd.enable = true;
+  services.openssh = {
+    enable = true;
+    settings.PermitRootLogin = "yes";
+  };
 
   environment.systemPackages = [ fastfetch ];
 
