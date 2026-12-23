@@ -245,9 +245,9 @@ in
     "ip=dhcp"
   ];
 
-  # The Harbor Ethernet MAC and its PHY are in the kernel image, because there
-  # is no initrd. kernel.nix sets ETHERNET off with mkForce, so these settings
-  # use a higher priority. The other Ethernet drivers stay off.
+  # The Harbor Ethernet MAC, its PHY and the watchdog are in the kernel image,
+  # because there is no initrd. kernel.nix sets ETHERNET off with mkForce, so
+  # these settings use a higher priority. The other Ethernet drivers stay off.
   boot.kernelPatches = [
     {
       name = "river-ethernet";
@@ -271,6 +271,8 @@ in
           INET = yes;
           IP_PNP = yes;
           IP_PNP_DHCP = yes;
+          WATCHDOG = yes;
+          WATCHDOG_CORE = yes;
         };
     }
   ];
@@ -286,6 +288,8 @@ in
           echo 'obj-$(CONFIG_MMC) += harbor_sdio.o' >> drivers/mmc/host/Makefile
           cp ${pkgs.linuxPackages.harbor-kmod.src}/ethernet/harbor_eth.c drivers/net/ethernet/
           echo 'obj-$(CONFIG_PHYLIB) += harbor_eth.o' >> drivers/net/ethernet/Makefile
+          cp ${pkgs.linuxPackages.harbor-kmod.src}/watchdog/harbor_wdt.c drivers/watchdog/
+          echo 'obj-$(CONFIG_WATCHDOG) += harbor_wdt.o' >> drivers/watchdog/Makefile
         '';
       });
     }
@@ -293,6 +297,7 @@ in
   hardware.river.builtinModules = [
     "harbor_eth"
     "harbor_sdio"
+    "harbor_wdt"
   ];
 
   # finix adds module lists for PC hardware (AHCI, NVMe, USB HID, dm_mod). The
