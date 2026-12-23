@@ -29,6 +29,7 @@ export 'src/core/rename.dart';
 export 'src/core/rob.dart';
 export 'src/core/stages.dart';
 export 'src/core.dart';
+export 'src/ctrl_proto.dart';
 export 'src/dma_snoop_stage.dart';
 export 'src/genip.dart';
 export 'src/microcode_rom.dart';
