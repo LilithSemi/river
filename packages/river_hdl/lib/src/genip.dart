@@ -788,6 +788,11 @@ class Device {
         'Device "${d.type}" does not take phy=. Only ethernet does, got: $spec',
       );
     }
+    if ((d.type == 'reset' || d.type == 'watchdog') && d.address == null) {
+      throw FormatException(
+        'Device "${d.type}" needs an address (${d.type}:addr), got: $spec',
+      );
+    }
     if (_memBacked.contains(d.type)) {
       if (d.address == null || d.size == null) {
         throw FormatException(
@@ -1557,6 +1562,20 @@ class RiverGenIpConfig {
     return null;
   }
 
+  void _validateResetDevices() {
+    final resets = mmioDevices.where((d) => d.type == 'reset').length;
+    if (resets > 1) {
+      throw ArgumentError('A SoC takes one reset device, got $resets');
+    }
+    final w = mmioDevices.where((d) => d.type == 'watchdog').firstOrNull;
+    if (w != null && resets == 0) {
+      throw ArgumentError(
+        'Device "${w.name}": a watchdog needs a reset device, so an expiry '
+        'resets the SoC',
+      );
+    }
+  }
+
   /// The clock-tree params (`clockfreq`/`oscfreq`) mint one shared `ddr_osc`
   /// pin and one DDR3 clock tree, so every `dram` controller shares them. Two
   /// disagreeing `dram` devices would silently get the first one's clock, so
@@ -1872,8 +1891,11 @@ class RiverGenIpConfig {
       final devName = signal.substring(0, us);
       final port = signal.substring(us + 1);
       // genip exposes the ethernet pins itself, so their catalog entries are
-      // only constraints.
-      if (mmioDevices.any((d) => d.name == devName && d.type != 'ethernet')) {
+      // only constraints. The reset controller has no pins, and a board
+      // `reset_n` pin is the SoC reset pin.
+      if (mmioDevices.any(
+        (d) => d.name == devName && d.type != 'ethernet' && d.type != 'reset',
+      )) {
         return PinAssignment(
           externalName: signal,
           deviceName: devName,
@@ -2009,6 +2031,7 @@ class RiverGenIpConfig {
   Future<HarborSoC> buildSoC() async {
     _validateClocks();
     _validateDdrClockAgreement();
+    _validateResetDevices();
     // Single-oscillator Xilinx DDR3 (e.g. the Arty S7, one 100 MHz R2 osc): a
     // second PLL on the raw clock pin cannot share the pin's one dedicated
     // clock-capable route on openXC7. Harbor buffers the oscillator once and
@@ -2101,6 +2124,7 @@ class RiverGenIpConfig {
       // external reset ORed into that POR, so a press restarts the SoC. The
       // pad is constrained by the generic pin loop; here we just enable the port.
       externalReset: pins.any((p) => p.externalName == 'reset_n'),
+      softReset: mmioDevices.any((d) => d.type == 'reset'),
       resetRequest: rcpResetRequest,
       cpus: coreConfigs.indexed
           .map(
@@ -2811,6 +2835,7 @@ class RiverGenIpConfig {
 
     final peripheralsByName = <String, BridgeModule>{};
     for (final dev in mmioDevices) {
+      if (dev.type == 'reset') continue;
       if (dev.type == 'display') {
         final sdram = scanoutSdram;
         if (sdram == null) {
@@ -2845,6 +2870,23 @@ class RiverGenIpConfig {
         );
         peripheralsByName[dev.name] = peripheral;
       }
+    }
+
+    // Add the reset controller after the watchdog that it monitors.
+    final resetDev = mmioDevices.where((d) => d.type == 'reset').firstOrNull;
+    if (resetDev != null) {
+      final wdtDev = mmioDevices.where((d) => d.type == 'watchdog').firstOrNull;
+      final wdt = wdtDev == null
+          ? null
+          : peripheralsByName[wdtDev.name] as HarborWatchdog;
+      peripheralsByName[resetDev.name] = soc.addResetController(
+        HarborResetController(
+          baseAddress: resetDev.address,
+          fabricKind: fabricKind,
+          name: resetDev.name,
+        ),
+        watchdog: wdt?.resetOut,
+      );
     }
 
     // Wire the CLINT's per-hart timer_irq/sw_irq outputs into each core's
@@ -3488,9 +3530,11 @@ class RiverGenIpConfig {
           baseAddress: dev.address,
           busAddressWidth: busConfig.addressWidth,
           busDataWidth: busConfig.dataWidth,
-          // The unit ID block has no interrupt.
+          // The unit ID block and the reset controller have no interrupt.
           sources:
-              mmioDevices.where((d) => d.type != 'unit-id').length +
+              mmioDevices
+                  .where((d) => d.type != 'unit-id' && d.type != 'reset')
+                  .length +
               (enableRcp ? 2 : 1),
           // One context per privilege level that claims: M and S per hart. An
           // S-mode OS needs its own enable/threshold/claim block, which is what
@@ -3607,6 +3651,13 @@ class RiverGenIpConfig {
           clockFrequency: clockHzOf(dev.params),
           name: dev.name,
         );
+      case 'watchdog':
+        // Harbor sets the clock frequency from the clock domain.
+        return HarborWatchdog(
+          baseAddress: dev.address,
+          fabricKind: fabricKind,
+          name: dev.name,
+        );
       default:
         // A device type the parser accepts but no case builds would otherwise
         // vanish silently: no RTL, no device-tree node, no bus window, and no
@@ -3615,7 +3666,8 @@ class RiverGenIpConfig {
         throw ArgumentError(
           'Device "${dev.name}": type "${dev.type}" has no peripheral '
           'implementation in genip. Supported MMIO types are '
-          'uart, clint, plic, gpio, spi, sdio, unit-id and ethernet.',
+          'uart, clint, plic, gpio, spi, sdio, unit-id, ethernet, reset '
+          'and watchdog.',
         );
     }
   }
