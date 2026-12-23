@@ -23,6 +23,8 @@ RiverGenIpConfig _estuary() => RiverGenIpConfig(
       'clint:0x02000000',
       'plic:0x04000000',
       'uart:0x10000000:ns16550a',
+      'reset:0x10003000',
+      'watchdog:0x10004000',
       'sdio:0x10001000:dma=true,samplefall=false,cd-inverted=true',
       'debug-jtag:triggers=4,rcp=true',
       'ethernet:0x10002000:phy=gmii',
@@ -127,7 +129,7 @@ void main() {
     test('the device tree has the MAC in gmii mode with the PHY', () {
       final node = RegExp(
         r'\S+@10002000 \{\s*compatible = "harbor,ethernet-1";'
-        r'\s*reg = <0x10002000 0x1000>;\s*interrupts = <0x3>;',
+        r'\s*reg = <0x10002000 0x1000>;\s*interrupts = <0x4>;',
       );
       expect(dts, contains(node));
       expect(dts, contains('phy-mode = "gmii"'));
@@ -149,7 +151,7 @@ void main() {
         contains(
           RegExp(
             r'Memory32Fixed \(ReadWrite, 0x10002000, 0x00001000\)'
-            r'\s*Interrupt \([^)]*\)\s*\{\s*0x3\s*\}',
+            r'\s*Interrupt \([^)]*\)\s*\{\s*0x4\s*\}',
           ),
         ),
       );
@@ -182,7 +184,7 @@ void main() {
       );
       expect(rtl, contains(mac));
       expect(rtl, contains('.phy_rst_n(eth0_rst_n)'));
-      expect(rtl, contains('.interrupt(src_irq_3)'));
+      expect(rtl, contains('.interrupt(src_irq_4)'));
     });
 
     test('the 125 MHz and 200 MHz clocks exist', () {

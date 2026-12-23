@@ -64,6 +64,10 @@ let
   estuary-v1-base = delta-v1-base // {
     socName = "estuary_v1";
     interconnect = "axi";
+    devices = delta-v1-base.devices ++ [
+      "reset:0x10003000"
+      "watchdog:0x10004000"
+    ];
   };
 in
 {
