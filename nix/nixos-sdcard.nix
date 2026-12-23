@@ -90,7 +90,7 @@ in
       });
     }
   );
-  boot.blacklistedKernelModules = [ "harbor_sdio" ];
+  hardware.river.builtinModules = [ "harbor_sdio" ];
 
   # systemd stops its generators after the default timeout, and 90 seconds is
   # too short on this core. This is a build option of systemd.
