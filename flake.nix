@@ -26,7 +26,7 @@
       };
     };
     harbor = {
-      url = "git+https://git.lilithsemi.com/LilithSemi/harbor";
+      url = "git+https://git.lilithsemi.com/LilithSemi/harbor?ref=feat/update-rohd";
       inputs = {
         nixpkgs.follows = "nixpkgs";
         flakever.follows = "flakever";

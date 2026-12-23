@@ -21,6 +21,21 @@
         "url": "https://git.lilithsemi.com/LilithSemi/asix"
       }
     },
+    "corecrypto-src": {
+      "flake": false,
+      "locked": {
+        "path": "./external/corecrypto",
+        "type": "path"
+      },
+      "original": {
+        "path": "./external/corecrypto",
+        "type": "path"
+      },
+      "parent": [
+        "harbor",
+        "pure-darwin"
+      ]
+    },
     "finix": {
       "locked": {
         "lastModified": 1794665663,
@@ -113,22 +128,61 @@
         "nixpkgs": [
           "nixpkgs"
         ],
+        "pure-darwin": "pure-darwin",
         "treefmt-nix": [
           "treefmt-nix"
         ]
       },
       "locked": {
-        "lastModified": 1794105388,
-        "narHash": "sha256-n+Ma12zZUkG6ZVCt907G+xLi826vvcOBkGaS8/TSFu0=",
-        "ref": "refs/heads/master",
-        "rev": "e146d0a3597eac6a94a2e72f7de01a886c7aca90",
-        "revCount": 281,
+        "lastModified": 1797523195,
+        "narHash": "sha256-1eC2OZGgkxmaQyTeSL05WE47c9SBmjB6cf/zfvMtD+g=",
+        "ref": "feat/update-rohd",
+        "rev": "d51b9d68da2a0335f9f16febcdb86632d97b7320",
+        "revCount": 933,
         "type": "git",
         "url": "https://git.lilithsemi.com/LilithSemi/harbor"
       },
       "original": {
+        "ref": "feat/update-rohd",
         "type": "git",
         "url": "https://git.lilithsemi.com/LilithSemi/harbor"
+      }
+    },
+    "iig-tools": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1787755283,
+        "narHash": "sha256-MFc/y46GA3eolVC68nQT+2i8WGZ7R9/Ra3ux3lNJUEo=",
+        "owner": "PureDarwin",
+        "repo": "iig-tools",
+        "rev": "28010c688caab7eb5400b9c98faa5b1e538e0108",
+        "type": "github"
+      },
+      "original": {
+        "owner": "PureDarwin",
+        "repo": "iig-tools",
+        "type": "github"
+      }
+    },
+    "kc-tools": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2"
+      },
+      "locked": {
+        "lastModified": 1791899900,
+        "narHash": "sha256-0liDlxLN8AE592SZNqpYcGEKTjjV9k2+/LfRCrQC/MI=",
+        "owner": "PureDarwin",
+        "repo": "kc-tools",
+        "rev": "05e5ed6a42533cfc4330559484e74b6dedeae51e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "PureDarwin",
+        "ref": "xnu-12377",
+        "repo": "kc-tools",
+        "type": "github"
       }
     },
     "mixos": {
@@ -155,6 +209,70 @@
     },
     "nixpkgs": {
       "locked": {
+        "lastModified": 1783703440,
+        "narHash": "sha256-O3/YajjWo001VUIgD8BwaRdSNLUFe7nZ1qV5TwhRBcw=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "8f0500b9660505dc3cb647775fe9a978a74b5283",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1764667669,
+        "narHash": "sha256-7WUCZfmqLAssbDqwg9cUDAXrSoXN79eEEq17qhTNM/Y=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "418468ac9527e799809c900eda37cbff999199b6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_3": {
+      "locked": {
+        "lastModified": 1784432872,
+        "narHash": "sha256-n3gKTBIV4ZA5VQpUakffBe3KGu4+mhPoA34rrqS0GkA=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "fd1462031fdee08f65fd0b4c6b64e22239a77870",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_4": {
+      "locked": {
+        "lastModified": 1764667669,
+        "narHash": "sha256-7WUCZfmqLAssbDqwg9cUDAXrSoXN79eEEq17qhTNM/Y=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "418468ac9527e799809c900eda37cbff999199b6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_5": {
+      "locked": {
         "lastModified": 1794106775,
         "narHash": "sha256-ipStxmzwcds1zBIYPJBRX4ZkVNS8/aKOjL4ZCpmxPuo=",
         "owner": "NixOS",
@@ -168,7 +286,7 @@
         "type": "github"
       }
     },
-    "nixpkgs_2": {
+    "nixpkgs_6": {
       "locked": {
         "lastModified": 1784497964,
         "narHash": "sha256-WhdsTtaih3DgTPP/PX023b36UNQyMzEoi6GkPyGx0y4=",
@@ -185,7 +303,7 @@
     "openxc7": {
       "inputs": {
         "flake-utils": "flake-utils",
-        "nixpkgs": "nixpkgs_2"
+        "nixpkgs": "nixpkgs_6"
       },
       "locked": {
         "lastModified": 1793053614,
@@ -199,6 +317,47 @@
         "owner": "openXC7",
         "repo": "toolchain-nix",
         "type": "github"
+      }
+    },
+    "pd-sb-key": {
+      "flake": false,
+      "locked": {
+        "path": "./nix/secureboot/no-key",
+        "type": "path"
+      },
+      "original": {
+        "path": "./nix/secureboot/no-key",
+        "type": "path"
+      },
+      "parent": [
+        "harbor",
+        "pure-darwin"
+      ]
+    },
+    "pure-darwin": {
+      "inputs": {
+        "corecrypto-src": "corecrypto-src",
+        "iig-tools": "iig-tools",
+        "kc-tools": "kc-tools",
+        "nixpkgs": "nixpkgs_3",
+        "pd-sb-key": "pd-sb-key",
+        "xnu-loader": "xnu-loader"
+      },
+      "locked": {
+        "lastModified": 1797492259,
+        "narHash": "sha256-6KU5Eqzl/NdNGHqYxXst/9xvpwDva4CegV5URr0X8D8=",
+        "ref": "refs/heads/main",
+        "rev": "2be95d0e314b83eced79e814d3359c0422aeae8a",
+        "shallow": true,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/PureDarwin/PureDarwin"
+      },
+      "original": {
+        "shallow": true,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/PureDarwin/PureDarwin"
       }
     },
     "pyproject-nix": {
@@ -230,7 +389,7 @@
         "flakever": "flakever",
         "harbor": "harbor",
         "mixos": "mixos",
-        "nixpkgs": "nixpkgs",
+        "nixpkgs": "nixpkgs_5",
         "openxc7": "openxc7",
         "treefmt-nix": "treefmt-nix_2",
         "weir": "weir"
@@ -319,6 +478,25 @@
       "original": {
         "type": "git",
         "url": "https://git.lilithsemi.com/LilithSemi/weir"
+      }
+    },
+    "xnu-loader": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_4"
+      },
+      "locked": {
+        "lastModified": 1797296346,
+        "narHash": "sha256-gZjrOWRE4RgDOEujZMwa5qqoMvRgXuKBucwAKUpAYjY=",
+        "owner": "PureDarwin",
+        "repo": "xnu-loader",
+        "rev": "fff5c3fe430115a0d001b8834be95d16211e4255",
+        "type": "github"
+      },
+      "original": {
+        "owner": "PureDarwin",
+        "ref": "xnu-12377",
+        "repo": "xnu-loader",
+        "type": "github"
       }
     }
   },
