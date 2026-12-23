@@ -517,3 +517,91 @@ class RiverCtrlProto extends BridgeModule
     },
   );
 }
+
+/// The resets of a [RiverCtrlProto] in a SoC, on the bus clock `clk`.
+///
+/// `por` is high for the first four `clk` cycles after power-on. With
+/// [initPowerOn] the flops start at their power-up value of zero, as the
+/// flops of an FPGA do after configuration. Otherwise `cold_reset` clears
+/// them.
+///
+/// `reset_request` goes high on a `reset_req` pulse and stays high until
+/// `reset` clears it. A slower clock thus sees the request.
+class RiverCtrlProtoReset extends BridgeModule {
+  static const porCycles = 4;
+
+  final bool initPowerOn;
+
+  RiverCtrlProtoReset({required this.initPowerOn, String name = 'rcp_resets'})
+    : super('RiverCtrlProtoReset', name: name) {
+    createPort('clk', PortDirection.input);
+    createPort('reset', PortDirection.input);
+    createPort('reset_req', PortDirection.input);
+    if (!initPowerOn) createPort('cold_reset', PortDirection.input);
+    addOutput('por');
+    addOutput('reset_request');
+
+    final clk = input('clk');
+    final seen = Logic(name: 'por_seen', width: porCycles);
+    final next = [seen.getRange(0, porCycles - 1), Const(1)].concat();
+    if (initPowerOn) {
+      Sequential(clk, [seen < next]);
+      harborSimPowerUp(clk, [seen]);
+    } else {
+      Sequential(
+        clk,
+        [seen < next],
+        reset: input('cold_reset'),
+        asyncReset: true,
+      );
+    }
+    output('por') <= ~seen[porCycles - 1];
+
+    final held = Logic(name: 'reset_held');
+    Sequential(clk, reset: input('reset'), [
+      If(input('reset_req'), then: [held < 1]),
+    ]);
+    output('reset_request') <= held;
+  }
+}
+
+/// Adds [rcp] to [soc] on the fabric clock. A [RiverCtrlProtoReset] drives
+/// its `por` and turns its `soc_reset_req` into [resetRequest], the reset
+/// request of [soc]. Without BSCANE2 the `bscan_*` ports become
+/// `rcp_bscan_*` pins.
+RiverCtrlProtoReset addRiverCtrlProto(
+  HarborSoC soc,
+  RiverCtrlProto rcp,
+  Logic resetRequest,
+) {
+  soc.addPeripheral(rcp);
+
+  final (clk, reset) = soc.defaultClock;
+  final fpga = soc.target is HarborFpgaTarget;
+  final resets = soc.addSubModule(
+    RiverCtrlProtoReset(initPowerOn: fpga, name: 'rcp_resets'),
+  );
+  resets.input('clk').srcConnection! <= clk;
+  resets.input('reset').srcConnection! <= reset;
+  resets.input('reset_req').srcConnection! <= rcp.socResetReq;
+  // Without an FPGA there is no power-up value, so the reset pin is the
+  // power-on reset.
+  if (!fpga) resets.input('cold_reset').srcConnection! <= soc.hardReset;
+  rcp.input('por').srcConnection! <= resets.output('por');
+  resetRequest <= resets.output('reset_request');
+
+  if (rcp.tryInput('bscan_tck') != null) {
+    for (final p in const [
+      'tck',
+      'tdi',
+      'sel',
+      'shift',
+      'capture',
+      'update',
+      'tdo',
+    ]) {
+      soc.exposePin(rcp, 'bscan_$p', externalName: 'rcp_bscan_$p');
+    }
+  }
+  return resets;
+}

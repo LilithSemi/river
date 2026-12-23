@@ -11,6 +11,7 @@ import 'boards.dart';
 import 'clock_gate.dart';
 import 'core.dart';
 import 'core/debug_subsystem.dart';
+import 'ctrl_proto.dart';
 import 'dma_snoop_stage.dart';
 import 'time_crossing.dart';
 import 'usb_dfu_subsystem.dart';
@@ -102,6 +103,13 @@ class DeviceParams {
   /// when off. A diagnostic build option, not a production one.
   final bool? userProbe;
 
+  /// debug-jtag `rcp=true`: add the River control protocol device on JTAG
+  /// user chain 3.
+  final bool? rcp;
+
+  /// Base address of the control protocol device, from `rcp-addr=<hex>`.
+  final int? rcpAddr;
+
   /// Give this `spi` device an integrated DMA engine: a second fabric master
   /// that streams SD bytes straight to memory (no per-byte CPU poll). absent/
   /// false = byte-identical slave-only PIO. Firmware finds it via the device's
@@ -158,6 +166,8 @@ class DeviceParams {
     this.sdcard,
     this.triggers,
     this.userProbe,
+    this.rcp,
+    this.rcpAddr,
     this.dma,
     this.dmaShared,
     this.sampleFall,
@@ -182,6 +192,8 @@ class DeviceParams {
     sdcard: sdcard,
     triggers: triggers,
     userProbe: userProbe,
+    rcp: rcp,
+    rcpAddr: rcpAddr,
     dma: dma,
     dmaShared: dmaShared,
     sampleFall: sampleFall,
@@ -210,6 +222,8 @@ class DeviceParams {
     'sdcard',
     'triggers',
     'userprobe',
+    'rcp',
+    'rcp-addr',
     'dma',
     'dmashared',
     'samplefall',
@@ -252,6 +266,8 @@ class DeviceParams {
     bool? sdcard;
     int? triggers;
     bool? userProbe;
+    bool? rcp;
+    int? rcpAddr;
     int? pins;
     bool? dma;
     bool? dmaShared;
@@ -306,6 +322,20 @@ class DeviceParams {
           triggers = int.parse(val);
         case 'userprobe':
           userProbe = _parseBool(val);
+        case 'rcp':
+          if (val != 'true' && val != 'false') {
+            throw FormatException(
+              'rcp must be rcp=true or rcp=false, got: $val',
+            );
+          }
+          rcp = val == 'true';
+        case 'rcp-addr':
+          if (!RegExp(r'^0[xX][0-9a-fA-F]+$').hasMatch(val)) {
+            throw FormatException(
+              'rcp-addr must be hex with a 0x prefix, got: $val',
+            );
+          }
+          rcpAddr = int.parse(val);
         case 'pins':
           pins = int.parse(val);
         case 'dma':
@@ -344,6 +374,8 @@ class DeviceParams {
       sdcard: sdcard,
       triggers: triggers,
       userProbe: userProbe,
+      rcp: rcp,
+      rcpAddr: rcpAddr,
       dma: dma,
       dmaShared: dmaShared,
       sampleFall: sampleFall,
@@ -1382,6 +1414,13 @@ class RiverGenIpConfig {
   bool get userModeProbe =>
       _firstDeviceOfType('debug-jtag')?.params?.userProbe ?? false;
 
+  /// True for `debug-jtag:rcp=true`: add a [RiverCtrlProto] device.
+  bool get enableRcp => _firstDeviceOfType('debug-jtag')?.params?.rcp ?? false;
+
+  /// Base address of the [RiverCtrlProto] device.
+  int get rcpAddress =>
+      _firstDeviceOfType('debug-jtag')?.params?.rcpAddr ?? 0x10010000;
+
   // --- flash-firmware (derived from a `flash-firmware` device) ---
 
   /// Built-in firmware program baked into flash (the device `program` param).
@@ -1573,6 +1612,14 @@ class RiverGenIpConfig {
                 ? const [1, 2, 4, 8]
                 : const [1, 2, 4],
           ),
+      if (enableRcp)
+        HarborPmaRegion.io(
+          start: rcpAddress,
+          size: RiverCtrlProto.windowBytes,
+          accessWidths: mxlen == RiscVMxlen.rv64
+              ? const [1, 2, 4, 8]
+              : const [1, 2, 4],
+        ),
       for (final d in mmioDevices)
         HarborPmaRegion.io(
           start: d.address,
@@ -1950,6 +1997,8 @@ class RiverGenIpConfig {
       fullAddress: coreConfigs.any((c) => c.hasHypervisor),
     );
     final target = buildTarget();
+    _validateRcp(target);
+    final rcpResetRequest = enableRcp ? Logic(name: 'rcp_reset_request') : null;
 
     // The PLIC context plan: one context per privilege level that claims
     // interrupts, machine first then supervisor, hart by hart. A hart without
@@ -1985,6 +2034,7 @@ class RiverGenIpConfig {
       // external reset ORed into that POR, so a press restarts the SoC. The
       // pad is constrained by the generic pin loop; here we just enable the port.
       externalReset: pins.any((p) => p.externalName == 'reset_n'),
+      resetRequest: rcpResetRequest,
       cpus: coreConfigs.indexed
           .map(
             (e) => HarborCpu(
@@ -3002,16 +3052,14 @@ class RiverGenIpConfig {
 
     if (usbDfu && usbDfuMode == UsbDfuMode.hardware) {
       _integrateUsbDfu(soc, busConfig, target);
-      if (enableDebug) _integrateDebugJtag(soc, busConfig, debugCore!, target);
-      finishFabric();
     } else if (usbDfu && usbDfuMode == UsbDfuMode.software) {
       _integrateUsbDfuSoftware(soc, busConfig, target);
-      if (enableDebug) _integrateDebugJtag(soc, busConfig, debugCore!, target);
-      finishFabric();
-    } else {
-      if (enableDebug) _integrateDebugJtag(soc, busConfig, debugCore!, target);
-      finishFabric();
     }
+    if (enableDebug) _integrateDebugJtag(soc, busConfig, debugCore!, target);
+    if (rcpResetRequest != null) {
+      _integrateRcp(soc, busConfig, target, rcpResetRequest);
+    }
+    finishFabric();
 
     return soc;
   }
@@ -3144,6 +3192,56 @@ class RiverGenIpConfig {
     // JTAGG or Xilinx BSCANE2 on USER1, selected by target) inside the
     // subsystem. OpenOCD reaches it over the config TAP with
     // `riscv use_bscan_tunnel`.
+  }
+
+  /// Throws for `rcp-addr` without `rcp=true` or not on a 4 KiB boundary, and
+  /// for `rcp=true` on an FPGA target that has no BSCANE2. [buildPmaConfig]
+  /// finds a window that overlaps another device or memory.
+  void _validateRcp(HarborDeviceTarget? target) {
+    final params = _firstDeviceOfType('debug-jtag')?.params;
+    if (params?.rcpAddr != null && !enableRcp) {
+      throw ArgumentError('debug-jtag:rcp-addr needs debug-jtag:rcp=true');
+    }
+    if (rcpAddress % RiverCtrlProto.windowBytes != 0) {
+      throw ArgumentError(
+        'debug-jtag:rcp-addr must be on a 4 KiB boundary, got '
+        '0x${rcpAddress.toRadixString(16)}',
+      );
+    }
+    if (enableRcp &&
+        target is HarborFpgaTarget &&
+        target.vendor != HarborFpgaVendor.openXc7 &&
+        target.vendor != HarborFpgaVendor.vivado) {
+      throw ArgumentError(
+        'debug-jtag:rcp=true needs a Xilinx target, which has the BSCANE2 '
+        'for JTAG user chain 3. Got ${target.name}.',
+      );
+    }
+  }
+
+  /// Adds the [RiverCtrlProto] device on the bus clock. Its `reset_req`
+  /// drives [resetRequest], the reset request of the SoC.
+  void _integrateRcp(
+    HarborSoC soc,
+    WishboneConfig busConfig,
+    HarborDeviceTarget? target,
+    Logic resetRequest,
+  ) {
+    final rcp = RiverCtrlProto(
+      baseAddress: rcpAddress,
+      socName: displayName,
+      coreType: switch (cores.first) {
+        'rc1-f' => 1,
+        'rc1-ma' => 2,
+        _ => 0,
+      },
+      hartCount: cores.length,
+      fabricKind: fabricKind,
+      busAddressWidth: busConfig.addressWidth,
+      busDataWidth: busConfig.dataWidth,
+      target: target,
+    );
+    addRiverCtrlProto(soc, rcp, resetRequest);
   }
 
   /// Integrates the USB DFU subsystem into [soc]: instantiates the subsystem
@@ -3281,14 +3379,17 @@ class RiverGenIpConfig {
         // default. One source per interrupt-generating peripheral (the CLINT goes
         // direct to the hart), so the device count +1 (reserved source 0) is a
         // safe upper bound. Priority/claim logic scales with source count, a real
-        // LUT win on small SoCs.
+        // LUT win on small SoCs. The rcp device is not in the device list, so
+        // it adds one more source.
         return HarborPlic(
           fabricKind: fabricKind,
           baseAddress: dev.address,
           busAddressWidth: busConfig.addressWidth,
           busDataWidth: busConfig.dataWidth,
           // The unit ID block has no interrupt.
-          sources: mmioDevices.where((d) => d.type != 'unit-id').length + 1,
+          sources:
+              mmioDevices.where((d) => d.type != 'unit-id').length +
+              (enableRcp ? 2 : 1),
           // One context per privilege level that claims: M and S per hart. An
           // S-mode OS needs its own enable/threshold/claim block, which is what
           // the Linux PLIC driver looks for.

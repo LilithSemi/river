@@ -273,7 +273,7 @@ in
         ];
         devices = estuary-v1-base.devices ++ [
           "sdio:0x10001000:dma=true,samplefall=false,cd-inverted=true"
-          "debug-jtag:triggers=4"
+          "debug-jtag:triggers=4,rcp=true"
         ];
         bootProgram = "xipboot";
         pins = [
