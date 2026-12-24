@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:rohd/rohd.dart' show Logic, Const;
+import 'package:rohd/rohd.dart' show Logic, Const, LogicConcat;
 import 'package:river/river.dart';
 import 'package:river_adl/river_adl.dart' as adl;
 import 'package:river_maskrom/river_maskrom.dart';
@@ -159,6 +159,12 @@ class DeviceParams {
   /// is supported.
   final String? phy;
 
+  // --- display device ---
+
+  /// Output of a `display` device, from `out=adv7511`. Null is the sdram
+  /// scanout of the ULX3S.
+  final String? out;
+
   const DeviceParams({
     this.runtimeTrain,
     this.ctrlGear,
@@ -183,6 +189,7 @@ class DeviceParams {
     this.readOnly,
     this.clock,
     this.phy,
+    this.out,
   });
 
   /// A copy with a new [clock] and [clockFreq]. Null clears each.
@@ -210,6 +217,7 @@ class DeviceParams {
     readOnly: readOnly,
     clock: clock,
     phy: phy,
+    out: out,
   );
 
   /// Accepted param keys (case-insensitive), for error messages. An unknown
@@ -241,6 +249,7 @@ class DeviceParams {
     'ro',
     'clock',
     'phy',
+    'out',
   ];
 
   static bool _parseBool(String v) {
@@ -286,6 +295,7 @@ class DeviceParams {
     List<String>? readOnly;
     String? clock;
     String? phy;
+    String? out;
     for (final pair in s.split(',')) {
       final eq = pair.indexOf('=');
       if (eq < 0) {
@@ -367,6 +377,11 @@ class DeviceParams {
           clock = val;
         case 'phy':
           phy = val.toLowerCase();
+        case 'out':
+          if (val != 'adv7511') {
+            throw FormatException('out must be adv7511, got: $val');
+          }
+          out = val;
         default:
           throw FormatException(
             'Unknown device param "$key"; accepted: ${_keys.join(', ')}',
@@ -397,6 +412,7 @@ class DeviceParams {
       readOnly: readOnly,
       clock: clock,
       phy: phy,
+      out: out,
     );
   }
 }
@@ -786,6 +802,17 @@ class Device {
     } else if (phy != null) {
       throw FormatException(
         'Device "${d.type}" does not take phy=. Only ethernet does, got: $spec',
+      );
+    }
+    if (d.params?.out != null && d.type != 'display') {
+      throw FormatException(
+        'Device "${d.type}" does not take out=. Only display does, got: $spec',
+      );
+    }
+    if (d.params?.out != null && d.address == null) {
+      throw FormatException(
+        'Device "display" with out=${d.params!.out} needs an address, '
+        'got: $spec',
       );
     }
     if ((d.type == 'reset' || d.type == 'watchdog') && d.address == null) {
@@ -2419,7 +2446,7 @@ class RiverGenIpConfig {
     // A display scans its framebuffer from the sdram through a port of the
     // sdram, so the sdram must know of the display when it is built.
     final displayDevice = mmioDevices
-        .where((d) => d.type == 'display')
+        .where((d) => d.type == 'display' && d.params?.out == null)
         .firstOrNull;
     HarborSdram? scanoutSdram;
     for (var i = 0; i < memories.length; i++) {
@@ -2855,6 +2882,38 @@ class RiverGenIpConfig {
     final peripheralsByName = <String, BridgeModule>{};
     for (final dev in mmioDevices) {
       if (dev.type == 'reset') continue;
+      if (dev.type == 'display' && dev.params?.out == 'adv7511') {
+        final dram = memories.firstWhere(
+          (m) => m.type == 'dram',
+          orElse: () => throw ArgumentError(
+            'Device "${dev.name}": out=adv7511 needs a dram memory to scan',
+          ),
+        );
+        // The SPD reader and the ADV7511 setup both drive the i2c pads. genip
+        // does not join them on a shared i2c bus yet.
+        if (dram.ddrBoard?.config.spd != null) {
+          throw ArgumentError(
+            'Device "${dev.name}": out=adv7511 and the spd reader of the dram '
+            'both need the i2c pads, and an i2c arbiter is not available',
+          );
+        }
+        // The 8 bit ADV7511 status stays off the pins. Register 0x78 of the
+        // display has it, and led[0] shows the ready bit.
+        final display = soc.addFabricScanoutDisplay(
+          memory: BusAddressRange(dram.address, dram.size),
+          timing: const HarborDisplayTiming.xga1024x768(),
+          formats: const [HarborPixelFormat.rgb565],
+          baseAddress: dev.address,
+          output: HarborDisplayInterface.adv7511,
+          adv7511StatusPin: null,
+          busAddressWidth: busConfig.addressWidth,
+          busDataWidth: busConfig.dataWidth,
+          name: dev.name,
+        );
+        peripheralsByName[dev.name] = display;
+        _driveBoardLeds(soc, display.adv7511Ready);
+        continue;
+      }
       if (dev.type == 'display') {
         final sdram = scanoutSdram;
         if (sdram == null) {
@@ -3261,6 +3320,21 @@ class RiverGenIpConfig {
     sync.input('dst_clk').srcConnection! <= domain.clk;
     sync.input('dst_reset').srcConnection! <= domain.reset;
     return sync.syncOut;
+  }
+
+  /// Drives the `led` vector of the board, if it has one. Bit 0 is [ready].
+  void _driveBoardLeds(HarborSoC soc, Logic ready) {
+    final ledPin = RegExp(r'^led\[\d+\]$');
+    final width = board?.pins.keys.where(ledPin.hasMatch).length ?? 0;
+    if (width == 0) return;
+    soc.createPort('led', PortDirection.output, width: width);
+    if (width == 1) {
+      soc.output('led') <= ready;
+      return;
+    }
+    // Bits 1 and up have no source yet.
+    final upper = Const(0, width: width - 1);
+    soc.output('led') <= [ready, upper].rconcat();
   }
 
   /// Connects each interrupt source to the interrupt controller. A source on
