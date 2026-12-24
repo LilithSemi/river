@@ -194,6 +194,22 @@ class InterruptController {
 /// (River, entry 49). This is the default [RiverCoreConfig.archId].
 const int riverArchId = 49;
 
+/// The tiers of a River core version, in size order. A new tier goes at the
+/// end, so the `mimpid` of each tier stays the same.
+enum RiverCoreTier { nano, micro, small, full, macro }
+
+/// The `mimpid` value of a River core: the core version in bits 23:16, the
+/// tier in bits 15:8 and the revision in bits 7:0. RC1.f is 0x00010400.
+int riverImpId(int version, RiverCoreTier tier, {int revision = 0}) {
+  if (version < 1 || version > 0xFF) {
+    throw ArgumentError.value(version, 'version', 'must be 1 to 255');
+  }
+  if (revision < 0 || revision > 0xFF) {
+    throw ArgumentError.value(revision, 'revision', 'must be 0 to 255');
+  }
+  return version << 16 | (tier.index + 1) << 8 | revision;
+}
+
 class RiverCoreConfig {
   final int vendorId;
 

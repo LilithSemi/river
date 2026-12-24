@@ -35,6 +35,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.interrupts,
     required super.clock,
   }) : super(
+         impId: riverImpId(1, RiverCoreTier.nano),
          mxlen: RiscVMxlen.rv32,
          extensions: [rvC, rv32i],
          hasSupervisor: false,
@@ -59,6 +60,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.interrupts,
     required super.clock,
   }) : super(
+         impId: riverImpId(1, RiverCoreTier.micro),
          mxlen: RiscVMxlen.rv32,
          extensions: [
            rvC,
@@ -87,6 +89,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.clock,
     super.regfileReadLatency,
   }) : super(
+         impId: riverImpId(1, RiverCoreTier.small),
          l1cache: _rc1L1(),
          mxlen: RiscVMxlen.rv64,
          extensions: [
@@ -127,6 +130,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.clock,
     super.regfileReadLatency,
   }) : super(
+         impId: riverImpId(1, RiverCoreTier.full),
          l1cache: _rc1ApplicationL1(),
          mxlen: RiscVMxlen.rv64,
          extensions: [
@@ -206,6 +210,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.interrupts,
     required super.clock,
   }) : super(
+         impId: riverImpId(1, RiverCoreTier.macro),
          l1cache: _rc1ApplicationL1(),
          mxlen: RiscVMxlen.rv64,
          // Base ISA first: the OoO static decoder takes the first matching
