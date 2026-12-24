@@ -9,6 +9,7 @@
 # tools only. The flake sets hardware.river.ipPackage and nixpkgs.pkgs.
 {
   config,
+  harbor,
   lib,
   modules,
   pkgs,
@@ -235,20 +236,29 @@ in
     modules.sysklogd
   ];
 
-  boot.kernelParams = [
-    "loglevel=7"
-    "root=PARTLABEL=${rootPartLabel}"
-    "rootfstype=ext4"
-    "rootwait"
-    "rw"
-    # The kernel gets a DHCP lease before init starts.
-    "ip=dhcp"
+  # The kernel log also goes to the display. The serial port is last, so it
+  # stays /dev/console.
+  boot.kernelParams = lib.mkMerge [
+    (lib.mkBefore [ "console=tty0" ])
+    [
+      "loglevel=7"
+      "root=PARTLABEL=${rootPartLabel}"
+      "rootfstype=ext4"
+      "rootwait"
+      "rw"
+      # The kernel gets a DHCP lease before init starts.
+      "ip=dhcp"
+    ]
   ];
 
-  # The Harbor Ethernet MAC, its PHY and the watchdog are in the kernel image,
-  # because there is no initrd. kernel.nix sets ETHERNET off with mkForce, so
-  # these settings use a higher priority. The other Ethernet drivers stay off.
+  # The Harbor Ethernet MAC, its PHY, the watchdog, the display, the I2C bus and
+  # the flash port are in the kernel image, because there is no initrd. kernel.nix
+  # sets ETHERNET off with mkForce, so these settings use a higher priority.
+  # The other Ethernet drivers stay off.
   boot.kernelPatches = [
+    (pkgs.callPackage "${harbor}/pkgs/harbor-kmod/intree.nix" { } {
+      inherit (pkgs.linuxPackages.kernel) src;
+    })
     {
       name = "river-ethernet";
       patch = null;
@@ -273,30 +283,39 @@ in
           IP_PNP_DHCP = yes;
           WATCHDOG = yes;
           WATCHDOG_CORE = yes;
+          DRM = yes;
+          DRM_KMS_HELPER = yes;
+          HARBOR = yes;
+          HARBOR_SDIO = yes;
+          HARBOR_ETHERNET = yes;
+          HARBOR_WATCHDOG = yes;
+          HARBOR_DISPLAY = yes;
+          HARBOR_I2C = yes;
+          HARBOR_SPI_FLASH = yes;
+          HARBOR_POWER = yes;
+          DRM_FBDEV_EMULATION = yes;
+          VT = yes;
+          FRAMEBUFFER_CONSOLE = yes;
+          I2C = yes;
+          I2C_CHARDEV = yes;
+          I2C_MUX = yes;
+          I2C_MUX_PCA954x = yes;
+          MTD_CMDLINE_PARTS = yes;
+          DMI = yes;
+          DMI_SYSFS = yes;
         };
     }
   ];
 
   # The initrd unpacks for more than ten minutes on this core, so the image
-  # has none. The SD host driver must then be in the kernel image. The source
-  # is the same file that harbor-kmod builds as a module.
-  boot.kernelPackages = pkgs.linuxPackages.extend (
-    _final: prev: {
-      kernel = prev.kernel.overrideAttrs (old: {
-        postPatch = (old.postPatch or "") + ''
-          cp ${pkgs.linuxPackages.harbor-kmod.src}/sdio/harbor_sdio.c drivers/mmc/host/
-          echo 'obj-$(CONFIG_MMC) += harbor_sdio.o' >> drivers/mmc/host/Makefile
-          cp ${pkgs.linuxPackages.harbor-kmod.src}/ethernet/harbor_eth.c drivers/net/ethernet/
-          echo 'obj-$(CONFIG_PHYLIB) += harbor_eth.o' >> drivers/net/ethernet/Makefile
-          cp ${pkgs.linuxPackages.harbor-kmod.src}/watchdog/harbor_wdt.c drivers/watchdog/
-          echo 'obj-$(CONFIG_WATCHDOG) += harbor_wdt.o' >> drivers/watchdog/Makefile
-        '';
-      });
-    }
-  );
+  # has none. The Harbor drivers are therefore in the kernel image.
   hardware.river.builtinModules = [
+    "harbor_display"
     "harbor_eth"
+    "harbor_i2c"
+    "harbor_power"
     "harbor_sdio"
+    "harbor_spi_flash"
     "harbor_wdt"
   ];
 
