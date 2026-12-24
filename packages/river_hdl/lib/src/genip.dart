@@ -1292,6 +1292,12 @@ class RiverGenIpConfig {
   /// Address of the on-chip boot ROM (maskrom / boot demo).
   static const int bootRomBase = 0x00010000;
 
+  /// Address of the i2c controller that a kc705 build adds when the SPD
+  /// reader and the adv7511 share the i2c bus. Its window is
+  /// [kc705I2cSize] bytes.
+  static const int kc705I2cBase = 0x10007000;
+  static const int kc705I2cSize = 0x1000;
+
   /// Diagnostic: the baked `ddrtest` writes/reads ONLY the first DRAM word
   /// (isolates a broken read path from BL8-line DM-mask clobber).
   final bool ddrSingleWord;
@@ -2449,6 +2455,15 @@ class RiverGenIpConfig {
         .where((d) => d.type == 'display' && d.params?.out == null)
         .firstOrNull;
     HarborSdram? scanoutSdram;
+    // An adv7511 display scans the first dram. When that dram reads an SPD,
+    // the SPD reader shares the i2c bus of the display, so the dram does not
+    // make the i2c pads.
+    final adv7511 = mmioDevices.any(
+      (d) => d.type == 'display' && d.params?.out == 'adv7511',
+    );
+    final scanDram = memories.indexWhere((m) => m.type == 'dram');
+    HarborDdr3? scanDdr;
+    HarborDdr3? spdDdr;
     for (var i = 0; i < memories.length; i++) {
       final mem = memories[i];
       final board = mem.ddrBoard;
@@ -2472,6 +2487,7 @@ class RiverGenIpConfig {
             name: '${mem.type}_$i',
           );
           soc.addPeripheral(ddr);
+          if (i == scanDram) scanDdr = ddr;
           // The behavioral DRAM is a host-side C++ mmap model, so route its
           // wishbone memory bus to the top for the model to drive, the same
           // split-port exposure the SDIO card model uses.
@@ -2534,6 +2550,7 @@ class RiverGenIpConfig {
             name: '${mem.type}_$i',
           );
           soc.addPeripheral(ddr);
+          if (i == scanDram) scanDdr = ddr;
           if (mem.ddrParams?.runtimeTrain ?? false) {
             // The knob-ABI window is a second bus slave carved from the top
             // page of the DRAM aperture (usableSize excludes it).
@@ -2653,6 +2670,7 @@ class RiverGenIpConfig {
           name: '${mem.type}_$i',
         );
         soc.addPeripheral(ddr);
+        if (i == scanDram) scanDdr = ddr;
         if (mem.ddrParams?.runtimeTrain ?? false) {
           // The knob-ABI window is a second bus slave carved from the top page
           // of the DRAM aperture (usableSize excludes it). Map it explicitly.
@@ -2675,7 +2693,9 @@ class RiverGenIpConfig {
         for (final pad in padPorts) {
           soc.exposePin(ddr, pad, externalName: pad);
         }
-        if (board.config.spd != null) {
+        if (board.config.spd != null && adv7511 && i == scanDram) {
+          spdDdr = ddr;
+        } else if (board.config.spd != null) {
           // The SPD lines are open drain. The board has the pull ups.
           for (final line in ['scl', 'sda']) {
             soc.createPort('i2c_$line', PortDirection.inOut);
@@ -2883,33 +2903,39 @@ class RiverGenIpConfig {
     for (final dev in mmioDevices) {
       if (dev.type == 'reset') continue;
       if (dev.type == 'display' && dev.params?.out == 'adv7511') {
-        final dram = memories.firstWhere(
-          (m) => m.type == 'dram',
-          orElse: () => throw ArgumentError(
-            'Device "${dev.name}": out=adv7511 needs a dram memory to scan',
-          ),
-        );
-        // The SPD reader and the ADV7511 setup both drive the i2c pads. genip
-        // does not join them on a shared i2c bus yet.
-        if (dram.ddrBoard?.config.spd != null) {
+        if (scanDram < 0) {
           throw ArgumentError(
-            'Device "${dev.name}": out=adv7511 and the spd reader of the dram '
-            'both need the i2c pads, and an i2c arbiter is not available',
+            'Device "${dev.name}": out=adv7511 needs a dram memory to scan',
           );
         }
+        final dram = memories[scanDram];
         // The 8 bit ADV7511 status stays off the pins. Register 0x78 of the
         // display has it, and led[0] shows the ready bit.
         final display = soc.addFabricScanoutDisplay(
-          memory: BusAddressRange(dram.address, dram.size),
+          // A DDR3 can keep the top of the dram for its own windows.
+          memory: BusAddressRange(
+            dram.address,
+            scanDdr?.usableSize ?? dram.size,
+          ),
           timing: const HarborDisplayTiming.xga1024x768(),
           formats: const [HarborPixelFormat.rgb565],
           baseAddress: dev.address,
           output: HarborDisplayInterface.adv7511,
           adv7511StatusPin: null,
+          sharedI2c: spdDdr != null,
           busAddressWidth: busConfig.addressWidth,
           busDataWidth: busConfig.dataWidth,
           name: dev.name,
         );
+        if (spdDdr != null) {
+          _shareKc705I2c(
+            soc,
+            spdDdr,
+            display,
+            busAddressWidth: busConfig.addressWidth,
+            busDataWidth: busConfig.dataWidth,
+          );
+        }
         peripheralsByName[dev.name] = display;
         _driveBoardLeds(soc, display.adv7511Ready);
         continue;
@@ -3295,6 +3321,56 @@ class RiverGenIpConfig {
     sync.input('dst_clk').srcConnection! <= clk;
     sync.input('dst_reset').srcConnection! <= reset;
     return sync.syncOut;
+  }
+
+  /// Puts the SPD reader of [ddr] and the ADV7511 initializer of [display]
+  /// on the arbitrated kc705 i2c bus. The display does not ask for the bus
+  /// before the SPD read is done.
+  void _shareKc705I2c(
+    HarborSoC soc,
+    HarborDdr3 ddr,
+    HarborScanoutDisplay display, {
+    required int busAddressWidth,
+    required int busDataWidth,
+  }) {
+    const end = kc705I2cBase + kc705I2cSize;
+    for (final (name, address, size) in [
+      for (final m in memories) (m.type, m.address, m.size),
+      for (final d in mmioDevices) (d.name, d.address, d.effectiveSize),
+    ]) {
+      if (address < end && kc705I2cBase < address + size) {
+        throw ArgumentError(
+          'Device "$name" overlaps the shared i2c controller at '
+          '0x${kc705I2cBase.toRadixString(16)}',
+        );
+      }
+    }
+    final i2c = soc.addSharedI2c(
+      baseAddress: kc705I2cBase,
+      display: null,
+      spareMasters: 2,
+      devices: kc705I2cDevices,
+      busAddressWidth: busAddressWidth,
+      busDataWidth: busDataWidth,
+    );
+    final spdDone = _syncToFabric(soc, ddr.output('spd_done'), 'spd_done');
+    final spd = i2c.connectMaster(
+      0,
+      request: ~spdDone,
+      sclOe: _syncToFabric(soc, ddr.output('i2c_scl_oe'), 'spd_scl_oe'),
+      sdaOe: _syncToFabric(soc, ddr.output('i2c_sda_oe'), 'spd_sda_oe'),
+    );
+    ddr.input('i2c_scl_in').srcConnection! <= spd.sclIn;
+    ddr.input('i2c_sda_in').srcConnection! <= spd.sdaIn;
+    final adv = i2c.connectMaster(
+      1,
+      request: display.output('adv_i2c_request') & spdDone,
+      sclOe: display.output('adv_scl_oe'),
+      sdaOe: display.output('adv_sda_oe'),
+    );
+    display.input('adv_i2c_grant').srcConnection! <= adv.grant;
+    display.input('adv_scl_in').srcConnection! <= adv.sclIn;
+    display.input('adv_sda_in').srcConnection! <= adv.sdaIn;
   }
 
   /// Returns mtime of [clint] on the core clock.
