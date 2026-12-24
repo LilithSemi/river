@@ -271,7 +271,7 @@ in
         clockFreq = 75000000;
         oscFreq = 200000000;
         memories = [
-          "0x20000000:16M:flash:kc705"
+          "0x20000000:16M:flash:kc705:ctrl=0x10009000"
           "0x08000000:64K:sram"
           "0x80000000:1G:dram:kc705:train=hw"
         ];
@@ -279,6 +279,7 @@ in
           "sdio:0x10001000:dma=true,samplefall=false,cd-inverted=true"
           "debug-jtag:triggers=4,rcp=true"
           "ethernet:0x10002000:phy=gmii"
+          "display:0x10006000:out=adv7511"
         ];
         bootProgram = "xipboot";
         pins = [
