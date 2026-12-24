@@ -294,20 +294,26 @@ pub const NetUp = struct {
     ip: u32,
     prefix: u8,
     gw: u32,
+    /// The host makes the session token, because the board has no source of
+    /// random bits. An all-zero token is not valid.
+    token: [token_len]u8,
 
     pub const Mode = enum(u8) { dhcp = 0, static = 1 };
 
-    pub const size = 10;
+    pub const size = 10 + token_len;
 
     pub fn read(bytes: []const u8) ParseError!NetUp {
         try checkLen(bytes, size);
         if (bytes.len != size or bytes[5] > 32) return error.Invalid;
         const mode = std.enums.fromInt(Mode, bytes[0]) orelse return error.Invalid;
+        const token = bytes[10..size].*;
+        if (std.mem.allEqual(u8, &token, 0)) return error.Invalid;
         return .{
             .mode = mode,
             .ip = std.mem.readInt(u32, bytes[1..5], .little),
             .prefix = bytes[5],
             .gw = std.mem.readInt(u32, bytes[6..10], .little),
+            .token = token,
         };
     }
 
@@ -315,10 +321,12 @@ pub const NetUp = struct {
     pub fn write(self: NetUp, out: []u8) usize {
         assert(out.len >= size);
         assert(self.prefix <= 32);
+        assert(!std.mem.allEqual(u8, &self.token, 0));
         out[0] = @backingInt(self.mode);
         std.mem.writeInt(u32, out[1..5], self.ip, .little);
         out[5] = self.prefix;
         std.mem.writeInt(u32, out[6..10], self.gw, .little);
+        out[10..size].* = self.token;
         return size;
     }
 };
@@ -672,8 +680,14 @@ test "reset drops a partial frame so the next frame decodes" {
     try testing.expectEqual(@as(u16, 6), feedAll(&dec, out[0..n]).?.seq);
 }
 
-test "NetUp round trips and rejects a bad mode or prefix" {
-    const up: NetUp = .{ .mode = .static, .ip = 0xC0A80132, .prefix = 24, .gw = 0xC0A80101 };
+test "NetUp round trips and rejects a bad mode, prefix or token" {
+    const up: NetUp = .{
+        .mode = .static,
+        .ip = 0xC0A80132,
+        .prefix = 24,
+        .gw = 0xC0A80101,
+        .token = .{ 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef },
+    };
     var out: [NetUp.size]u8 = undefined;
     try testing.expectEqual(@as(usize, NetUp.size), up.write(&out));
     try testing.expectEqual(up, try NetUp.read(&out));
@@ -683,6 +697,9 @@ test "NetUp round trips and rejects a bad mode or prefix" {
     try testing.expectError(error.Invalid, NetUp.read(&bad));
     bad = out;
     bad[5] = 33;
+    try testing.expectError(error.Invalid, NetUp.read(&bad));
+    bad = out;
+    @memset(bad[10..], 0);
     try testing.expectError(error.Invalid, NetUp.read(&bad));
     try testing.expectError(error.Truncated, NetUp.read(out[0 .. NetUp.size - 1]));
 }
