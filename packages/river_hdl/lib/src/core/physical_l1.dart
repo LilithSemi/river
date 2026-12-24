@@ -310,30 +310,89 @@ class RiverPhysicalL1 extends Module {
     dcache.input('mem_rdata').srcConnection! <=
         result >>>
             [busAddr.getRange(0, laneBits), Const(0, width: 3)].swizzle();
-    final iEn = icache?.memEn ?? Const(0);
-    final dEn = dcache.memEn;
+    // On a flush a cache drops its refill and then waits for the answer to
+    // it. A refill that the stage did not take before the flush is held here
+    // until it is taken, so that the answer comes.
+    final take = (~active & ~done).named('memoryTake');
+    final iHeld = Logic(name: 'iRefillHeld');
+    final iHeldAddr = Logic(name: 'iRefillAddr', width: aw);
+    final iHeldLen = Logic(name: 'iRefillLen', width: harborL1MemLenWidth);
+    final dHeld = Logic(name: 'dRefillHeld');
+    final dHeldAddr = Logic(name: 'dRefillAddr', width: aw);
+    final dHeldLen = Logic(name: 'dRefillLen', width: harborL1MemLenWidth);
+    final dHeldSize = Logic(name: 'dRefillSize', width: 3);
+    final iRaw = icache?.memEn ?? Const(0);
+    final dRead = (dcache.memEn & ~dcache.memWe).named('dRefill');
+    final iEn = (iRaw | iHeld).named('iRequest');
+    final dEn = (dcache.memEn | dHeld).named('dRequest');
+    final iAddr = mux<Logic>(
+      iHeld,
+      iHeldAddr,
+      icache == null ? addr : low(icache.memAddr),
+    );
+    final iLen = mux<Logic>(
+      iHeld,
+      iHeldLen,
+      icache?.memLen ?? Const(0, width: harborL1MemLenWidth),
+    );
+    final dAddr = mux<Logic>(dHeld, dHeldAddr, low(dcache.memAddr));
+    final dLen = mux<Logic>(dHeld, dHeldLen, dcache.memLen);
+    final dSize = mux<Logic>(dHeld, dHeldSize, dcache.memSize);
+    final dWe = ~dHeld & dcache.memWe;
+    final iServed = ((active | done) & owner.eq(1)).named('iServed');
+    final dServed = ((active | done) & owner.eq(2)).named('dServed');
+    final iTake = (take & iEn).named('iTake');
+    final dTake = (take & ~iEn & dEn).named('dTake');
+    Sequential(clk, [
+      If(
+        reset,
+        then: [iHeld < 0, dHeld < 0],
+        orElse: [
+          If(
+            iTake,
+            then: [iHeld < 0],
+            orElse: [
+              If(
+                iRaw & flush & ~iServed & ~iHeld,
+                then: [iHeld < 1, iHeldAddr < iAddr, iHeldLen < iLen],
+              ),
+            ],
+          ),
+          If(
+            dTake,
+            then: [dHeld < 0],
+            orElse: [
+              If(
+                dRead &
+                    dcache.input('flush').srcConnection! &
+                    ~dServed &
+                    ~dHeld,
+                then: [
+                  dHeld < 1,
+                  dHeldAddr < dAddr,
+                  dHeldLen < dLen,
+                  dHeldSize < dSize,
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    ]);
     final bypassEn = valid & bypass;
     final request = iEn | dEn | bypassEn;
-    final requestAddr = mux<Logic>(
-      iEn,
-      icache == null ? addr : low(icache.memAddr),
-      mux<Logic>(dEn, low(dcache.memAddr), addr),
-    );
-    final requestWrite = mux<Logic>(
-      iEn,
-      Const(0),
-      mux<Logic>(dEn, dcache.memWe, write),
-    );
+    final requestAddr = mux<Logic>(iEn, iAddr, mux<Logic>(dEn, dAddr, addr));
+    final requestWrite = mux<Logic>(iEn, Const(0), mux<Logic>(dEn, dWe, write));
     final requestData = mux<Logic>(dEn, dcache.memWdata, data);
     final requestSize = mux<Logic>(
       iEn,
       Const(laneBits, width: 3),
-      mux<Logic>(dEn, dcache.memSize, size),
+      mux<Logic>(dEn, dSize, size),
     );
     final requestLen = mux<Logic>(
       iEn,
-      icache?.memLen ?? Const(0, width: harborL1MemLenWidth),
-      mux<Logic>(dEn, dcache.memLen, Const(0, width: harborL1MemLenWidth)),
+      iLen,
+      mux<Logic>(dEn, dLen, Const(0, width: harborL1MemLenWidth)),
     );
     final lastBeat = beat.eq(busLen);
     Sequential(clk, [
