@@ -26,8 +26,26 @@ pub const Type = enum(u8) {
     blk_read = 3,
     blk_hash = 4,
     reboot = 5,
+    net_up = 6,
+    hello = 7,
+    blk_stream = 8,
     ok = 0x80,
     err = 0x81,
+};
+
+pub const ErrCode = enum(u16) {
+    bad_request = 1,
+    bad_length = 2,
+    no_device = 3,
+    io = 4,
+    too_large = 5,
+    out_of_range = 6,
+    not_a_request = 7,
+    no_link = 8,
+    no_lease = 9,
+    bad_token = 10,
+    not_open = 11,
+    _,
 };
 
 pub const ParseError = error{ Truncated, Invalid };
@@ -217,20 +235,143 @@ pub const BlkHash = struct {
     }
 };
 
+/// The block data of a BLK_STREAM follows the frame as raw bytes, after zero
+/// pad bytes that put its first byte at a stream offset that is a multiple of
+/// 4. The stream offset counts from the first byte of the connection.
+pub const BlkStream = struct {
+    dev: u8,
+    lba: u64,
+    count: u32,
+
+    const Impl = DevRange(BlkStream);
+
+    pub const block_len = 512;
+
+    pub fn read(bytes: []const u8) ParseError!BlkStream {
+        return Impl.read(bytes);
+    }
+
+    /// `out` must hold 13 bytes.
+    pub fn write(self: BlkStream, out: []u8) usize {
+        return Impl.write(self, out);
+    }
+
+    /// The pad bytes after a frame that ends at `stream_offset`.
+    pub fn pad(stream_offset: u64) u2 {
+        return @truncate(0 -% stream_offset);
+    }
+};
+
 pub const Reboot = struct {
-    stay_rcp: bool,
+    mode: Mode,
+
+    pub const Mode = enum(u8) {
+        normal = 0,
+        stay_rcp = 1,
+        /// The board leaves RCP and starts its shell with no reset.
+        shell = 2,
+    };
 
     pub fn read(bytes: []const u8) ParseError!Reboot {
         try checkLen(bytes, 1);
-        if (bytes.len != 1 or bytes[0] > 1) return error.Invalid;
-        return .{ .stay_rcp = bytes[0] == 1 };
+        if (bytes.len != 1) return error.Invalid;
+        const mode = std.enums.fromInt(Mode, bytes[0]) orelse return error.Invalid;
+        return .{ .mode = mode };
     }
 
     /// `out` must hold 1 byte.
     pub fn write(self: Reboot, out: []u8) usize {
         assert(out.len >= 1);
-        out[0] = @intFromBool(self.stay_rcp);
+        out[0] = @backingInt(self.mode);
         return 1;
+    }
+};
+
+pub const token_len = 16;
+
+pub const NetUp = struct {
+    mode: Mode,
+    ip: u32,
+    prefix: u8,
+    gw: u32,
+
+    pub const Mode = enum(u8) { dhcp = 0, static = 1 };
+
+    pub const size = 10;
+
+    pub fn read(bytes: []const u8) ParseError!NetUp {
+        try checkLen(bytes, size);
+        if (bytes.len != size or bytes[5] > 32) return error.Invalid;
+        const mode = std.enums.fromInt(Mode, bytes[0]) orelse return error.Invalid;
+        return .{
+            .mode = mode,
+            .ip = std.mem.readInt(u32, bytes[1..5], .little),
+            .prefix = bytes[5],
+            .gw = std.mem.readInt(u32, bytes[6..10], .little),
+        };
+    }
+
+    /// `out` must hold `size` bytes.
+    pub fn write(self: NetUp, out: []u8) usize {
+        assert(out.len >= size);
+        assert(self.prefix <= 32);
+        out[0] = @backingInt(self.mode);
+        std.mem.writeInt(u32, out[1..5], self.ip, .little);
+        out[5] = self.prefix;
+        std.mem.writeInt(u32, out[6..10], self.gw, .little);
+        return size;
+    }
+};
+
+/// The OK reply to NET_UP.
+pub const NetUpReply = struct {
+    ip: u32,
+    prefix: u8,
+    gw: u32,
+    port: u16,
+    token: [token_len]u8,
+
+    pub const size = 11 + token_len;
+
+    pub fn read(bytes: []const u8) ParseError!NetUpReply {
+        try checkLen(bytes, size);
+        if (bytes.len != size or bytes[4] > 32) return error.Invalid;
+        return .{
+            .ip = std.mem.readInt(u32, bytes[0..4], .little),
+            .prefix = bytes[4],
+            .gw = std.mem.readInt(u32, bytes[5..9], .little),
+            .port = std.mem.readInt(u16, bytes[9..11], .little),
+            .token = bytes[11..size].*,
+        };
+    }
+
+    /// `out` must hold `size` bytes.
+    pub fn write(self: NetUpReply, out: []u8) usize {
+        assert(out.len >= size);
+        assert(self.prefix <= 32);
+        std.mem.writeInt(u32, out[0..4], self.ip, .little);
+        out[4] = self.prefix;
+        std.mem.writeInt(u32, out[5..9], self.gw, .little);
+        std.mem.writeInt(u16, out[9..11], self.port, .little);
+        out[11..size].* = self.token;
+        return size;
+    }
+};
+
+pub const Hello = struct {
+    token: [token_len]u8,
+
+    pub fn read(bytes: []const u8) ParseError!Hello {
+        try checkLen(bytes, token_len);
+        if (bytes.len != token_len) return error.Invalid;
+        return .{ .token = bytes[0..token_len].* };
+    }
+
+    /// `out` must hold 16 bytes.
+    pub fn write(self: Hello, out: []u8) usize {
+        assert(out.len >= token_len);
+        out[0..token_len].* = self.token;
+        return token_len;
     }
 };
 
@@ -469,11 +610,12 @@ test "BlkRead and BlkHash round trip and reject a wrong length" {
 
 test "Reboot round trips and rejects a bad flag" {
     var out: [1]u8 = undefined;
-    _ = (Reboot{ .stay_rcp = true }).write(&out);
-    try testing.expect((try Reboot.read(&out)).stay_rcp);
-    _ = (Reboot{ .stay_rcp = false }).write(&out);
-    try testing.expect(!(try Reboot.read(&out)).stay_rcp);
-    try testing.expectError(error.Invalid, Reboot.read(&.{2}));
+    inline for (.{ Reboot.Mode.normal, Reboot.Mode.stay_rcp, Reboot.Mode.shell }) |mode| {
+        _ = (Reboot{ .mode = mode }).write(&out);
+        try testing.expectEqual(mode, (try Reboot.read(&out)).mode);
+    }
+    try testing.expectEqual(@as(u8, 2), out[0]);
+    try testing.expectError(error.Invalid, Reboot.read(&.{3}));
     try testing.expectError(error.Truncated, Reboot.read(&.{}));
 }
 
@@ -528,4 +670,50 @@ test "reset drops a partial frame so the next frame decodes" {
     dec.reset();
     try testing.expectEqual(@as(usize, 0), dec.len);
     try testing.expectEqual(@as(u16, 6), feedAll(&dec, out[0..n]).?.seq);
+}
+
+test "NetUp round trips and rejects a bad mode or prefix" {
+    const up: NetUp = .{ .mode = .static, .ip = 0xC0A80132, .prefix = 24, .gw = 0xC0A80101 };
+    var out: [NetUp.size]u8 = undefined;
+    try testing.expectEqual(@as(usize, NetUp.size), up.write(&out));
+    try testing.expectEqual(up, try NetUp.read(&out));
+
+    var bad = out;
+    bad[0] = 2;
+    try testing.expectError(error.Invalid, NetUp.read(&bad));
+    bad = out;
+    bad[5] = 33;
+    try testing.expectError(error.Invalid, NetUp.read(&bad));
+    try testing.expectError(error.Truncated, NetUp.read(out[0 .. NetUp.size - 1]));
+}
+
+test "NetUpReply and Hello round trip with the same token" {
+    const token: [token_len]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const reply: NetUpReply = .{ .ip = 0xC0A801C0, .prefix = 24, .gw = 0xC0A80101, .port = 7700, .token = token };
+    var out: [NetUpReply.size]u8 = undefined;
+    try testing.expectEqual(@as(usize, NetUpReply.size), reply.write(&out));
+    const got = try NetUpReply.read(&out);
+    try testing.expectEqual(reply, got);
+
+    var hello: [token_len]u8 = undefined;
+    _ = (Hello{ .token = got.token }).write(&hello);
+    try testing.expectEqualSlices(u8, &token, &(try Hello.read(&hello)).token);
+    try testing.expectError(error.Truncated, Hello.read(hello[0 .. token_len - 1]));
+}
+
+test "BlkStream pad puts the data on a 4-byte stream offset" {
+    for (0..9) |end| {
+        const offset: u64 = end;
+        try testing.expectEqual(@as(u64, 0), (offset + BlkStream.pad(offset)) % 4);
+    }
+    try testing.expectEqual(@as(u2, 1), BlkStream.pad(header_len + 13 + trailer_len));
+}
+
+test "ErrCode values match the board" {
+    try testing.expectEqual(@as(u16, 8), @backingInt(ErrCode.no_link));
+    try testing.expectEqual(@as(u16, 11), @backingInt(ErrCode.not_open));
+}
+
+test {
+    _ = @import("proto_vectors.zig");
 }
