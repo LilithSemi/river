@@ -322,6 +322,21 @@
                 harborKexts = inputs.harbor.packages.${system}.harbor-kexts-riscv64;
               };
 
+              # PureDarwin riscv64 on the same SD card boot chain. Weir boots
+              # the xnu-loader Image.
+              mkPuredarwinSdcard =
+                name: ip:
+                import ./nix/puredarwin-sdcard.nix {
+                  inherit pkgs;
+                  baseImage = inputs.puredarwin.packages.${system}.image-riscv64-virt-minimal;
+                  loader = inputs.puredarwin.inputs.xnu-loader.packages.${system}.kernel-riscv64;
+                  initrd = import ./nix/puredarwin-initrd.nix {
+                    inherit pkgs;
+                    kc = mkPuredarwinKc;
+                    bootArgs = "-v debug=0x14e serial=3 keepsyms=1 wdt=-1 boot-uuid=6F1C2B8E-4D3A-4E5F-9A7B-1C2D3E4F5A6B";
+                  };
+                };
+
               mkDevicePackages =
                 name: cfg:
                 let
@@ -347,12 +362,7 @@
                   "${name}-mixos-sdcard" = mkMixosSdcard name;
                   "${name}-nixos-sdcard" = mkNixosSdcard name ip;
                   "${name}-finix-sdcard" = mkFinixSdcard name ip;
-                  "${name}-puredarwin-kc" = mkPuredarwinKc;
-                  "${name}-puredarwin-initrd" = import ./nix/puredarwin-initrd.nix {
-                    inherit pkgs;
-                    kc = mkPuredarwinKc;
-                    bootArgs = "-v debug=0x14e serial=3 keepsyms=1 wdt=-1 boot-uuid=6F1C2B8E-4D3A-4E5F-9A7B-1C2D3E4F5A6B";
-                  };
+                  "${name}-puredarwin-sdcard" = mkPuredarwinSdcard name ip;
                 }
                 // lib.optionalAttrs (isAsic ip) {
                   "${name}-tapeout" = tapeout;
