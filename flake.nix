@@ -316,6 +316,12 @@
                   ];
                 }).config.system.build.image;
 
+              mkPuredarwinKc = import ./nix/puredarwin-kc.nix {
+                inherit pkgs system;
+                puredarwin = inputs.puredarwin;
+                harborKexts = inputs.harbor.packages.${system}.harbor-kexts-riscv64;
+              };
+
               mkDevicePackages =
                 name: cfg:
                 let
@@ -341,6 +347,7 @@
                   "${name}-mixos-sdcard" = mkMixosSdcard name;
                   "${name}-nixos-sdcard" = mkNixosSdcard name ip;
                   "${name}-finix-sdcard" = mkFinixSdcard name ip;
+                  "${name}-puredarwin-kc" = mkPuredarwinKc;
                 }
                 // lib.optionalAttrs (isAsic ip) {
                   "${name}-tapeout" = tapeout;
