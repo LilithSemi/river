@@ -16,6 +16,7 @@
     };
     openxc7.url = "github:openXC7/toolchain-nix";
     finix.url = "github:finix-community/finix";
+    puredarwin.url = "git+https://github.com/PureDarwin/PureDarwin?shallow=1&submodules=1";
     weir = {
       url = "git+https://git.lilithsemi.com/LilithSemi/weir";
       inputs = {
@@ -29,6 +30,7 @@
       url = "git+https://git.lilithsemi.com/LilithSemi/harbor?ref=feat/update-rohd";
       inputs = {
         nixpkgs.follows = "nixpkgs";
+        pure-darwin.follows = "puredarwin";
         flakever.follows = "flakever";
         treefmt-nix.follows = "treefmt-nix";
       };
