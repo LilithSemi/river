@@ -348,6 +348,11 @@
                   "${name}-nixos-sdcard" = mkNixosSdcard name ip;
                   "${name}-finix-sdcard" = mkFinixSdcard name ip;
                   "${name}-puredarwin-kc" = mkPuredarwinKc;
+                  "${name}-puredarwin-initrd" = import ./nix/puredarwin-initrd.nix {
+                    inherit pkgs;
+                    kc = mkPuredarwinKc;
+                    bootArgs = "-v debug=0x14e serial=3 keepsyms=1 wdt=-1 boot-uuid=6F1C2B8E-4D3A-4E5F-9A7B-1C2D3E4F5A6B";
+                  };
                 }
                 // lib.optionalAttrs (isAsic ip) {
                   "${name}-tapeout" = tapeout;
