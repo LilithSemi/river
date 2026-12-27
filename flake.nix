@@ -91,6 +91,13 @@
 
           inherit (pkgs) buildDartApplication;
 
+          riscv-formal-src = pkgs.fetchFromGitHub {
+            owner = "YosysHQ";
+            repo = "riscv-formal";
+            rev = "c992aa61fdfe0846c5ed90324c596202a1c69b76";
+            hash = "sha256-Si+kYB1RsscguKu0WcUxrp/haupWxe5kWTq/8ARktyU=";
+          };
+
           inherit (import ./nix/common-dart.nix lib)
             pubspecLock
             gitHashes
@@ -411,6 +418,8 @@
                   mkdir -p bin
                 '';
               };
+
+              inherit riscv-formal-src;
             }
             // lib.foldl' (acc: name: acc // mkDevicePackages name devices.${name}) { } (
               builtins.attrNames devices
@@ -431,6 +440,24 @@
               pkgsCross.riscv32-embedded.stdenv.cc
               pkgsCross.riscv64-embedded.stdenv.cc
             ];
+          };
+
+          # Formal verification tools. RISCV_FORMAL points at the pinned checks.
+          devShells.formal = pkgs.mkShell {
+            packages = with pkgs; [
+              dart
+              yosys
+              sby
+              bitwuzla
+              yices
+              spike
+              sail-riscv
+              mcy
+              python3
+              gnumake
+              pkgsCross.riscv64-embedded.stdenv.cc
+            ];
+            RISCV_FORMAL = "${riscv-formal-src}";
           };
 
           legacyPackages = pkgs;
