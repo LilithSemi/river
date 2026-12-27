@@ -415,6 +415,34 @@ abstract class ExecutionUnit extends Module {
   /// cycles (enable low, wait for the row, work) instead of one.
   final bool microcodePrefetch;
 
+  /// Give the RVFI operand outputs. Each take output is high for one cycle
+  /// after the unit takes the value of rs1 or rs2 as an operand, and the data
+  /// output holds that value.
+  final bool rvfi;
+  Logic? _rvfiTake1;
+  Logic? _rvfiData1;
+  Logic? _rvfiTake2;
+  Logic? _rvfiData2;
+
+  /// Records [value] as the rs1 operand, or as the rs2 operand when [second].
+  List<Conditional> rvfiTake(bool second, Logic value) => !rvfi
+      ? const []
+      : second
+      ? [_rvfiTake2! < 1, _rvfiData2! < value]
+      : [_rvfiTake1! < 1, _rvfiData1! < value];
+
+  /// Records [value] as the operand of the read field [source] when it is rs1
+  /// or rs2 and [plain] is high.
+  List<Conditional> rvfiTakeField(Logic source, Logic plain, Logic value) {
+    if (!rvfi) return const [];
+    Logic field(int code) =>
+        source.eq(Const(code, width: source.width)) & plain;
+    return [
+      If(field(MicroOpField.rs1), then: rvfiTake(false, value)),
+      If(field(MicroOpField.rs2), then: rvfiTake(true, value)),
+    ];
+  }
+
   late final Logic clk;
   late final Logic currentSp;
   late final Logic currentPc;
@@ -927,9 +955,16 @@ abstract class ExecutionUnit extends Module {
     int counterWidth = 32,
     this.microcodePrefetch = false,
     this.staticInstructions = const [],
+    this.rvfi = false,
     super.name = 'river_execution_unit',
   }) {
     this.clk = clk = addInput('clk', clk);
+    if (rvfi) {
+      _rvfiTake1 = addOutput('rvfiRs1Take');
+      _rvfiData1 = addOutput('rvfiRs1Data', width: mxlen.size);
+      _rvfiTake2 = addOutput('rvfiRs2Take');
+      _rvfiData2 = addOutput('rvfiRs2Data', width: mxlen.size);
+    }
 
     reset = addInput('reset', reset);
     enable = addInput('enable', enable);
@@ -2081,6 +2116,7 @@ abstract class ExecutionUnit extends Module {
 
     Sequential(clk, [
       ...rowFallback,
+      if (rvfi) ...[_rvfiTake1! < 0, _rvfiTake2! < 0],
       If(
         reset,
         then: [
@@ -2685,6 +2721,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     super.counterWidth,
     super.staticInstructions,
     super.microcodePrefetch,
+    super.rvfi,
     super.name = 'river_dynamic_execution_unit',
   }) : super(microcodeRead: microcodeRead);
 
@@ -3846,6 +3883,10 @@ class DynamicExecutionUnit extends ExecutionUnit {
     // The source of a register read holds a field code. The second port also
     // serves field code 3, as before.
     final readSrcField = mop['ReadRegister']!['source']!;
+    // A read row of an integer register at its field, with no offset.
+    final rowPlainRead = rvfi
+        ? ~mop['ReadRegister']!['fp']! & mop['ReadRegister']!['offset']!.eq(0)
+        : Const(0);
     final readIsRs2 =
         readSrcField.eq(Const(MicroOpField.rs2, width: readSrcField.width)) |
         readSrcField.eq(Const(MicroOpSource.rs2, width: readSrcField.width));
@@ -4195,6 +4236,16 @@ class DynamicExecutionUnit extends ExecutionUnit {
                         fields['rs2']!.zeroExtend(mxlen.size),
                       )
                     : fields['rs2']!.zeroExtend(mxlen.size)),
+            if (spShadow && rvfi) ...[
+              If(
+                startsRs1 & rs1Index.eq(Const(Register.x2.value, width: 5)),
+                then: rvfiTake(false, currentSp),
+              ),
+              If(
+                thenRs2 & rs2Index.eq(Const(Register.x2.value, width: 5)),
+                then: rvfiTake(true, currentSp),
+              ),
+            ],
             rd < fields['rd']!.zeroExtend(mxlen.size),
             imm < fields['imm']!.zeroExtend(mxlen.size),
             nextPc < headerPc!,
@@ -4208,11 +4259,17 @@ class DynamicExecutionUnit extends ExecutionUnit {
               // field starts in this cycle.
               If(
                 startsRs1 & usesPort(rs1Index) & hit1!,
-                then: [rs1 < pass(rs1Read.data, rs1Index)],
+                then: [
+                  rs1 < pass(rs1Read.data, rs1Index),
+                  if (rvfi) ...rvfiTake(false, pass(rs1Read.data, rs1Index)),
+                ],
               ),
               If(
                 thenRs2 & usesPort(rs2Index) & hit2!,
-                then: [rs2 < pass(rs2Read.data, rs2Index)],
+                then: [
+                  rs2 < pass(rs2Read.data, rs2Index),
+                  if (rvfi) ...rvfiTake(true, pass(rs2Read.data, rs2Index)),
+                ],
               ),
               rs1Read.en < startsRs1 & usesPort(rs1Index) & ~hit1,
               rs2Read.en < thenRs2 & usesPort(rs2Index) & ~hit2,
@@ -4235,11 +4292,19 @@ class DynamicExecutionUnit extends ExecutionUnit {
           Iff((rs1Read.en & startsRs1) | (rs2Read.en & thenRs2), [
             If(
               rs1Read.en & startsRs1 & rs1Read.done & rs1Read.valid,
-              then: [rs1 < rs1Read.data, rs1Read.en < 0],
+              then: [
+                rs1 < rs1Read.data,
+                rs1Read.en < 0,
+                ...rvfiTake(false, rs1Read.data),
+              ],
             ),
             If(
               rs2Read.en & thenRs2 & rs2Read.done & rs2Read.valid,
-              then: [rs2 < rs2Read.data, rs2Read.en < 0],
+              then: [
+                rs2 < rs2Read.data,
+                rs2Read.en < 0,
+                ...rvfiTake(true, rs2Read.data),
+              ],
             ),
           ]),
         ],
@@ -4299,6 +4364,11 @@ class DynamicExecutionUnit extends ExecutionUnit {
                             rs1Read.data,
                             codes: intReadCodes(false),
                           ),
+                          ...rvfiTakeField(
+                            mop['ReadRegister']!['source']!,
+                            rowPlainRead,
+                            rs1Read.data,
+                          ),
                           _stepNext(mopStep),
                           microcodeRead.en < 0,
                           rs1Read.en < 0,
@@ -4324,6 +4394,11 @@ class DynamicExecutionUnit extends ExecutionUnit {
                     mop['ReadRegister']!['source']!,
                     rs2Read.data,
                     codes: intReadCodes(true),
+                  ),
+                  ...rvfiTakeField(
+                    mop['ReadRegister']!['source']!,
+                    rowPlainRead,
+                    rs2Read.data,
                   ),
                   _stepNext(mopStep),
                   microcodeRead.en < 0,
@@ -4676,6 +4751,11 @@ class DynamicExecutionUnit extends ExecutionUnit {
                           [
                             writeField(
                               mop['ReadRegister']!['source']!,
+                              currentSp,
+                            ),
+                            ...rvfiTakeField(
+                              mop['ReadRegister']!['source']!,
+                              rowPlainRead,
                               currentSp,
                             ),
                             _stepNext(mopStep),
@@ -5782,6 +5862,7 @@ class StaticExecutionUnit extends ExecutionUnit {
     super.fpRdPort,
     super.staticInstructions = const [],
     super.counterWidth = 32,
+    super.rvfi,
     super.name = 'river_static_execution_unit',
   });
 
@@ -5801,6 +5882,15 @@ class StaticExecutionUnit extends ExecutionUnit {
     required DataPortInterface rs2Read,
     required DataPortInterface rdWrite,
   }) {
+    // The vector and amocas arms read registers with no RVFI tap.
+    if (rvfi &&
+        microcode.isa.extensions.any(
+          (e) => e.name == 'V' || e.name == 'Zacas',
+        )) {
+      throw ArgumentError(
+        'rvfi does not support V or Zacas on the static execution unit.',
+      );
+    }
     final csrRead = this.csrRead;
     final csrWrite = this.csrWrite;
 
@@ -6673,6 +6763,12 @@ class StaticExecutionUnit extends ExecutionUnit {
                         ? fprs2Read!
                         : fprs1Read!)
                   : (mop.source == RiscVMicroOpField.rs2 ? rs2Read : rs1Read);
+              // The operand that RVFI reports, when this read is of rs1 or rs2.
+              final second = mop.source == RiscVMicroOpField.rs2;
+              final tapped =
+                  !isFp &&
+                  mop.offset == 0 &&
+                  (second || mop.source == RiscVMicroOpField.rs1);
               steps.add(
                 CaseItem(Const(i, width: maxLen.bitLength), [
                   // x2/sp shortcut only applies to the integer register
@@ -6686,6 +6782,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                       addr.eq(Const(Register.x2.value, width: 5)),
                       then: [
                         writeField(mop.source, currentSp),
+                        if (tapped) ...rvfiTake(second, currentSp),
                         mopStep < mopStep + 2,
                       ],
                       orElse: [
@@ -6709,7 +6806,13 @@ class StaticExecutionUnit extends ExecutionUnit {
                     mop.source,
                     readData + Const(mop.offset, width: mxlen.size),
                   ),
-                  If(port.done & port.valid, then: [mopStep < mopStep + 1]),
+                  If(
+                    port.done & port.valid,
+                    then: [
+                      mopStep < mopStep + 1,
+                      if (tapped) ...rvfiTake(second, readData),
+                    ],
+                  ),
                 ]),
               );
             } else if (mop is RiscVWriteRegister) {

@@ -615,7 +615,11 @@ class RiverCoreConfig {
     }
   }
 
-  RiverCoreConfig copyWith({bool? rvfi}) => RiverCoreConfig(
+  RiverCoreConfig copyWith({
+    bool? rvfi,
+    bool? decodedBuffer,
+    BranchPredictor? branchPredictor,
+  }) => RiverCoreConfig(
     vendorId: vendorId,
     archId: archId,
     impId: impId,
@@ -633,7 +637,7 @@ class RiverCoreConfig {
     microcodeEndInRow: microcodeEndInRow,
     microcodeStepBits: microcodeStepBits,
     microcodeAluBits: microcodeAluBits,
-    decodedBuffer: decodedBuffer,
+    decodedBuffer: decodedBuffer ?? this.decodedBuffer,
     fetchAhead: fetchAhead,
     fetchTlbEntries: fetchTlbEntries,
     dataTlbEntries: dataTlbEntries,
@@ -650,7 +654,7 @@ class RiverCoreConfig {
     prefetchFetch: prefetchFetch,
     prefetchDepth: prefetchDepth,
     fetchOutstanding: fetchOutstanding,
-    branchPredictor: branchPredictor,
+    branchPredictor: branchPredictor ?? this.branchPredictor,
     loadStoreQueue: loadStoreQueue,
     robDepth: robDepth,
     storeQueueDepth: storeQueueDepth,

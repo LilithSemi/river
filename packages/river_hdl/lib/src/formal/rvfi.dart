@@ -112,11 +112,11 @@ Logic _laneData(Logic data, Logic addr, int xlen) {
 
 /// Builds the RVFI trace of a core that retires one instruction at a time.
 ///
-/// The trace keeps a copy of the integer registers, so the source values are
-/// the values before the instruction. The copy takes each write to the
-/// register file at the commit of its instruction, or at once when [seed] is
-/// high. Memory fields use the aligned form: the address of the word, and
-/// masks and data at their byte lanes in the word.
+/// The source values are the operands that the execute unit takes: a pulse on
+/// [rs1Take] or [rs2Take] with the value. An instruction with no pulse reports
+/// address 0 and value 0. Writes when [seed] is high are not writes of an
+/// instruction. Memory fields use the aligned form: the address of the word,
+/// and masks and data at their byte lanes in the word.
 Map<String, Logic> rvfiTrace({
   required Logic clk,
   required Logic reset,
@@ -130,6 +130,10 @@ Map<String, Logic> rvfiTrace({
   required Logic pcWdata,
   required Logic rs1Addr,
   required Logic rs2Addr,
+  required Logic rs1Take,
+  required Logic rs1Data,
+  required Logic rs2Take,
+  required Logic rs2Data,
   required Logic rdEn,
   required Logic rdAddr,
   required Logic rdData,
@@ -201,34 +205,10 @@ Map<String, Logic> rvfiTrace({
     [writeLog2.slice(1, 0), writeData].concat(),
   );
 
-  final regs = [
-    Const(0, width: xlen),
-    for (var i = 1; i < 32; i++) Logic(name: 'rvfi_x$i', width: xlen),
-  ];
-  Sequential(clk, [
-    If(
-      reset,
-      then: [for (var i = 1; i < 32; i++) regs[i] < 0],
-      orElse: [
-        for (var i = 1; i < 32; i++)
-          If(
-            (seedIn & rdWrite & rdAddr.eq(i)) |
-                (commit & rd.seen & rd.addr.eq(i)),
-            then: [regs[i] < mux<Logic>(seedIn, rdData, rd.data)],
-          ),
-      ],
-    ),
-  ]);
-  Logic regAt(Logic addr, String name) {
-    final out = Logic(name: name, width: xlen);
-    Combinational([
-      Case(addr, [
-        for (var i = 0; i < 32; i++)
-          CaseItem(Const(i, width: 5), [out < regs[i]]),
-      ]),
-    ]);
-    return out;
-  }
+  // A pulse in the commit cycle is from the instruction that commits, and a
+  // pulse after the commit is from the next one.
+  final rs1 = hold('rs1', rs1Take, rs1Addr, rs1Data);
+  final rs2 = hold('rs2', rs2Take, rs2Addr, rs2Data);
 
   final (:order, :intr) = _retireState(
     clk,
@@ -255,12 +235,12 @@ Map<String, Logic> rvfiTrace({
     'rvfi_intr': retire & intr,
     'rvfi_mode': mode.slice(1, 0),
     'rvfi_ixl': Const(xlen == 64 ? 2 : 1, width: 2),
-    'rvfi_rs1_addr': rs1Addr,
-    'rvfi_rs2_addr': rs2Addr,
-    'rvfi_rs1_rdata': regAt(rs1Addr, 'rvfi_rs1Value'),
-    'rvfi_rs2_rdata': regAt(rs2Addr, 'rvfi_rs2Value'),
-    'rvfi_rd_addr': _gate(keep & rd.seen, rd.addr),
-    'rvfi_rd_wdata': _gate(keep & rd.seen, rd.data),
+    'rvfi_rs1_addr': _gate(rs1.seen, rs1.addr),
+    'rvfi_rs2_addr': _gate(rs2.seen, rs2.addr),
+    'rvfi_rs1_rdata': _gate(rs1.seen, rs1.data),
+    'rvfi_rs2_rdata': _gate(rs2.seen, rs2.data),
+    'rvfi_rd_addr': _gate(retire & rd.seen, rd.addr),
+    'rvfi_rd_wdata': _gate(retire & rd.seen, rd.data),
     'rvfi_pc_rdata': pcRdata,
     'rvfi_pc_wdata': pcWdata,
     'rvfi_mem_addr': _gate(

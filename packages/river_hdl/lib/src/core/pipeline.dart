@@ -163,8 +163,8 @@ class RiverPipeline extends Module {
     Logic? wr1Ready,
     int counterWidth = 32,
     List<String> staticInstructions = const [],
-    // In order, give the instruction word and the source register fields of
-    // the instruction in execute as outputs. Out of order, give the RVFI
+    // In order, give the instruction word, the source register fields and the
+    // operand taps of the execute unit as outputs. Out of order, give the RVFI
     // outputs of the two commit slots.
     bool rvfi = false,
     super.name = 'river_pipeline',
@@ -1070,6 +1070,7 @@ class RiverPipeline extends Module {
                   : null,
               chainOk: chainOkW,
               counterWidth: counterWidth,
+              rvfi: rvfi,
             )
           : StaticExecutionUnit(
               clk,
@@ -1124,9 +1125,16 @@ class RiverPipeline extends Module {
               fpRs2Port: fpRs2Port,
               fpRdPort: fpRdPort,
               counterWidth: counterWidth,
+              rvfi: rvfi,
             );
 
       final execDone = exec.done;
+      if (rvfi) {
+        for (final n in const ['Rs1Take', 'Rs1Data', 'Rs2Take', 'Rs2Data']) {
+          final port = exec.output('rvfi$n');
+          addOutput('rvfi$n', width: port.width) <= port;
+        }
+      }
       final execValid = exec.valid;
 
       // Illegal-instruction detection is the pipeline's responsibility, not the
