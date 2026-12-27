@@ -46,6 +46,10 @@ enum MicrocodeMode {
 
 enum ExecutionMode { inOrder, outOfOrder }
 
+/// Depth of the integer pipeline. `single` is the microcoded path with no
+/// overlap between instructions.
+enum RiverPipelineStages { single, double, three, five }
+
 /// Number of instructions the front-end issues per cycle. `dual` requires
 /// [ExecutionMode.outOfOrder]: only the OoO backend's ROB and issue queue are
 /// built 2-wide.
@@ -298,6 +302,7 @@ class RiverCoreConfig {
 
   final ExecutionMode executionMode;
   final IssueWidth issueWidth;
+  final RiverPipelineStages pipelineStages;
 
   /// Number of instructions retired (committed) per cycle. Independent of
   /// [issueWidth] so a config can enable dual-commit (a second register write
@@ -418,6 +423,7 @@ class RiverCoreConfig {
     this.fastRestart = false,
     this.executionMode = ExecutionMode.inOrder,
     this.issueWidth = IssueWidth.single,
+    this.pipelineStages = RiverPipelineStages.single,
     IssueWidth? commitWidth,
     this.writeBufferDepth = 0,
     this.regfileReadLatency,
@@ -586,6 +592,14 @@ class RiverCoreConfig {
         '(got executionMode=$executionMode).',
       );
     }
+    if (pipelineStages != RiverPipelineStages.single &&
+        (executionMode != ExecutionMode.inOrder ||
+            issueWidth != IssueWidth.single ||
+            microcodeMode == MicrocodeMode.none)) {
+      throw ArgumentError(
+        'pipelineStages needs an in-order single-issue core with microcode',
+      );
+    }
     if (threads < 1) {
       throw ArgumentError('threads must be >= 1 (got $threads).');
     }
@@ -675,6 +689,7 @@ class RiverCoreConfig {
       ' resetVector: $resetVector, clock: $clock, isa: ${isa.implementsString},'
       ' interrupts: $interrupts, mmu: $mmu, microcodeMode: $microcodeMode,'
       ' executionMode: $executionMode, issueWidth: $issueWidth,'
+      ' pipelineStages: $pipelineStages,'
       ' commitWidth: $commitWidth,'
       ' l1Cache: $l1cache, type: $type,'
       ' icsVersion: $icsVersion, threads: $threads)';

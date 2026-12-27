@@ -1619,6 +1619,21 @@ class RiverGenIpConfig {
     return null;
   }
 
+  static RiverCoreConfig _fullPipelinedFive({
+    required int hartId,
+    required HarborMmuConfig mmu,
+    required List<InterruptController> interrupts,
+    required HarborClockConfig clock,
+    required int resetVector,
+  }) => RiverCoreConfigV1.fullPipelined(
+    hartId: hartId,
+    mmu: mmu,
+    interrupts: interrupts,
+    clock: clock,
+    resetVector: resetVector,
+    stages: RiverPipelineStages.five,
+  );
+
   static const _coreModels = {
     'rc1-n': RiverCoreConfigV1.nano,
     'rc1-mi': RiverCoreConfigV1.micro,
@@ -1627,6 +1642,7 @@ class RiverGenIpConfig {
     // River Core V1 Full: the full ISA with the F/D FPU. This is the core the
     // Delta SoC family carries, so a stock rv64gc/lp64d NixOS runs.
     'rc1-f': RiverCoreConfigV1.full,
+    'rc1-f-p5x': _fullPipelinedFive,
   };
 
   RiscVMxlen get mxlen {
@@ -1759,16 +1775,19 @@ class RiverGenIpConfig {
         ? bootRomBase
         : (memories.isNotEmpty ? memories.first.address : 0);
     // Use the ECP5 RAM output register for the full core.
-    if (coreModel == 'rc1-f' &&
+    if ((coreModel == 'rc1-f' || coreModel == 'rc1-f-p5x') &&
         effectiveTarget is FpgaTarget &&
         (effectiveTarget as FpgaTarget).vendor == 'ecp5') {
-      return RiverCoreConfigV1.full(
+      return RiverCoreConfigV1.fullPipelined(
         hartId: hartId,
         mmu: mmu,
         interrupts: [],
         clock: clock,
         resetVector: resetVector,
         regfileReadLatency: 2,
+        stages: coreModel == 'rc1-f'
+            ? RiverPipelineStages.single
+            : RiverPipelineStages.five,
       );
     }
     return factory(
@@ -3375,7 +3394,7 @@ class RiverGenIpConfig {
       baseAddress: rcpAddress,
       socName: displayName,
       coreType: switch (cores.first) {
-        'rc1-f' => 1,
+        'rc1-f' || 'rc1-f-p5x' => 1,
         'rc1-ma' => 2,
         _ => 0,
       },

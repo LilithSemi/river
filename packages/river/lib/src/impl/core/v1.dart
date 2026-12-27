@@ -121,6 +121,51 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
   /// the RV64 application tier with hardware floating point (G = IMAFD). It has
   /// the same scalar personality as [small] and adds F/D. See docs/core/design.md.
   RiverCoreConfigV1.full({
+    int vendorId = 0,
+    int archId = riverArchId,
+    int hartId = 0,
+    int resetVector = 0,
+    required HarborMmuConfig mmu,
+    required List<InterruptController> interrupts,
+    required HarborClockConfig clock,
+    int? regfileReadLatency,
+  }) : this._full(
+         vendorId: vendorId,
+         archId: archId,
+         hartId: hartId,
+         resetVector: resetVector,
+         mmu: mmu,
+         interrupts: interrupts,
+         clock: clock,
+         regfileReadLatency: regfileReadLatency,
+         stages: RiverPipelineStages.single,
+       );
+
+  /// Experimental rc1-f with a pipelined integer path. It is not a fixed tier
+  /// profile.
+  RiverCoreConfigV1.fullPipelined({
+    int vendorId = 0,
+    int archId = riverArchId,
+    int hartId = 0,
+    int resetVector = 0,
+    required HarborMmuConfig mmu,
+    required List<InterruptController> interrupts,
+    required HarborClockConfig clock,
+    int? regfileReadLatency,
+    RiverPipelineStages stages = RiverPipelineStages.five,
+  }) : this._full(
+         vendorId: vendorId,
+         archId: archId,
+         hartId: hartId,
+         resetVector: resetVector,
+         mmu: mmu,
+         interrupts: interrupts,
+         clock: clock,
+         regfileReadLatency: regfileReadLatency,
+         stages: stages,
+       );
+
+  RiverCoreConfigV1._full({
     super.vendorId = 0,
     super.archId = riverArchId,
     super.hartId = 0,
@@ -129,7 +174,9 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.interrupts,
     required super.clock,
     super.regfileReadLatency,
+    required RiverPipelineStages stages,
   }) : super(
+         pipelineStages: stages,
          impId: riverImpId(1, RiverCoreTier.full),
          l1cache: _rc1ApplicationL1(),
          mxlen: RiscVMxlen.rv64,

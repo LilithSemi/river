@@ -307,4 +307,11 @@ Future<void> main(List<String> arguments) async {
   print('Done: ${args.option('output')}');
 }
 
-const _coreModels = ['rc1-n', 'rc1-mi', 'rc1-s', 'rc1-ma', 'rc1-f'];
+const _coreModels = [
+  'rc1-n',
+  'rc1-mi',
+  'rc1-s',
+  'rc1-ma',
+  'rc1-f',
+  'rc1-f-p5x',
+];
