@@ -131,7 +131,7 @@ in
         memories = [
           "0x20000000:16M:flash:arty-s7"
           "0x08000000:64K:sram"
-          "0x80000000:256M:dram:arty-s7:clockfreq=300000000,train=hw,ctrlgear=1"
+          "0x80000000:256M:dram:arty-s7:clockfreq=333333333,train=hw,ctrlgear=1"
         ];
         # PmodSD (SD card in SPI mode) on Pmod JA. `iface=pmod@ja` binds
         # cs/mosi/miso/sck to JA1..JA4 via the board's connector catalog. Weir
@@ -180,7 +180,7 @@ in
         memories = [
           "0x20000000:16M:flash:arty-s7"
           "0x08000000:64K:sram"
-          "0x80000000:256M:dram:arty-s7:clockfreq=300000000,train=hw,ctrlgear=1"
+          "0x80000000:256M:dram:arty-s7:clockfreq=333333333,train=hw,ctrlgear=1"
         ];
         # Native 4-bit SDIO host with an ADMA engine on the fabric.
         devices = delta-v1-base.devices ++ [
