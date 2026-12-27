@@ -2,6 +2,7 @@ import 'package:rohd/rohd.dart';
 import 'package:river/river.dart';
 
 import '../data_port.dart';
+import '../formal/rvfi.dart';
 import '../microcode_rom.dart';
 
 import 'decode_control.dart';
@@ -162,8 +163,9 @@ class RiverPipeline extends Module {
     Logic? wr1Ready,
     int counterWidth = 32,
     List<String> staticInstructions = const [],
-    // Give the instruction word and the source register fields of the
-    // instruction in execute as outputs, for the RVFI trace. In-order only.
+    // In order, give the instruction word and the source register fields of
+    // the instruction in execute as outputs. Out of order, give the RVFI
+    // outputs of the two commit slots.
     bool rvfi = false,
     super.name = 'river_pipeline',
   }) {
@@ -3013,6 +3015,135 @@ class RiverPipeline extends Module {
           ],
         ),
       ]);
+
+      if (rvfi) {
+        Logic tagOf(Logic ptr) => ptr.slice(robTagBits - 1, 0);
+        Logic log2Of(Logic size) => [size[2], size[1]].concat();
+        final allocOn = doAlloc & rob.allocReady;
+        final trace = rvfiTraceOutOfOrder(
+          clk: clk,
+          reset: reset,
+          xlen: mxlen.size,
+          depth: robDepth,
+          mode: currentMode,
+          allocs: [
+            (
+              valid: allocOn,
+              tag: rob.allocTag0,
+              insn: fitWidth(renameNode[kInstruction], 32),
+              pc: robAllocPc0,
+              rs1Addr: renameNode[kRs1].slice(4, 0),
+              rs2Addr: renameNode[kRs2].slice(4, 0),
+            ),
+            if (dualDispatch)
+              (
+                valid: allocOn & doAlloc1,
+                tag: rob.allocTag1,
+                insn: fitWidth(renameNode[kInstruction1], 32),
+                pc: robAllocPc1,
+                rs1Addr: r1Rs1.slice(4, 0),
+                rs2Addr: r1Rs2.slice(4, 0),
+              ),
+          ],
+          issues: [
+            (
+              valid: iq.dispatchAluValid0,
+              tag: iq.dispatchAluTag0,
+              rs1Data: iq.dispatchAluSrc10,
+              rs2Data: iq.dispatchAluSrc20,
+            ),
+            (
+              valid: iq.dispatchAluValid1,
+              tag: iq.dispatchAluTag1,
+              rs1Data: iq.dispatchAluSrc11,
+              rs2Data: iq.dispatchAluSrc21,
+            ),
+            (
+              valid: iq.dispatchBranchValid,
+              tag: iq.dispatchBranchTag,
+              rs1Data: iq.dispatchBranchSrc1,
+              rs2Data: iq.dispatchBranchSrc2,
+            ),
+            (
+              valid: iq.dispatchMemValid,
+              tag: iq.dispatchMemTag,
+              rs1Data: iq.dispatchMemSrc1,
+              rs2Data: iq.dispatchMemSrc2,
+            ),
+            if (csrUnit != null)
+              (
+                valid: iq.dispatchCsrValid,
+                tag: iq.dispatchCsrTag,
+                rs1Data: iq.dispatchCsrSrc1,
+                rs2Data: Const(0, width: mxlen.size),
+              ),
+          ],
+          jumps: [
+            (
+              valid: branchUnit.resultValid,
+              tag: branchUnit.resultTag,
+              pcWdata: branchUnit.redirectPc,
+            ),
+          ],
+          mems: [
+            (
+              valid:
+                  memUnit.resultValid &
+                  ~memUnit.resultException &
+                  (lsqEnabled ? ~memUnit.resultIsStore : Const(1)),
+              tag: memUnit.resultTag,
+              store: memUnit.resultIsStore,
+              addr: memUnit.resultAddr,
+              log2: log2Of(memUnit.resultSize),
+              data: mux(
+                memUnit.resultIsStore,
+                memUnit.wbDatMosi,
+                memUnit.resultData,
+              ),
+            ),
+            if (lsqEnabled)
+              (
+                valid: memUnit.storeFillValid,
+                tag: memUnit.storeFillTag,
+                store: Const(1),
+                addr: memUnit.storeFillAddr,
+                log2: log2Of(memUnit.storeFillSize),
+                data: memUnit.storeFillData,
+              ),
+          ],
+          commits: [
+            (
+              valid: robCommitAck0,
+              tag: tagOf(rob.headPtr),
+              trap: rob.commitException0,
+              pc: rob.commitPc0,
+              rdEn: rdWrite.en,
+              rdAddr: rdWrite.addr,
+              rdData: rdWrite.data,
+            ),
+            (
+              valid: robCommitAck1,
+              tag: tagOf(rob.headPtr + 1),
+              trap: rob.commitException1,
+              pc: rob.commitPc1,
+              rdEn: rdWrite1?.en ?? Const(0),
+              rdAddr: rob.commitRd1,
+              rdData: fitWidth(rob.commitResult1, mxlen.size),
+            ),
+          ],
+          redirect: anyTrap | commitReturn,
+          redirectPc: mux(anyTrap, trapVecPc, retVecPc),
+          fault: frontEndFault,
+          faultPc: fitWidth(fetchOutPc, mxlen.size),
+        );
+        for (final name in RvfiPort.names) {
+          addOutput(
+                name,
+                width: RvfiPort.width(name, nret: 2, xlen: mxlen.size),
+              ) <=
+              trace[name]!;
+        }
+      }
 
       // OoO does not support HLV/HSV guest accesses yet.
       output('memGuest') <= Const(0);

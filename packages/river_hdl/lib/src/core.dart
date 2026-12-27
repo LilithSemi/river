@@ -2420,10 +2420,12 @@ class RiverCore extends BridgeModule {
           : mux<Logic>(csrTrapToVS, vsTrapPc, pipeline.nextPc)),
     );
 
-    if (config.rvfi) {
-      if (config.executionMode != ExecutionMode.inOrder) {
-        throw ArgumentError('rvfi needs executionMode=inOrder.');
+    if (config.rvfi && config.executionMode != ExecutionMode.inOrder) {
+      for (final name in RvfiPort.names) {
+        addOutput(name, width: RvfiPort.width(name, nret: 2, xlen: xlen)) <=
+            pipeline.output(name);
       }
+    } else if (config.rvfi) {
       final commit = ~interruptHold & pipeline.done & pipelineEnable;
       final interrupted = pipeline.trap & pipeline.trapInterrupt;
       final trace = rvfiTrace(

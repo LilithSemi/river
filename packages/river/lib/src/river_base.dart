@@ -395,8 +395,8 @@ class RiverCoreConfig {
   /// [RiscVHpmEvent] for the events.
   final int hpmCounters;
 
-  /// Build the riscv-formal RVFI retire trace as outputs of the core. Only
-  /// the in-order core supports it.
+  /// Build the riscv-formal RVFI retire trace as outputs of the core. The
+  /// in-order core reports one instruction a cycle, the out-of-order core two.
   final bool rvfi;
 
   RiverCoreConfig({
