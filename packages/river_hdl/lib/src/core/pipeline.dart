@@ -162,6 +162,9 @@ class RiverPipeline extends Module {
     Logic? wr1Ready,
     int counterWidth = 32,
     List<String> staticInstructions = const [],
+    // Give the instruction word and the source register fields of the
+    // instruction in execute as outputs, for the RVFI trace. In-order only.
+    bool rvfi = false,
     super.name = 'river_pipeline',
   }) {
     clk = addInput('clk', clk);
@@ -701,6 +704,7 @@ class RiverPipeline extends Module {
       Logic? execChainEarly;
       Logic? execChainedEarly;
       Logic? chainOkW;
+      Logic? bufLoad;
       if (decodedBuffer) {
         final execDoneW = execDoneEarly = Logic(name: 'execDoneEarly');
         final execNextPcW = execNextPcEarly = Logic(
@@ -747,6 +751,7 @@ class RiverPipeline extends Module {
         final take = keepIn & bufFull & ~chainedW;
         final fill = enable & ~valid & bufFull;
         final load = (take | fill | chainNowW).named('bufLoad');
+        bufLoad = load;
         // A load steps the fetch unit to the front pc when that pc is good.
         if (frontStep != null) {
           frontStep <= enable & frontGo & frontSpec & load;
@@ -935,6 +940,53 @@ class RiverPipeline extends Module {
           curIndex,
           decoder0.index,
         ).named('execIndexNext');
+      }
+
+      if (rvfi) {
+        var insn = flop(
+          clk,
+          fetchOutResult,
+          en: bufLoad ?? fetchDone,
+          reset: reset,
+        );
+        var rs1 = execFields['rs1']!.slice(4, 0);
+        var rs2 = execFields['rs2']!.slice(4, 0);
+        if (execChainEarly != null) {
+          // A chain loads the next instruction one cycle before the commit
+          // of the current one. Keep the fields of the current one until
+          // that commit.
+          final chain = execChainEarly & bufLoad!;
+          final held = Logic(name: 'rvfiChainHeld');
+          final heldInsn = Logic(name: 'rvfiHeldInsn', width: 32);
+          final heldRs1 = Logic(name: 'rvfiHeldRs1', width: 5);
+          final heldRs2 = Logic(name: 'rvfiHeldRs2', width: 5);
+          Sequential(clk, [
+            If(
+              reset,
+              then: [held < 0, heldInsn < 0, heldRs1 < 0, heldRs2 < 0],
+              orElse: [
+                If(
+                  chain,
+                  then: [
+                    held < 1,
+                    heldInsn < insn,
+                    heldRs1 < rs1,
+                    heldRs2 < rs2,
+                  ],
+                  orElse: [
+                    If(done, then: [held < 0]),
+                  ],
+                ),
+              ],
+            ),
+          ]);
+          insn = mux<Logic>(held, heldInsn, insn);
+          rs1 = mux<Logic>(held, heldRs1, rs1);
+          rs2 = mux<Logic>(held, heldRs2, rs2);
+        }
+        addOutput('rvfi_insn', width: 32) <= insn;
+        addOutput('rvfi_rs1', width: 5) <= rs1;
+        addOutput('rvfi_rs2', width: 5) <= rs2;
       }
 
       final readyExecution = decodedBuffer

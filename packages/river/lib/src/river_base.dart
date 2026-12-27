@@ -395,6 +395,10 @@ class RiverCoreConfig {
   /// [RiscVHpmEvent] for the events.
   final int hpmCounters;
 
+  /// Build the riscv-formal RVFI retire trace as outputs of the core. Only
+  /// the in-order core supports it.
+  final bool rvfi;
+
   RiverCoreConfig({
     this.vendorId = 0,
     this.archId = riverArchId,
@@ -445,6 +449,7 @@ class RiverCoreConfig {
     this.vlen = 128,
     this.isolateOrdinaryFence = false,
     this.hpmCounters = 0,
+    this.rvfi = false,
   }) : commitWidth = commitWidth ?? issueWidth {
     // Each counter costs a full xlen accumulator plus an event mux, so the
     // count is fixed per tier and the spec caps it at 29.
@@ -609,6 +614,58 @@ class RiverCoreConfig {
       throw ArgumentError('the H extension requires hasSupervisor=true.');
     }
   }
+
+  RiverCoreConfig copyWith({bool? rvfi}) => RiverCoreConfig(
+    vendorId: vendorId,
+    archId: archId,
+    impId: impId,
+    hartId: hartId,
+    resetVector: resetVector,
+    clock: clock,
+    mxlen: mxlen,
+    extensions: extensions,
+    interrupts: interrupts,
+    mmu: mmu,
+    microcodeMode: microcodeMode,
+    microcodeDecodeLanes: microcodeDecodeLanes,
+    microcodePrefetch: microcodePrefetch,
+    microcodeSlotRows: microcodeSlotRows,
+    microcodeEndInRow: microcodeEndInRow,
+    microcodeStepBits: microcodeStepBits,
+    microcodeAluBits: microcodeAluBits,
+    decodedBuffer: decodedBuffer,
+    fetchAhead: fetchAhead,
+    fetchTlbEntries: fetchTlbEntries,
+    dataTlbEntries: dataTlbEntries,
+    tlbAsid: tlbAsid,
+    walkDataCache: walkDataCache,
+    postedStores: postedStores,
+    fastRestart: fastRestart,
+    executionMode: executionMode,
+    issueWidth: issueWidth,
+    commitWidth: commitWidth,
+    writeBufferDepth: writeBufferDepth,
+    regfileReadLatency: regfileReadLatency,
+    speculativeFetch: speculativeFetch,
+    prefetchFetch: prefetchFetch,
+    prefetchDepth: prefetchDepth,
+    fetchOutstanding: fetchOutstanding,
+    branchPredictor: branchPredictor,
+    loadStoreQueue: loadStoreQueue,
+    robDepth: robDepth,
+    storeQueueDepth: storeQueueDepth,
+    loadQueueDepth: loadQueueDepth,
+    l1cache: l1cache,
+    hasSupervisor: hasSupervisor,
+    hasUser: hasUser,
+    type: type,
+    icsVersion: icsVersion,
+    threads: threads,
+    vlen: vlen,
+    isolateOrdinaryFence: isolateOrdinaryFence,
+    hpmCounters: hpmCounters,
+    rvfi: rvfi ?? this.rvfi,
+  );
 
   /// Instructions dispatched (renamed/allocated) per cycle.
   int get dispatchLanes => issueWidth.lanes;

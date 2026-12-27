@@ -6,6 +6,7 @@ import 'data_port.dart';
 
 import 'core/csr.dart';
 import 'core/fence_flush_control.dart';
+import 'formal/rvfi.dart';
 import 'core/mmu.dart';
 import 'core/misaligned_load.dart';
 import 'core/pipeline.dart';
@@ -2198,6 +2199,7 @@ class RiverCore extends BridgeModule {
       loadQueueDepth: config.loadQueueDepth,
       memFetchRead1: pipeFetchRead1,
       staticInstructions: staticInstructions,
+      rvfi: config.rvfi,
     );
     perfDecode <= (pipeline.tryOutput('perf_decode') ?? Const(0));
     perfExecute <= (pipeline.tryOutput('perf_execute') ?? Const(0));
@@ -2417,6 +2419,45 @@ class RiverCore extends BridgeModule {
           ? pipeline.nextPc
           : mux<Logic>(csrTrapToVS, vsTrapPc, pipeline.nextPc)),
     );
+
+    if (config.rvfi) {
+      if (config.executionMode != ExecutionMode.inOrder) {
+        throw ArgumentError('rvfi needs executionMode=inOrder.');
+      }
+      final commit = ~interruptHold & pipeline.done & pipelineEnable;
+      final interrupted = pipeline.trap & pipeline.trapInterrupt;
+      final trace = rvfiTrace(
+        clk: clk,
+        reset: resetBranch(),
+        xlen: xlen,
+        commit: commit,
+        retire: csrRetire == null
+            ? commit & ~interrupted
+            : csrRetire | (csrTrapActive & ~interrupted),
+        trap: pipeline.trap,
+        insn: pipeline.output('rvfi_insn'),
+        mode: mode,
+        pcRdata: pc,
+        pcWdata: committedNextPc,
+        rs1Addr: pipeline.output('rvfi_rs1'),
+        rs2Addr: pipeline.output('rvfi_rs2'),
+        rdEn: rdWrite.en,
+        rdAddr: rdWrite.addr,
+        rdData: rdWrite.data,
+        readDone: pipeExecRead.en & pipeExecRead.done & pipeExecRead.valid,
+        readAddr: pipeExecRead.addr,
+        readData: pipeExecRead.data,
+        writeDone: pipeExecWrite.en & pipeExecWrite.done & pipeExecWrite.valid,
+        writeAddr: pipeExecWrite.addr,
+        writeData: writeValue,
+        writeLog2: writeLog2Size,
+        seed: prfSeedModeIn,
+      );
+      for (final name in RvfiPort.names) {
+        addOutput(name, width: RvfiPort.width(name, nret: 1, xlen: xlen)) <=
+            trace[name]!;
+      }
+    }
 
     // dcsr.prv: the privilege the hart held when it entered Debug Mode. The
     // RISC-V debug spec requires it; River never wrote it, so it read its reset
