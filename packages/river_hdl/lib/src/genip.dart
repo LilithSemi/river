@@ -14,6 +14,7 @@ import 'core/imsic_port.dart';
 import 'core/debug_subsystem.dart';
 import 'ctrl_proto.dart';
 import 'devices.dart';
+import 'pad_table.dart';
 import 'dma_snoop_stage.dart';
 import 'time_crossing.dart';
 import 'usb_dfu_subsystem.dart';
@@ -224,6 +225,8 @@ sealed class Target {
     Map<String, String> pins = const {},
     Map<String, String> extraConstraints = const {},
     String? pdkRoot,
+    RiverPadTable? pads,
+    String? fabSlot,
   });
 }
 
@@ -271,6 +274,8 @@ class FpgaTarget extends Target {
     Map<String, String> pins = const {},
     Map<String, String> extraConstraints = const {},
     String? pdkRoot,
+    RiverPadTable? pads,
+    String? fabSlot,
   }) {
     switch (vendor) {
       case 'ecp5':
@@ -391,6 +396,8 @@ class SimTarget extends Target {
     Map<String, String> pins = const {},
     Map<String, String> extraConstraints = const {},
     String? pdkRoot,
+    RiverPadTable? pads,
+    String? fabSlot,
   }) => HarborSimTarget(
     topCell: topCell,
     frequency: frequency,
@@ -440,14 +447,46 @@ class AsicTarget extends Target {
     Map<String, String> pins = const {},
     Map<String, String> extraConstraints = const {},
     String? pdkRoot,
+    RiverPadTable? pads,
+    String? fabSlot,
   }) {
     if (pdkRoot == null) {
       throw ArgumentError('ASIC target requires --pdk-root');
     }
+    final provider = _createProvider(pdkRoot);
+    HarborPadPlan? padPlan;
+    if (pads != null) {
+      final issues = pads.check();
+      if (issues.isNotEmpty) {
+        throw ArgumentError('Pad table: ${issues.join('. ')}');
+      }
+      final slot = fabSlot == null ? null : HarborFabSlot.waferSpace[fabSlot];
+      if (fabSlot != null && slot == null) {
+        throw ArgumentError(
+          'Unknown fab slot $fabSlot, use one of '
+          '${HarborFabSlot.waferSpace.keys.join(', ')}',
+        );
+      }
+      final library = provider.padLibrary;
+      if (library == null) {
+        throw ArgumentError('The ${provider.name} PDK has no pad library');
+      }
+      try {
+        padPlan = HarborPadPlan.build(
+          ports: pads.ports(),
+          library: library,
+          overrides: pads.ring(),
+          slot: slot,
+        );
+      } on ArgumentError catch (e) {
+        throw ArgumentError('Pad table: ${e.message}');
+      }
+    }
     return HarborAsicTarget(
-      provider: _createProvider(pdkRoot),
+      provider: provider,
       topCell: topCell,
       frequency: frequency,
+      padPlan: padPlan,
     );
   }
 }
@@ -562,6 +601,12 @@ class RiverGenIpConfig {
   final String? maskromPath;
   final String? pdkRoot;
 
+  /// ASIC pad table rows, `name:kind:edge:position[:width]`.
+  final List<String> pads;
+
+  /// Fab slot of the pad ring, for example `1x1`.
+  final String? fabSlot;
+
   /// Bakes a built-in boot program directly into an on-chip boot ROM at
   /// [bootRomBase] and boots from it. This is the "skip cache-as-RAM" path
   /// for SRAM-class systems: the program runs straight from the boot ROM and
@@ -606,6 +651,8 @@ class RiverGenIpConfig {
     this.pins = const [],
     this.maskromPath,
     this.pdkRoot,
+    this.pads = const [],
+    this.fabSlot,
     this.bootProgram,
     this.enableMmu = true,
     this.ddrSingleWord = false,
@@ -1254,6 +1301,8 @@ class RiverGenIpConfig {
     frequency: oscFrequency,
     pins: fpgaPinMap,
     pdkRoot: pdkRoot,
+    pads: pads.isEmpty ? null : RiverPadTable.parse(pads),
+    fabSlot: fabSlot,
   );
 
   /// Builds the bundled flash firmware image for the primary core, for emitting

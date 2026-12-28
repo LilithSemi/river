@@ -92,6 +92,14 @@ Future<void> main(List<String> arguments) async {
       help: 'PDK installation root (required for ASIC targets)',
     )
     ..addMultiOption(
+      'pad',
+      help: 'ASIC pad: name:kind:edge:position[:width]',
+    )
+    ..addOption(
+      'fab-slot',
+      help: 'Fab slot for the pad ring, for example 1x1',
+    )
+    ..addMultiOption(
       'pin',
       abbr: 'p',
       help: 'Pin assignment (name=device@port:pin or name=pin)',
@@ -248,6 +256,8 @@ Future<void> main(List<String> arguments) async {
     pins: args.multiOption('pin').map(PinAssignment.parse).toList(),
     maskromPath: args.option('maskrom-path'),
     pdkRoot: args.option('pdk-root'),
+    pads: args.multiOption('pad'),
+    fabSlot: args.option('fab-slot'),
     bootProgram: args.option('boot-program'),
     ddrSingleWord: args.flag('ddr-single-word'),
     fabricPipeline: args.option('fabric-pipeline') == null
@@ -282,6 +292,16 @@ Future<void> main(List<String> arguments) async {
   }
 
   final soc = await config.buildSoC();
+  if (config.pads.isNotEmpty) {
+    final issues = RiverPadTable.parse(config.pads).checkTop([
+      ...soc.inputs.keys,
+      ...soc.outputs.keys,
+      ...soc.inOuts.keys,
+    ]);
+    if (issues.isNotEmpty) {
+      throw StateError('Pad table: ${issues.join('. ')}');
+    }
+  }
   final outputDir = Directory(args.option('output')!);
   await soc.generateAll(outputDir);
 

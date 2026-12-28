@@ -38,6 +38,7 @@ export 'src/dma_snoop_stage.dart';
 export 'src/formal/rvfi.dart';
 export 'src/genip.dart';
 export 'src/microcode_rom.dart';
+export 'src/pad_table.dart';
 export 'src/memory/port.dart';
 export 'src/soc.dart';
 export 'src/time_crossing.dart';

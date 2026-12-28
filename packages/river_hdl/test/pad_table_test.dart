@@ -1,5 +1,7 @@
+import 'dart:io' show Platform;
+
 import 'package:harbor/harbor.dart';
-import 'package:river_hdl/src/pad_table.dart';
+import 'package:river_hdl/river_hdl.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -72,6 +74,60 @@ void main() {
     });
     test('a pad with no top port is an issue', () {
       expect(t.checkTop(['spi_io_out', 'spi_io_oe', 'spi_io_in']), contains(contains('clk is not a top port')));
+    });
+  });
+
+  group('genip with a pad table', () {
+    final pdk = Platform.environment['GF180_PDK_ROOT'];
+    final skip = pdk == null ? 'GF180_PDK_ROOT is not set' : null;
+    final asic = Target.parse('gf180mcu:3v3');
+
+    test('an asic config with pads gives a target with a pad plan', () {
+      final target = asic.toHarborTarget(
+        topCell: 'stream_v1',
+        frequency: 12000000,
+        pdkRoot: pdk,
+        pads: RiverPadTable.parse(['clk:clock:west:5', 'uart_tx:output:south:0']),
+        fabSlot: '1x1',
+      ) as HarborAsicTarget;
+      expect(target.padPlan, isNotNull);
+      expect(target.flowTop, 'chip_top');
+    }, skip: skip);
+
+    test('an unknown slot is an error', () {
+      expect(
+        () => asic.toHarborTarget(
+          topCell: 't',
+          frequency: 1,
+          pdkRoot: '/x',
+          pads: RiverPadTable.parse(['clk:clock:west:5']),
+          fabSlot: '9x9',
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('a pad past the end of a slot side names the pad table', () {
+      expect(
+        () => asic.toHarborTarget(
+          topCell: 't',
+          frequency: 1,
+          pdkRoot: pdk,
+          pads: RiverPadTable.parse(['clk:clock:west:1000']),
+          fabSlot: '1x1',
+        ),
+        throwsA(isA<ArgumentError>().having((e) => e.message, 'message', startsWith('Pad table: '))),
+      );
+    }, skip: skip);
+
+    test('an fpga target ignores the pad table', () {
+      final target = Target.parse('ecp5:lfe5u-45f:CABGA381').toHarborTarget(
+        topCell: 't',
+        frequency: 1,
+        pads: RiverPadTable.parse(['clk:clock:west:5']),
+        fabSlot: '1x1',
+      );
+      expect(target, isA<HarborFpgaTarget>());
     });
   });
 }
