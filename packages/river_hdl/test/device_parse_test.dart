@@ -49,6 +49,30 @@ void main() {
       }
     });
 
+    test('parses nofsm with other options in any order', () {
+      final a =
+          Target.parse('spartan7:xc7a200t:sbg484:speed=1:nofsm') as FpgaTarget;
+      expect(a.xilinxNoFsm, isTrue);
+      expect(a.speedGrade, '1');
+      final b =
+          Target.parse('spartan7:xc7s50:csga324:nofsm:lut6cost=3') as FpgaTarget;
+      expect(b.xilinxNoFsm, isTrue);
+      expect(b.xilinxLut6Cost, 3);
+      expect(
+        (Target.parse('spartan7:xc7s50:csga324') as FpgaTarget).xilinxNoFsm,
+        isFalse,
+      );
+    });
+
+    test('rejects a repeated option', () {
+      for (final spec in [
+        'spartan7:xc7s50:csga324:nofsm:nofsm',
+        'spartan7:xc7s50:csga324:speed=1:speed=2',
+      ]) {
+        expect(() => Target.parse(spec), throwsA(isA<FormatException>()));
+      }
+    });
+
     test('keeps the three-component Spartan-7 default', () {
       final target = Target.parse('spartan7:xc7s50:csga324') as FpgaTarget;
       expect(target.xilinxLut6Cost, isNull);
@@ -503,7 +527,7 @@ void main() {
       expect(low?.cardDetectActiveLow, isTrue);
       expect(low?.cardDetectBroken, isFalse);
 
-      final broken = await sdioConfig(',cd=broken');
+      final broken = await sdioConfig(',cdbroken=true');
       expect(broken?.cardDetectBroken, isTrue);
 
       final standard = await sdioConfig('');

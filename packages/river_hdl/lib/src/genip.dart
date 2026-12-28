@@ -151,12 +151,11 @@ sealed class Target {
       case 'spartan7':
         final isSpartan7 = parts[0] == 'spartan7';
         final isEcp5 = parts[0] == 'ecp5';
-        if (parts.length != 3 &&
-            !((isSpartan7 || isEcp5) && parts.length == 4)) {
+        if (parts.length < 3 || (!isSpartan7 && !isEcp5 && parts.length > 3)) {
           throw FormatException(
             'FPGA target format: vendor:device:package'
             '${isSpartan7
-                ? '[:lut6cost=N|:speed=N]'
+                ? '[:lut6cost=N][:speed=N][:nofsm]'
                 : isEcp5
                 ? '[:speed=N]'
                 : ''}, got: $spec',
@@ -164,28 +163,33 @@ sealed class Target {
         }
         int? lut6Cost;
         String? speedGrade;
-        if (parts.length == 4) {
-          const prefix = 'lut6cost=';
-          final option = parts[3];
-          if (isEcp5 && option.startsWith('speed=')) {
+        var noFsm = false;
+        final seen = <String>{};
+        for (final option in parts.skip(3)) {
+          final key = option.split('=').first;
+          if (!seen.add(key)) {
+            throw FormatException('Repeated FPGA target option: $option');
+          }
+          if (option.startsWith('speed=') && (isEcp5 || isSpartan7)) {
             speedGrade = option.substring('speed='.length);
-            if (!const ['6', '7', '8'].contains(speedGrade)) {
-              throw FormatException('ECP5 speed must be 6, 7, or 8: $option');
-            }
-          } else if (isSpartan7 && option.startsWith('speed=')) {
-            speedGrade = option.substring('speed='.length);
-            if (!const ['1', '2', '3'].contains(speedGrade)) {
+            final grades = isEcp5
+                ? const ['6', '7', '8']
+                : const ['1', '2', '3'];
+            if (!grades.contains(speedGrade)) {
               throw FormatException(
-                'Spartan-7 speed must be 1, 2, or 3: $option',
+                '${isEcp5 ? 'ECP5' : 'Spartan-7'} speed must be '
+                '${grades.join(', ')}: $option',
               );
             }
-          } else if (isSpartan7 && option.startsWith(prefix)) {
-            lut6Cost = int.tryParse(option.substring(prefix.length));
+          } else if (isSpartan7 && option.startsWith('lut6cost=')) {
+            lut6Cost = int.tryParse(option.substring('lut6cost='.length));
             if (lut6Cost == null || lut6Cost <= 0) {
               throw FormatException(
                 'lut6cost must be a positive integer: $option',
               );
             }
+          } else if (isSpartan7 && option == 'nofsm') {
+            noFsm = true;
           } else {
             throw FormatException('Unknown FPGA target option: $option');
           }
@@ -195,6 +199,7 @@ sealed class Target {
           device: parts[1],
           package: parts[2],
           xilinxLut6Cost: lut6Cost,
+          xilinxNoFsm: noFsm,
           speedGrade: speedGrade,
         );
       case 'sky130':
@@ -239,6 +244,9 @@ class FpgaTarget extends Target {
   /// targets accept this setting.
   final int? xilinxLut6Cost;
 
+  /// Skip FSM extraction in the openXC7 synthesis flow.
+  final bool xilinxNoFsm;
+
   /// Build a Xilinx part with the Vivado flow in place of openXC7.
   final bool vivado;
 
@@ -247,6 +255,7 @@ class FpgaTarget extends Target {
     required this.device,
     required this.package,
     this.xilinxLut6Cost,
+    this.xilinxNoFsm = false,
     this.speedGrade,
     this.clockNPortName,
     this.vivado = false,
@@ -297,6 +306,7 @@ class FpgaTarget extends Target {
             useOpenXc7: !vivado,
             useHimbaechel: !vivado,
             xilinxLut6Cost: xilinxLut6Cost,
+            xilinxNoFsm: xilinxNoFsm,
           );
         }
         if (xilinxLut6Cost != null && !prefix.startsWith('xc7s')) {
@@ -315,6 +325,7 @@ class FpgaTarget extends Target {
             extraConstraints: extraConstraints,
             useOpenXc7: !vivado,
             useHimbaechel: !vivado,
+            xilinxNoFsm: xilinxNoFsm,
           );
         }
         if (prefix.startsWith('xc7k')) {
@@ -328,6 +339,7 @@ class FpgaTarget extends Target {
             extraConstraints: extraConstraints,
             useOpenXc7: !vivado,
             useHimbaechel: !vivado,
+            xilinxNoFsm: xilinxNoFsm,
           );
         }
         throw UnsupportedError('Unsupported Xilinx device: $device');
@@ -1079,6 +1091,7 @@ class RiverGenIpConfig {
           device: explicit.device,
           package: explicit.package,
           xilinxLut6Cost: explicit.xilinxLut6Cost,
+          xilinxNoFsm: explicit.xilinxNoFsm,
           speedGrade: explicit.speedGrade ?? b.speedGrade,
           clockNPortName: b.clockNPortName,
           vivado: b.vendor == HarborFpgaVendor.vivado,
