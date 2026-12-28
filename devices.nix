@@ -12,13 +12,13 @@ let
     interconnect = "wishbone";
     clockFreq = 48000000;
     memories = [
-      "0x20000000:16M:flash"
-      "0x80000000:128M:dram"
+      "flash_0=flash:0x20000000:16M"
+      "dram_1=sram:0x80000000:128M"
     ];
     devices = [
-      "clint:0x02000000"
-      "plic:0x04000000"
-      "uart:0x10000000:ns16550a"
+      "clint=clint:0x02000000"
+      "plic=plic:0x04000000"
+      "uart=uart:0x10000000"
     ];
   };
 
@@ -28,13 +28,13 @@ let
     interconnect = "wishbone";
     clockFreq = 12000000;
     memories = [
-      "0x20000000:16M:flash"
-      "0x80000000:1M:sram"
+      "flash_0=flash:0x20000000:16M"
+      "sram_1=sram:0x80000000:1M"
     ];
     devices = [
-      "clint:0x02000000"
-      "plic:0x04000000"
-      "uart:0x10000000:ns16550a"
+      "clint=clint:0x02000000"
+      "plic=plic:0x04000000"
+      "uart=uart:0x10000000"
     ];
   };
 
@@ -49,13 +49,13 @@ let
     interconnect = "wishbone";
     clockFreq = 48000000;
     memories = [
-      "0x20000000:16M:flash"
-      "0x80000000:128M:dram"
+      "flash_0=flash:0x20000000:16M"
+      "dram_1=sram:0x80000000:128M"
     ];
     devices = [
-      "clint:0x02000000"
-      "plic:0x04000000"
-      "uart:0x10000000:ns16550a"
+      "clint=clint:0x02000000"
+      "plic=plic:0x04000000"
+      "uart=uart:0x10000000"
     ];
   };
 
@@ -65,8 +65,8 @@ let
     socName = "estuary_v1";
     interconnect = "axi";
     devices = delta-v1-base.devices ++ [
-      "reset:0x10003000"
-      "watchdog:0x10004000"
+      "reset=reset:0x10003000"
+      "watchdog=watchdog:0x10004000"
     ];
   };
 in
@@ -76,12 +76,14 @@ in
       creek-v1-base
       // {
         target = "ecp5:lfe5u-25f:CSFBGA285";
+        # The board gives the flash and dram parts and the flash pads.
+        board = "orangecrab-25f";
         clockFreq = 48000000;
         oscFreq = 48000000;
         memories = [
-          "0x20000000:16M:flash:orangecrab"
-          "0x80000000:64K:sram"
-          "0x90000000:128M:dram:orangecrab"
+          "flash_0=flash:0x20000000:16M"
+          "sram_1=sram:0x80000000:64K"
+          "dram_2=dram:0x90000000:128M"
         ];
         bootProgram = "monitor";
         pins = [
@@ -129,15 +131,15 @@ in
         clockFreq = 33333333;
         oscFreq = 100000000;
         memories = [
-          "0x20000000:16M:flash:arty-s7"
-          "0x08000000:64K:sram"
-          "0x80000000:256M:dram:arty-s7:clockfreq=333333333,train=hw,ctrlgear=1"
+          "flash_0=flash:0x20000000:16M"
+          "sram_1=sram:0x08000000:64K"
+          "dram_2=dram:0x80000000:256M:clockfreq=333333333,train=hw,ctrlgear=1"
         ];
         # PmodSD (SD card in SPI mode) on Pmod JA. `iface=pmod@ja` binds
         # cs/mosi/miso/sck to JA1..JA4 via the board's connector catalog. Weir
         # discovers the harbor,spi node and probes for a card (conduit sd_spi).
         devices = creek-v1-base.devices ++ [
-          "spi:0x10001000:iface=pmod@ja,sdcard=true"
+          "spi=spi:0x10001000:iface=pmod@ja,sdcard=true"
           "debug-jtag"
         ];
         bootProgram = "xipboot";
@@ -178,13 +180,13 @@ in
         clockFreq = 25000000;
         oscFreq = 100000000;
         memories = [
-          "0x20000000:16M:flash:arty-s7"
-          "0x08000000:64K:sram"
-          "0x80000000:256M:dram:arty-s7:clockfreq=333333333,train=hw,ctrlgear=1"
+          "flash_0=flash:0x20000000:16M"
+          "sram_1=sram:0x08000000:64K"
+          "dram_2=dram:0x80000000:256M:clockfreq=333333333,train=hw,ctrlgear=1"
         ];
         # Native 4-bit SDIO host with an ADMA engine on the fabric.
         devices = delta-v1-base.devices ++ [
-          "sdio:0x10001000:dma=true,samplefall=true,cd-inverted=true"
+          "sdio=sdio:0x10001000:dma=true,samplefall=true,cd=low"
           "debug-jtag:triggers=4"
         ];
         bootProgram = "xipboot";
@@ -225,12 +227,12 @@ in
         clockFreq = 25000000;
         oscFreq = 25000000;
         memories = [
-          "0x20000000:16M:flash:ulx3s"
-          "0x08000000:64K:sram"
-          "0x80000000:32M:sdram"
+          "flash_0=flash:0x20000000:16M"
+          "sram_1=sram:0x08000000:64K"
+          "sdram_2=sdram:0x80000000:32M"
         ];
         devices = delta-v1-base.devices ++ [
-          "sdio:0x10001000:dma=true,samplefall=true"
+          "sdio=sdio:0x10001000:dma=true,samplefall=true"
         ];
         bootProgram = "xipboot";
         pins = [
@@ -271,15 +273,15 @@ in
         clockFreq = 75000000;
         oscFreq = 200000000;
         memories = [
-          "0x20000000:16M:flash:kc705:ctrl=0x10009000"
-          "0x08000000:64K:sram"
-          "0x80000000:1G:dram:kc705:train=hw"
+          "flash_0=flash:0x20000000:16M:ctrl=0x10009000"
+          "sram_1=sram:0x08000000:64K"
+          "dram_2=dram:0x80000000:1G:train=hw"
         ];
         devices = estuary-v1-base.devices ++ [
-          "sdio:0x10001000:dma=true,samplefall=false,cd-inverted=true"
+          "sdio=sdio:0x10001000:dma=true,samplefall=false"
           "debug-jtag:triggers=4,rcp=true"
-          "ethernet:0x10002000:phy=gmii"
-          "display:0x10006000:out=adv7511"
+          "eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx,ref-clock=eth_ref"
+          "display=display:0x10006000:out=adv7511"
         ];
         bootProgram = "xipboot";
         pins = [
@@ -336,15 +338,15 @@ in
       // {
         target = "ice40:up5k:sg48";
         memories = [
-          "0x20000000:16M:flash"
-          "0x80000000:128K:sram"
+          "flash_0=flash:0x20000000:16M"
+          "sram_1=sram:0x80000000:128K"
         ];
         # No PLIC: this board has no routed interrupt sources and the unused
         # 32-source arbiter costs ~900 cells of the up5k. The CLINT covers the
         # timer. External IRQs can return with a slimmer controller if needed.
         devices = [
-          "clint:0x02000000"
-          "uart:0x10000000:ns16550a"
+          "clint=clint:0x02000000"
+          "uart=uart:0x10000000"
         ];
         # Serial boot monitor in the boot ROM (no cache-as-RAM): prints a banner
         # then loads checksummed payloads into the SRAM over the UART.
@@ -369,6 +371,8 @@ in
       stream-v1-base
       // {
         target = "ecp5:lfe5u-25f:CSFBGA285";
+        # The board gives the flash and dram parts and the flash pads.
+        board = "orangecrab-25f";
         clockFreq = 48000000;
         # The OrangeCrab oscillator is 48MHz (not the 12MHz default): with
         # the default the system PLL multiplies x4 and the whole SoC would
@@ -379,9 +383,9 @@ in
         # The dram region pulls the board's full sdram_* pad constraint set
         # with it.
         memories = [
-          "0x20000000:16M:flash:orangecrab"
-          "0x80000000:64K:sram"
-          "0x90000000:128M:dram:orangecrab"
+          "flash_0=flash:0x20000000:16M"
+          "sram_1=sram:0x80000000:64K"
+          "dram_2=dram:0x90000000:128M"
         ];
         bootProgram = "monitor";
         pins = [

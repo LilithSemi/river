@@ -101,18 +101,9 @@ lib.extendMkDerivation {
         in
         "--clock " + lib.escapeShellArg "${n}:${lib.concatStringsSep "," parts}";
       clockFlags = lib.concatMapStringsSep " " clockFlag (builtins.attrNames clocks);
-      # Memory regions are devices in the unified genip interface. Reorder the
-      # declarative addr:size:type[:board][:params] form to the genip device
-      # form type:addr:size[:board][:params] and pass each via --device.
-      memoryFlags = lib.concatMapStringsSep " " (
-        m:
-        let
-          p = lib.splitString ":" m;
-        in
-        "--device ${builtins.elemAt p 2}:${builtins.elemAt p 0}:${builtins.elemAt p 1}${
-          lib.concatMapStrings (x: ":${x}") (lib.drop 3 p)
-        }"
-      ) memories;
+      # Memory regions are devices in the genip device grammar
+      # [name=]type:addr:size[:key=val,...], passed first and each via --device.
+      memoryFlags = lib.concatMapStringsSep " " (m: "--device ${lib.escapeShellArg m}") memories;
       deviceFlags = lib.concatMapStringsSep " " (d: "--device ${d}") devices;
       targetFlag = lib.optionalString (target != null) "--target ${target}";
       boardFlag = lib.optionalString (board != null) "--board ${board}";
