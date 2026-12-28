@@ -354,6 +354,9 @@ in
   # dhcpcd and sshd start after syslogd. There is no firewall.
   services.sysklogd.enable = true;
   services.dhcpcd.enable = true;
+  # Each IPv6 router advertisement forks the hook script, and on one slow
+  # hart that storm starves the login.
+  services.dhcpcd.settings.ipv4only = true;
   services.openssh = {
     enable = true;
     settings.PermitRootLogin = "yes";
