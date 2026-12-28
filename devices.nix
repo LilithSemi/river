@@ -259,7 +259,7 @@ in
     ip = river-hdl.mkSoC (
       delta-v1-base
       // {
-        target = "ecp5:lfe5u-85f:CABGA381:speed=8";
+        target = "ecp5:lfe5u-85f:CABGA381:speed=8:nofsm";
         board = "ulx3s-85f";
         interconnect = "axi";
         clockFreq = 25000000;
