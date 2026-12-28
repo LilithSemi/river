@@ -66,13 +66,11 @@ class InferredInitRom extends Module with SystemVerilog {
       ..writeln(
         '  (* ram_style = "block" *) logic [$wHi:0] mem [0:${depth - 1}];',
       )
-      ..writeln('  initial begin')
-      ..writeln(
-        '    for (int unsigned i = 0; i < $depth; i++) mem[i] = ${_width}\'d0;',
-      );
-    for (var i = 0; i < _contents.length && i < depth; i++) {
-      final hex = _contents[i].toRadixString(16);
-      b.writeln("    mem[$i] = ${_width}'h$hex;");
+      ..writeln('  initial begin');
+    // One line per entry, because yosys stops an initial loop at 4000 steps.
+    for (var i = 0; i < depth; i++) {
+      final value = i < _contents.length ? _contents[i] : BigInt.zero;
+      b.writeln("    mem[$i] = $_width'h${value.toRadixString(16)};");
     }
     b
       ..writeln('  end')
