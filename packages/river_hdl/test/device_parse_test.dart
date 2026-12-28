@@ -16,6 +16,29 @@ void main() {
       }
     });
 
+    test('parses nofsm on ecp5 with a speed grade in any order', () {
+      for (final spec in [
+        'ecp5:lfe5u-85f:CABGA381:speed=7:nofsm',
+        'ecp5:lfe5u-85f:CABGA381:nofsm:speed=7',
+      ]) {
+        final target = Target.parse(spec) as FpgaTarget;
+        final harbor =
+            target.toHarborTarget(topCell: 'TopCell', frequency: 60000000)
+                as HarborFpgaTarget;
+        expect(target.noFsm, isTrue);
+        expect(target.speedGrade, '7');
+        expect(harbor.noFsm, isTrue);
+      }
+      expect(
+        (Target.parse('ecp5:lfe5u-85f:CABGA381') as FpgaTarget).noFsm,
+        isFalse,
+      );
+      expect(
+        () => Target.parse('ecp5:lfe5u-85f:CABGA381:nofsm:nofsm'),
+        throwsA(isA<FormatException>()),
+      );
+    });
+
     test('rejects invalid grades and other vendors', () {
       for (final spec in [
         'ecp5:lfe5u-85f:CABGA381:speed=5',
@@ -52,14 +75,14 @@ void main() {
     test('parses nofsm with other options in any order', () {
       final a =
           Target.parse('spartan7:xc7a200t:sbg484:speed=1:nofsm') as FpgaTarget;
-      expect(a.xilinxNoFsm, isTrue);
+      expect(a.noFsm, isTrue);
       expect(a.speedGrade, '1');
       final b =
           Target.parse('spartan7:xc7s50:csga324:nofsm:lut6cost=3') as FpgaTarget;
-      expect(b.xilinxNoFsm, isTrue);
+      expect(b.noFsm, isTrue);
       expect(b.xilinxLut6Cost, 3);
       expect(
-        (Target.parse('spartan7:xc7s50:csga324') as FpgaTarget).xilinxNoFsm,
+        (Target.parse('spartan7:xc7s50:csga324') as FpgaTarget).noFsm,
         isFalse,
       );
     });

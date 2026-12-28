@@ -134,8 +134,8 @@ packages:
     dependency: "direct overridden"
     description:
       path: "packages/harbor"
-      ref: e509a70f34fc22575746435f0d0cec4128b7901a
-      resolved-ref: e509a70f34fc22575746435f0d0cec4128b7901a
+      ref: "1627b3490476d2298e5a92e910fd38eefbf54eac"
+      resolved-ref: "1627b3490476d2298e5a92e910fd38eefbf54eac"
       url: "https://git.lilithsemi.com/LilithSemi/harbor"
     source: git
     version: "0.0.1"
@@ -143,8 +143,8 @@ packages:
     dependency: transitive
     description:
       path: "packages/harbor_formal"
-      ref: e509a70f34fc22575746435f0d0cec4128b7901a
-      resolved-ref: e509a70f34fc22575746435f0d0cec4128b7901a
+      ref: "1627b3490476d2298e5a92e910fd38eefbf54eac"
+      resolved-ref: "1627b3490476d2298e5a92e910fd38eefbf54eac"
       url: "https://git.lilithsemi.com/LilithSemi/harbor"
     source: git
     version: "0.0.1"

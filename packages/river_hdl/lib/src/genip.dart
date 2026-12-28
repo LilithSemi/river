@@ -157,7 +157,7 @@ sealed class Target {
             '${isSpartan7
                 ? '[:lut6cost=N][:speed=N][:nofsm]'
                 : isEcp5
-                ? '[:speed=N]'
+                ? '[:speed=N][:nofsm]'
                 : ''}, got: $spec',
           );
         }
@@ -188,7 +188,7 @@ sealed class Target {
                 'lut6cost must be a positive integer: $option',
               );
             }
-          } else if (isSpartan7 && option == 'nofsm') {
+          } else if ((isSpartan7 || isEcp5) && option == 'nofsm') {
             noFsm = true;
           } else {
             throw FormatException('Unknown FPGA target option: $option');
@@ -199,7 +199,7 @@ sealed class Target {
           device: parts[1],
           package: parts[2],
           xilinxLut6Cost: lut6Cost,
-          xilinxNoFsm: noFsm,
+          noFsm: noFsm,
           speedGrade: speedGrade,
         );
       case 'sky130':
@@ -244,8 +244,8 @@ class FpgaTarget extends Target {
   /// targets accept this setting.
   final int? xilinxLut6Cost;
 
-  /// Skip FSM extraction in the openXC7 synthesis flow.
-  final bool xilinxNoFsm;
+  /// Skip FSM extraction in the synthesis flow.
+  final bool noFsm;
 
   /// Build a Xilinx part with the Vivado flow in place of openXC7.
   final bool vivado;
@@ -255,7 +255,7 @@ class FpgaTarget extends Target {
     required this.device,
     required this.package,
     this.xilinxLut6Cost,
-    this.xilinxNoFsm = false,
+    this.noFsm = false,
     this.speedGrade,
     this.clockNPortName,
     this.vivado = false,
@@ -280,6 +280,7 @@ class FpgaTarget extends Target {
           frequency: frequency,
           pinMap: pins,
           extraConstraints: extraConstraints,
+          noFsm: noFsm,
         );
       case 'ice40':
         return HarborFpgaTarget.ice40(
@@ -306,7 +307,7 @@ class FpgaTarget extends Target {
             useOpenXc7: !vivado,
             useHimbaechel: !vivado,
             xilinxLut6Cost: xilinxLut6Cost,
-            xilinxNoFsm: xilinxNoFsm,
+            noFsm: noFsm,
           );
         }
         if (xilinxLut6Cost != null && !prefix.startsWith('xc7s')) {
@@ -325,7 +326,7 @@ class FpgaTarget extends Target {
             extraConstraints: extraConstraints,
             useOpenXc7: !vivado,
             useHimbaechel: !vivado,
-            xilinxNoFsm: xilinxNoFsm,
+            noFsm: noFsm,
           );
         }
         if (prefix.startsWith('xc7k')) {
@@ -339,7 +340,7 @@ class FpgaTarget extends Target {
             extraConstraints: extraConstraints,
             useOpenXc7: !vivado,
             useHimbaechel: !vivado,
-            xilinxNoFsm: xilinxNoFsm,
+            noFsm: noFsm,
           );
         }
         throw UnsupportedError('Unsupported Xilinx device: $device');
@@ -1091,7 +1092,7 @@ class RiverGenIpConfig {
           device: explicit.device,
           package: explicit.package,
           xilinxLut6Cost: explicit.xilinxLut6Cost,
-          xilinxNoFsm: explicit.xilinxNoFsm,
+          noFsm: explicit.noFsm,
           speedGrade: explicit.speedGrade ?? b.speedGrade,
           clockNPortName: b.clockNPortName,
           vivado: b.vendor == HarborFpgaVendor.vivado,
