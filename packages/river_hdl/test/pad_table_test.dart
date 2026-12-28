@@ -19,7 +19,13 @@ void main() {
       expect(RiverPad.parse('gpio:bidir:east:0:32').width, 32);
     });
     test('rejects a bad spec', () {
-      for (final s in ['uart_tx', 'a:output:up:1', 'a:power:south:1', 'a:output:south:x', 'a:output:south:1:0']) {
+      for (final s in [
+        'uart_tx',
+        'a:output:up:1',
+        'a:power:south:1',
+        'a:output:south:x',
+        'a:output:south:1:0',
+      ]) {
         expect(() => RiverPad.parse(s), throwsFormatException, reason: s);
       }
     });
@@ -27,7 +33,11 @@ void main() {
 
   group('RiverPadTable.check', () {
     test('a clean table has no issues', () {
-      final t = RiverPadTable.parse(['clk:clock:west:5', 'uart_tx:output:south:0', 'uart_rx:input:south:1']);
+      final t = RiverPadTable.parse([
+        'clk:clock:west:5',
+        'uart_tx:output:south:0',
+        'uart_rx:input:south:1',
+      ]);
       expect(t.check(), isEmpty);
     });
     test('a name twice is an issue', () {
@@ -40,7 +50,10 @@ void main() {
     });
     test('an output next to a clock is an issue', () {
       final t = RiverPadTable.parse(['clk:clock:west:5', 'led:output:west:7']);
-      expect(t.check(), contains(contains('led is 2 positions from the clock pad clk')));
+      expect(
+        t.check(),
+        contains(contains('led is 2 positions from the clock pad clk')),
+      );
     });
     test('an input next to a clock is fine', () {
       final t = RiverPadTable.parse(['clk:clock:west:5', 'reset:input:west:6']);
@@ -65,15 +78,27 @@ void main() {
   });
 
   group('RiverPadTable.checkTop', () {
-    final t = RiverPadTable.parse(['clk:clock:west:5', 'spi_io:bidir:north:0:4']);
+    final t = RiverPadTable.parse([
+      'clk:clock:west:5',
+      'spi_io:bidir:north:0:4',
+    ]);
     test('every top port covered is clean', () {
-      expect(t.checkTop(['clk', 'spi_io_out', 'spi_io_oe', 'spi_io_in']), isEmpty);
+      expect(
+        t.checkTop(['clk', 'spi_io_out', 'spi_io_oe', 'spi_io_in']),
+        isEmpty,
+      );
     });
     test('a top port with no pad is an issue', () {
-      expect(t.checkTop(['clk', 'spi_io_out', 'spi_io_oe', 'spi_io_in', 'uart_tx']), contains(contains('uart_tx has no pad')));
+      expect(
+        t.checkTop(['clk', 'spi_io_out', 'spi_io_oe', 'spi_io_in', 'uart_tx']),
+        contains(contains('uart_tx has no pad')),
+      );
     });
     test('a pad with no top port is an issue', () {
-      expect(t.checkTop(['spi_io_out', 'spi_io_oe', 'spi_io_in']), contains(contains('clk is not a top port')));
+      expect(
+        t.checkTop(['spi_io_out', 'spi_io_oe', 'spi_io_in']),
+        contains(contains('clk is not a top port')),
+      );
     });
   });
 
@@ -83,13 +108,18 @@ void main() {
     final asic = Target.parse('gf180mcu:3v3');
 
     test('an asic config with pads gives a target with a pad plan', () {
-      final target = asic.toHarborTarget(
-        topCell: 'stream_v1',
-        frequency: 12000000,
-        pdkRoot: pdk,
-        pads: RiverPadTable.parse(['clk:clock:west:5', 'uart_tx:output:south:0']),
-        fabSlot: '1x1',
-      ) as HarborAsicTarget;
+      final target =
+          asic.toHarborTarget(
+                topCell: 'stream_v1',
+                frequency: 12000000,
+                pdkRoot: pdk,
+                pads: RiverPadTable.parse([
+                  'clk:clock:west:5',
+                  'uart_tx:output:south:0',
+                ]),
+                fabSlot: '1x1',
+              )
+              as HarborAsicTarget;
       expect(target.padPlan, isNotNull);
       expect(target.flowTop, 'chip_top');
     }, skip: skip);
@@ -116,7 +146,13 @@ void main() {
           pads: RiverPadTable.parse(['clk:clock:west:1000']),
           fabSlot: '1x1',
         ),
-        throwsA(isA<ArgumentError>().having((e) => e.message, 'message', startsWith('Pad table: '))),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.message,
+            'message',
+            startsWith('Pad table: '),
+          ),
+        ),
       );
     }, skip: skip);
 
@@ -129,5 +165,125 @@ void main() {
       );
       expect(target, isA<HarborFpgaTarget>());
     });
+
+    test('a bad pad table is an error from toHarborTarget', () {
+      expect(
+        () => asic.toHarborTarget(
+          topCell: 't',
+          frequency: 1,
+          pdkRoot: pdk,
+          pads: RiverPadTable.parse(['a:output:south:0', 'a:output:south:4']),
+        ),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.message,
+            'message',
+            contains('a is in the pad table twice'),
+          ),
+        ),
+      );
+    }, skip: skip);
+
+    test('a fab slot without a pad table is an error', () {
+      expect(
+        () => asic.toHarborTarget(
+          topCell: 't',
+          frequency: 1,
+          pdkRoot: pdk,
+          fabSlot: '1x1',
+        ),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.message,
+            'message',
+            contains('fab slot needs a pad table'),
+          ),
+        ),
+      );
+    }, skip: skip);
+
+    test('a non asic target ignores a malformed pad and a fab slot', () {
+      final config = _config(
+        Target.parse('ecp5:lfe5u-45f:CABGA381'),
+        pads: ['junk'],
+        fabSlot: '9x9',
+      );
+      expect(config.buildTarget(), isA<HarborFpgaTarget>());
+    });
+
+    test('a non asic build skips the top port check', () async {
+      final config = _config(
+        Target.parse('ecp5:lfe5u-45f:CABGA381'),
+        pads: ['clk:clock:west:5'],
+      );
+      await config.buildSoC();
+    });
+
+    test('the top port check fails when a top port has no pad', () {
+      final config = _config(asic, pads: ['clk:clock:west:5'], pdkRoot: pdk);
+      expect(
+        () => config.checkPadTable(['clk', 'uart_tx']),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            allOf(startsWith('Pad table: '), contains('uart_tx has no pad')),
+          ),
+        ),
+      );
+    });
+
+    test('the top port check fails when a pad names a missing port', () {
+      final config = _config(
+        asic,
+        pads: ['clk:clock:west:5', 'nope:output:south:0'],
+        pdkRoot: pdk,
+      );
+      expect(
+        () => config.checkPadTable(['clk']),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('nope is not a top port'),
+          ),
+        ),
+      );
+    });
+
+    test('the top port check passes when the table covers every top port', () {
+      final config = _config(asic, pads: ['clk:clock:west:5'], pdkRoot: pdk);
+      config.checkPadTable(['clk']);
+    });
+
+    test('the top port check is skipped on a non asic target', () {
+      final config = _config(
+        Target.parse('ecp5:lfe5u-45f:CABGA381'),
+        pads: ['clk:clock:west:5'],
+      );
+      config.checkPadTable(['uart_tx']);
+    });
   });
 }
+
+RiverGenIpConfig _config(
+  Target target, {
+  List<String> pads = const [],
+  String? fabSlot,
+  String? pdkRoot,
+}) => RiverGenIpConfig(
+  name: 'pad_soc',
+  cores: ['rc1-n'],
+  interconnect: 'wishbone',
+  clockFrequency: 12000000,
+  target: target,
+  pdkRoot: pdkRoot,
+  pads: pads,
+  fabSlot: fabSlot,
+  devices: parseRiverDevices([
+    'sram_1=sram:0x80000000:64K',
+    'clint=clint:0x02000000',
+    'plic=plic:0x04000000',
+    'uart=uart:0x10000000',
+  ]),
+);

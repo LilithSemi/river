@@ -91,14 +91,8 @@ Future<void> main(List<String> arguments) async {
       'pdk-root',
       help: 'PDK installation root (required for ASIC targets)',
     )
-    ..addMultiOption(
-      'pad',
-      help: 'ASIC pad: name:kind:edge:position[:width]',
-    )
-    ..addOption(
-      'fab-slot',
-      help: 'Fab slot for the pad ring, for example 1x1',
-    )
+    ..addMultiOption('pad', help: 'ASIC pad: name:kind:edge:position[:width]')
+    ..addOption('fab-slot', help: 'Fab slot for the pad ring, for example 1x1')
     ..addMultiOption(
       'pin',
       abbr: 'p',
@@ -292,16 +286,6 @@ Future<void> main(List<String> arguments) async {
   }
 
   final soc = await config.buildSoC();
-  if (config.pads.isNotEmpty) {
-    final issues = RiverPadTable.parse(config.pads).checkTop([
-      ...soc.inputs.keys,
-      ...soc.outputs.keys,
-      ...soc.inOuts.keys,
-    ]);
-    if (issues.isNotEmpty) {
-      throw StateError('Pad table: ${issues.join('. ')}');
-    }
-  }
   final outputDir = Directory(args.option('output')!);
   await soc.generateAll(outputDir);
 

@@ -14,8 +14,8 @@ import 'core/imsic_port.dart';
 import 'core/debug_subsystem.dart';
 import 'ctrl_proto.dart';
 import 'devices.dart';
-import 'pad_table.dart';
 import 'dma_snoop_stage.dart';
+import 'pad_table.dart';
 import 'time_crossing.dart';
 import 'usb_dfu_subsystem.dart';
 
@@ -454,6 +454,9 @@ class AsicTarget extends Target {
       throw ArgumentError('ASIC target requires --pdk-root');
     }
     final provider = _createProvider(pdkRoot);
+    if (fabSlot != null && pads == null) {
+      throw ArgumentError('A fab slot needs a pad table, add a --pad option');
+    }
     HarborPadPlan? padPlan;
     if (pads != null) {
       final issues = pads.check();
@@ -1301,8 +1304,10 @@ class RiverGenIpConfig {
     frequency: oscFrequency,
     pins: fpgaPinMap,
     pdkRoot: pdkRoot,
-    pads: pads.isEmpty ? null : RiverPadTable.parse(pads),
-    fabSlot: fabSlot,
+    pads: effectiveTarget is AsicTarget && pads.isNotEmpty
+        ? RiverPadTable.parse(pads)
+        : null,
+    fabSlot: effectiveTarget is AsicTarget ? fabSlot : null,
   );
 
   /// Builds the bundled flash firmware image for the primary core, for emitting
@@ -1317,6 +1322,25 @@ class RiverGenIpConfig {
   }
 
   Future<HarborSoC> buildSoC() async {
+    final soc = await _buildSoCForCores();
+    checkPadTable([
+      ...soc.inputs.keys,
+      ...soc.outputs.keys,
+      ...soc.inOuts.keys,
+    ]);
+    return soc;
+  }
+
+  /// Throws when the pad table of an ASIC target does not match the top ports.
+  void checkPadTable(Iterable<String> topPorts) {
+    if (effectiveTarget is! AsicTarget || pads.isEmpty) return;
+    final issues = RiverPadTable.parse(pads).checkTop(topPorts);
+    if (issues.isNotEmpty) {
+      throw StateError('Pad table: ${issues.join('. ')}');
+    }
+  }
+
+  Future<HarborSoC> _buildSoCForCores() async {
     if (cores.length < 2) return _buildSoC();
     // With more than one core the memories need an exclusive monitor and the
     // ID width of the finished fabric, but they are built before the last
