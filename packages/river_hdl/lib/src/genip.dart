@@ -1360,6 +1360,8 @@ class RiverGenIpConfig {
               // The CLINT adds one to mtime for each cycle of its own clock.
               timebaseFrequency: timebaseFrequency,
               mmu: e.$2.mmu.hasPaging ? 'riscv,sv39' : null,
+              icache: _cpuCache(e.$2.l1cache?.i),
+              dcache: _cpuCache(e.$2.l1cache?.d),
             ),
           )
           .toList(),
@@ -1921,6 +1923,11 @@ class RiverGenIpConfig {
 
     return soc;
   }
+
+  /// The device tree geometry of an L1 cache, or null with no cache.
+  static HarborCpuCache? _cpuCache(HarborCacheConfig? c) => c == null
+      ? null
+      : HarborCpuCache(size: c.size, lineSize: c.lineSize, sets: c.sets);
 
   /// True when the SDR SDRAM runs on its own `mem` clock domain.
   bool _hasMemClock(HarborDeviceTarget? target) =>
