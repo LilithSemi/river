@@ -407,7 +407,7 @@ class RiverCoreConfig {
     this.resetVector = 0,
     required this.clock,
     required this.mxlen,
-    required this.extensions,
+    required List<RiscVExtension> extensions,
     required this.interrupts,
     required this.mmu,
     this.microcodeMode = MicrocodeMode.none,
@@ -450,7 +450,8 @@ class RiverCoreConfig {
     this.isolateOrdinaryFence = false,
     this.hpmCounters = 0,
     this.rvfi = false,
-  }) : commitWidth = commitWidth ?? issueWidth {
+  }) : commitWidth = commitWidth ?? issueWidth,
+       extensions = _withZihpm(extensions, hpmCounters) {
     // Each counter costs a full xlen accumulator plus an event mux, so the
     // count is fixed per tier and the spec caps it at 29.
     if (hpmCounters < 0 || hpmCounters > 29) {
@@ -670,6 +671,18 @@ class RiverCoreConfig {
     hpmCounters: hpmCounters,
     rvfi: rvfi ?? this.rvfi,
   );
+
+  /// Adds Zihpm after Zicntr when the hart has performance counters, so the
+  /// ISA report follows [hpmCounters].
+  static List<RiscVExtension> _withZihpm(
+    List<RiscVExtension> extensions,
+    int hpmCounters,
+  ) {
+    if (hpmCounters == 0 || extensions.contains(rvZihpm)) return extensions;
+    final at = extensions.indexOf(rvZicntr);
+    return [...extensions]
+      ..insert(at < 0 ? extensions.length : at + 1, rvZihpm);
+  }
 
   /// Instructions dispatched (renamed/allocated) per cycle.
   int get dispatchLanes => issueWidth.lanes;
