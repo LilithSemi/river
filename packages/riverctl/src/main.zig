@@ -1,7 +1,9 @@
-//! riverctl: talk to a River board over the RCP JTAG chain.
+//! riverctl: talk to a River board over the RCP JTAG chain or over Ethernet.
 
 const std = @import("std");
+const proto = @import("rcp_proto");
 const rcp_link = @import("rcp_link");
+const rcp_net = @import("rcp_net");
 const client_mod = @import("client.zig");
 const boards = @import("boards.zig");
 
@@ -14,17 +16,27 @@ pub const usage =
     \\
     \\commands:
     \\  info                          show the SoC, memory, cores and transports
-    \\  flash-blk <dev> <image> [--lba N]
+    \\  flash-blk <dev> <image> [--lba N] [--verify]
     \\                                write the image to block device <dev> from
-    \\                                sector N (default 0), then compare hashes
+    \\                                sector N (default 0). With --verify the board
+    \\                                hashes the range and the hashes must match
     \\  reboot [--rcp]                reset the SoC. With --rcp the board boots
     \\                                into RCP mode, else into its normal boot
+    \\  net-up [--ip A.B.C.D/N --gw A.B.C.D]
+    \\                                start Ethernet over JTAG, with DHCP or the
+    \\                                static address, and print IP, port and token
     \\
     \\options:
     \\  --serial S      adapter serial string
     \\  --board NAME    adapter serial from the board table
     \\  --tck-khz N     JTAG clock in kHz (default 30000)
     \\  --timeout-scale X  multiply every reply timeout by X (default 1), for slow boards
+    \\  --net           start Ethernet over JTAG, then run the command over TCP
+    \\  --ip A.B.C.D/N  static address for net-up or --net, needs --gw
+    \\                  (without it the board asks for DHCP)
+    \\  --gw A.B.C.D    gateway for the static address
+    \\  --connect IP:PORT  run the command over TCP with no JTAG, needs --token
+    \\  --token HEX     session token for --connect, 32 hex characters
     \\  --help          show this text
     \\
     \\--serial overrides --board. The board table is the file
@@ -40,26 +52,47 @@ pub const usage =
 const Command = union(enum) {
     help,
     info,
-    flash_blk: struct { dev: u8, image: []const u8, lba: u64 },
+    flash_blk: struct { dev: u8, image: []const u8, lba: u64, verify: bool = false },
     reboot: struct { rcp: bool },
+    net_up,
 };
+
+const Static = struct { ip: u32, prefix: u8, gw: u32 };
+const Target = struct { ip: u32, port: u16 };
 
 const Options = struct {
     serial: ?[]const u8 = null,
     board: ?[]const u8 = null,
     tck_khz: u32 = default_tck_khz,
     timeout_scale: f64 = 1,
+    /// Run the command over TCP after a NET_UP over JTAG.
+    net: bool = false,
+    /// The address for NET_UP. Null asks for DHCP.
+    static: ?Static = null,
+    connect: ?Target = null,
+    token: ?[proto.token_len]u8 = null,
     command: Command = .help,
 };
 
-const ParseError = error{ BadUsage, UnknownOption, UnknownCommand, MissingValue, BadNumber };
+const ParseError = error{
+    BadUsage,
+    UnknownOption,
+    UnknownCommand,
+    MissingValue,
+    BadNumber,
+    BadAddress,
+    BadToken,
+};
 
 /// Options may stand before or after the command.
 fn parseArgs(args: []const []const u8) ParseError!Options {
     var options: Options = .{};
     var name: ?[]const u8 = null;
     var rcp = false;
+    var verify = false;
     var lba: u64 = 0;
+    var cidr: ?Cidr = null;
+    var gw: ?u32 = null;
     var positional: [2][]const u8 = undefined;
     var positional_len: usize = 0;
 
@@ -89,8 +122,28 @@ fn parseArgs(args: []const []const u8) ParseError!Options {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             lba = std.fmt.parseInt(u64, args[i], 0) catch return error.BadNumber;
+        } else if (std.mem.eql(u8, arg, "--verify")) {
+            verify = true;
         } else if (std.mem.eql(u8, arg, "--rcp")) {
             rcp = true;
+        } else if (std.mem.eql(u8, arg, "--net")) {
+            options.net = true;
+        } else if (std.mem.eql(u8, arg, "--ip")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            cidr = try parseCidr(args[i]);
+        } else if (std.mem.eql(u8, arg, "--gw")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            gw = try parseIp4(args[i]);
+        } else if (std.mem.eql(u8, arg, "--connect")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            options.connect = try parseTarget(args[i]);
+        } else if (std.mem.eql(u8, arg, "--token")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            options.token = try parseToken(args[i]);
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return error.UnknownOption;
         } else if (name == null) {
@@ -109,14 +162,57 @@ fn parseArgs(args: []const []const u8) ParseError!Options {
     } else if (std.mem.eql(u8, command, "flash-blk")) {
         if (positional_len != 2 or rcp) return error.BadUsage;
         const dev = std.fmt.parseInt(u8, positional[0], 0) catch return error.BadNumber;
-        options.command = .{ .flash_blk = .{ .dev = dev, .image = positional[1], .lba = lba } };
+        options.command = .{ .flash_blk = .{ .dev = dev, .image = positional[1], .lba = lba, .verify = verify } };
     } else if (std.mem.eql(u8, command, "reboot")) {
         if (positional_len != 0 or lba != 0) return error.BadUsage;
         options.command = .{ .reboot = .{ .rcp = rcp } };
+    } else if (std.mem.eql(u8, command, "net-up")) {
+        if (positional_len != 0 or rcp or lba != 0 or options.net or options.connect != null) return error.BadUsage;
+        options.command = .net_up;
     } else {
         return error.UnknownCommand;
     }
+
+    // A static address needs both parts, and only a NET_UP uses it.
+    if ((cidr == null) != (gw == null)) return error.BadUsage;
+    if (cidr) |address| {
+        if (options.command != .net_up and !options.net) return error.BadUsage;
+        options.static = .{ .ip = address.ip, .prefix = address.prefix, .gw = gw.? };
+    }
+    if (verify and options.command != .flash_blk) return error.BadUsage;
+    if (options.net and options.connect != null) return error.BadUsage;
+    if ((options.connect == null) != (options.token == null)) return error.BadUsage;
     return options;
+}
+
+const Cidr = struct { ip: u32, prefix: u8 };
+
+/// Reads "A.B.C.D" as a number with the first byte highest.
+fn parseIp4(text: []const u8) ParseError!u32 {
+    const address = std.Io.net.Ip4Address.parse(text, 0) catch return error.BadAddress;
+    return std.mem.readInt(u32, &address.bytes, .big);
+}
+
+fn parseCidr(text: []const u8) ParseError!Cidr {
+    const slash = std.mem.indexOfScalar(u8, text, '/') orelse return error.BadAddress;
+    const prefix = std.fmt.parseInt(u8, text[slash + 1 ..], 10) catch return error.BadAddress;
+    if (prefix > 32) return error.BadAddress;
+    return .{ .ip = try parseIp4(text[0..slash]), .prefix = prefix };
+}
+
+fn parseTarget(text: []const u8) ParseError!Target {
+    const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.BadAddress;
+    const port = std.fmt.parseInt(u16, text[colon + 1 ..], 10) catch return error.BadAddress;
+    if (port == 0) return error.BadAddress;
+    return .{ .ip = try parseIp4(text[0..colon]), .port = port };
+}
+
+fn parseToken(text: []const u8) ParseError![proto.token_len]u8 {
+    var token: [proto.token_len]u8 = undefined;
+    if (text.len != token.len * 2) return error.BadToken;
+    _ = std.fmt.hexToBytes(&token, text) catch return error.BadToken;
+    if (std.mem.allEqual(u8, &token, 0)) return error.BadToken;
+    return token;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -154,9 +250,6 @@ fn run(init: std.process.Init, options: Options, out: *std.Io.Writer) !bool {
     const gpa = init.gpa;
     const io = init.io;
 
-    const serial = try pickSerial(init, options);
-    defer gpa.free(serial);
-
     // Read the image before the adapter opens, so a bad path costs no scan.
     var image: []u8 = &.{};
     defer gpa.free(image);
@@ -168,13 +261,94 @@ fn run(init: std.process.Init, options: Options, out: *std.Io.Writer) !bool {
         else => {},
     }
 
+    if (options.connect) |target| {
+        return runOverNet(gpa, options, target, options.token.?, image, out);
+    }
+
+    const serial = try pickSerial(init, options);
+    defer gpa.free(serial);
+
     var link = try rcp_link.Link.open(gpa, serial, rcp_chain, .{ .tck_khz = options.tck_khz });
     defer link.close();
     var client: client_mod.Client(rcp_link.Link) = try .init(gpa, &link);
     defer client.deinit();
     client.timeout_scale = options.timeout_scale;
 
-    execute(&client, options.command, image, out) catch |e| switch (e) {
+    if (options.command != .net_up and !options.net) {
+        return runCommand(&client, options, .jtag, image, out);
+    }
+
+    const reply = netUp(&client, io, options.static) catch |e| return outcome(&client, e, out);
+    if (options.command == .net_up) {
+        try writeNetUp(out, reply);
+        return false;
+    }
+    try out.print("network up at ", .{});
+    try writeIp(out, reply.ip);
+    try out.print(":{d}\n", .{reply.port});
+    return runOverNet(gpa, options, .{ .ip = reply.ip, .port = reply.port }, reply.token, image, out);
+}
+
+fn runOverNet(
+    gpa: std.mem.Allocator,
+    options: Options,
+    target: Target,
+    token: [proto.token_len]u8,
+    image: []const u8,
+    out: *std.Io.Writer,
+) !bool {
+    var link = try rcp_net.Link.open(gpa, target.ip, target.port, token);
+    defer link.close();
+    var client: client_mod.Client(rcp_net.Link) = try .init(gpa, &link);
+    defer client.deinit();
+    client.timeout_scale = options.timeout_scale;
+    return runCommand(&client, options, .ethernet, image, out);
+}
+
+/// Asks the board to start Ethernet. The host makes the token, because the
+/// board has no random source.
+fn netUp(client: *client_mod.Client(rcp_link.Link), io: std.Io, static: ?Static) !proto.NetUpReply {
+    var request: proto.NetUp = .{
+        .mode = if (static == null) .dhcp else .static,
+        .ip = if (static) |s| s.ip else 0,
+        .prefix = if (static) |s| s.prefix else 0,
+        .gw = if (static) |s| s.gw else 0,
+        .token = undefined,
+    };
+    while (true) {
+        io.random(&request.token);
+        if (!std.mem.allEqual(u8, &request.token, 0)) break;
+    }
+    return client.netUp(request);
+}
+
+fn writeIp(out: *std.Io.Writer, ip: u32) !void {
+    const bytes: [4]u8 = @bitCast(std.mem.nativeToBig(u32, ip));
+    try out.print("{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
+}
+
+fn writeNetUp(out: *std.Io.Writer, reply: proto.NetUpReply) !void {
+    try out.writeAll("ip ");
+    try writeIp(out, reply.ip);
+    try out.print("/{d}\ngateway ", .{reply.prefix});
+    try writeIp(out, reply.gw);
+    try out.print("\nport {d}\ntoken {x}\n", .{ reply.port, &reply.token });
+}
+
+fn runCommand(
+    client: anytype,
+    options: Options,
+    transport: client_mod.Transport,
+    image: []const u8,
+    out: *std.Io.Writer,
+) !bool {
+    execute(client, options.command, transport, image, out) catch |e| return outcome(client, e, out);
+    return false;
+}
+
+/// Turns a command error into the failure flag, or passes it on.
+fn outcome(client: anytype, e: anyerror, out: *std.Io.Writer) !bool {
+    switch (e) {
         error.HashMismatch => return true,
         error.Remote => {
             const remote = client.remote;
@@ -182,20 +356,23 @@ fn run(init: std.process.Init, options: Options, out: *std.Io.Writer) !bool {
             return true;
         },
         else => return e,
-    };
-    return false;
+    }
 }
 
 fn execute(
-    client: *client_mod.Client(rcp_link.Link),
+    client: anytype,
     command: Command,
+    transport: client_mod.Transport,
     image: []const u8,
     out: *std.Io.Writer,
 ) !void {
     switch (command) {
-        .help => unreachable,
-        .info => try client_mod.writeInfo(out, try client.info()),
-        .flash_blk => |flash| try client.flashBlk(flash.dev, flash.lba, image, out),
+        .help, .net_up => unreachable,
+        .info => try client_mod.writeInfo(out, try client.info(), transport),
+        .flash_blk => |flash| try client.flashBlk(flash.dev, flash.lba, image, .{
+            .stream = transport == .ethernet,
+            .verify = flash.verify,
+        }, out),
         .reboot => |reboot| {
             try client.reboot(reboot.rcp);
             try out.writeAll(if (reboot.rcp) "reset, board boots into RCP\n" else "reset\n");
@@ -232,6 +409,7 @@ const testing = std.testing;
 test {
     _ = client_mod;
     _ = boards;
+    _ = rcp_net;
 }
 
 test "info takes options on either side" {
@@ -248,6 +426,14 @@ test "flash-blk takes the device, image and lba" {
     try testing.expectEqualStrings("disk.img", flash.image);
     try testing.expectEqual(@as(u64, 0x800), flash.lba);
     try testing.expectEqualStrings("S", options.serial.?);
+}
+
+test "flash-blk verifies only with --verify, and --verify needs flash-blk" {
+    const plain = try parseArgs(&.{ "flash-blk", "0", "d.img" });
+    try testing.expect(!plain.command.flash_blk.verify);
+    const checked = try parseArgs(&.{ "flash-blk", "0", "d.img", "--verify" });
+    try testing.expect(checked.command.flash_blk.verify);
+    try testing.expectError(error.BadUsage, parseArgs(&.{ "info", "--verify" }));
 }
 
 test "reboot takes --rcp and the default clock is 30 MHz" {
@@ -274,4 +460,72 @@ test "timeout-scale takes a float or an integer" {
     try testing.expectEqual(@as(f64, 1), (try parseArgs(&.{"info"})).timeout_scale);
     try testing.expectError(error.BadNumber, parseArgs(&.{ "info", "--timeout-scale", "0" }));
     try testing.expectError(error.BadNumber, parseArgs(&.{ "info", "--timeout-scale", "x" }));
+}
+
+test "net-up takes no address, or a static one with a gateway" {
+    const dhcp = try parseArgs(&.{ "net-up", "--serial", "S" });
+    try testing.expect(dhcp.command == .net_up);
+    try testing.expect(dhcp.static == null);
+
+    const fixed = try parseArgs(&.{ "net-up", "--ip", "192.168.1.192/24", "--gw", "192.168.1.1" });
+    try testing.expectEqual(@as(u32, 0xC0A801C0), fixed.static.?.ip);
+    try testing.expectEqual(@as(u8, 24), fixed.static.?.prefix);
+    try testing.expectEqual(@as(u32, 0xC0A80101), fixed.static.?.gw);
+}
+
+test "--net runs a command over TCP and takes the same static address" {
+    const dhcp = try parseArgs(&.{ "--net", "info" });
+    try testing.expect(dhcp.net);
+    try testing.expect(dhcp.static == null);
+    try testing.expect(dhcp.command == .info);
+
+    const fixed = try parseArgs(&.{ "flash-blk", "1", "d.img", "--net", "--gw", "10.0.0.1", "--ip", "10.0.0.9/8" });
+    try testing.expect(fixed.net);
+    try testing.expectEqual(@as(u8, 8), fixed.static.?.prefix);
+    try testing.expectEqual(@as(u32, 0x0A000001), fixed.static.?.gw);
+}
+
+test "--connect and --token skip JTAG" {
+    const options = try parseArgs(&.{
+        "info", "--connect", "192.168.1.192:7700", "--token", "000102030405060708090a0b0c0d0e0f",
+    });
+    try testing.expectEqual(@as(u32, 0xC0A801C0), options.connect.?.ip);
+    try testing.expectEqual(@as(u16, 7700), options.connect.?.port);
+    try testing.expectEqual(@as(u8, 0x0f), options.token.?[15]);
+    try testing.expect(!options.net);
+}
+
+test "network options reject a bad mix or a bad value" {
+    const token = "000102030405060708090a0b0c0d0e0f";
+    try testing.expectError(error.BadUsage, parseArgs(&.{ "net-up", "--ip", "1.2.3.4/24" }));
+    try testing.expectError(error.BadUsage, parseArgs(&.{ "net-up", "--gw", "1.2.3.1" }));
+    try testing.expectError(error.BadUsage, parseArgs(&.{ "info", "--ip", "1.2.3.4/24", "--gw", "1.2.3.1" }));
+    try testing.expectError(error.BadUsage, parseArgs(&.{ "net-up", "--net" }));
+    try testing.expectError(error.BadUsage, parseArgs(&.{ "net-up", "--connect", "1.2.3.4:7700", "--token", token }));
+    try testing.expectError(error.BadUsage, parseArgs(&.{ "info", "--net", "--connect", "1.2.3.4:7700", "--token", token }));
+    try testing.expectError(error.BadUsage, parseArgs(&.{ "info", "--connect", "1.2.3.4:7700" }));
+    try testing.expectError(error.BadUsage, parseArgs(&.{ "info", "--token", token }));
+    try testing.expectError(error.BadAddress, parseArgs(&.{ "net-up", "--ip", "1.2.3.4", "--gw", "1.2.3.1" }));
+    try testing.expectError(error.BadAddress, parseArgs(&.{ "net-up", "--ip", "1.2.3.4/33", "--gw", "1.2.3.1" }));
+    try testing.expectError(error.BadAddress, parseArgs(&.{ "info", "--connect", "1.2.3.4", "--token", token }));
+    try testing.expectError(error.BadAddress, parseArgs(&.{ "info", "--connect", "1.2.3:7700", "--token", token }));
+    try testing.expectError(error.BadAddress, parseArgs(&.{ "info", "--connect", "1.2.3.4:0", "--token", token }));
+    try testing.expectError(error.BadToken, parseArgs(&.{ "info", "--connect", "1.2.3.4:7700", "--token", "abcd" }));
+    try testing.expectError(error.BadToken, parseArgs(&.{ "info", "--connect", "1.2.3.4:7700", "--token", "00000000000000000000000000000000" }));
+    try testing.expectError(error.BadToken, parseArgs(&.{ "info", "--connect", "1.2.3.4:7700", "--token", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" }));
+    try testing.expectError(error.MissingValue, parseArgs(&.{ "info", "--connect" }));
+}
+
+test "netUp writes IP, port and token in the text riverctl prints" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const token = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    try writeNetUp(&out.writer, .{ .ip = 0xC0A801C0, .prefix = 24, .gw = 0xC0A80101, .port = 7700, .token = token });
+    try testing.expectEqualStrings(
+        \\ip 192.168.1.192/24
+        \\gateway 192.168.1.1
+        \\port 7700
+        \\token 000102030405060708090a0b0c0d0e0f
+        \\
+    , out.written());
 }

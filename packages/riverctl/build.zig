@@ -23,6 +23,16 @@ pub fn build(b: *std.Build) void {
     const link_tests = b.addTest(.{ .root_module = link });
     const run_link_tests = b.addRunArtifact(link_tests);
 
+    const net = b.addModule("rcp_net", .{
+        .root_source_file = b.path("src/net_link.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "rcp_proto", .module = proto }},
+    });
+
+    const net_tests = b.addTest(.{ .root_module = net });
+    const run_net_tests = b.addRunArtifact(net_tests);
+
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -30,6 +40,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "rcp_proto", .module = proto },
             .{ .name = "rcp_link", .module = link },
+            .{ .name = "rcp_net", .module = net },
         },
     });
     const exe = b.addExecutable(.{ .name = "riverctl", .root_module = exe_module });
@@ -42,6 +53,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_cli_tests.step);
     test_step.dependOn(&run_proto_tests.step);
     test_step.dependOn(&run_link_tests.step);
+    test_step.dependOn(&run_net_tests.step);
 
     const riscv_target = b.resolveTargetQuery(.{
         .cpu_arch = .riscv64,

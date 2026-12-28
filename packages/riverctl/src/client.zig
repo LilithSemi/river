@@ -9,15 +9,25 @@ const proto = @import("rcp_proto");
 
 pub const sector_size = 512;
 pub const chunk_size = 64 * 1024;
+/// An all-zero run of this size goes as BLK_ZERO.
+pub const zero_unit = 4096;
+// The largest runs in one request, so the progress lines come often.
+const stream_run_max = 4 * 1024 * 1024;
+const zero_run_max = 64 * 1024 * 1024;
 pub const info_timeout_ms = 5000;
 const block_base_ms = 10_000;
 // Floor rates in bytes for each second.
 const write_rate = 4_000;
 const read_rate = 200_000;
 const poll_ms = 50;
+// The board waits up to 10 s for a DHCP answer.
+const net_up_timeout_ms = 15_000;
 
 comptime {
     assert(chunk_size % sector_size == 0);
+    assert(zero_unit % sector_size == 0);
+    assert(stream_run_max % zero_unit == 0 and zero_run_max % zero_unit == 0);
+    assert(zero_run_max / sector_size <= std.math.maxInt(u32));
     assert(9 + chunk_size <= proto.max_payload);
 }
 
@@ -38,13 +48,17 @@ pub fn policyFor(kind: proto.Type, payload: []const u8) Policy {
             const len: u64 = payload.len -| write_fixed;
             return .{ .timeout_ms = clampMs(block_base_ms + len * 1000 / write_rate), .attempts = 2 };
         },
-        .blk_read, .blk_hash => {
-            const attempts: u8 = if (kind == .blk_read) 2 else 1;
+        .blk_read, .blk_hash, .blk_stream, .blk_zero => {
+            // The raw data of a stream cannot go again with its frame.
+            const attempts: u8 = if (kind == .blk_read or kind == .blk_zero) 2 else 1;
             if (payload.len < range_count_at + 4) return .{ .timeout_ms = block_base_ms, .attempts = attempts };
             const count = std.mem.readInt(u32, payload[range_count_at..][0..4], .little);
             const bytes: u64 = @as(u64, count) * sector_size;
-            return .{ .timeout_ms = clampMs(block_base_ms + bytes * 1000 / read_rate), .attempts = attempts };
+            const rate: u64 = if (kind == .blk_stream or kind == .blk_zero) write_rate else read_rate;
+            return .{ .timeout_ms = clampMs(block_base_ms + bytes * 1000 / rate), .attempts = attempts };
         },
+        // A second send would start the network again.
+        .net_up => return .{ .timeout_ms = net_up_timeout_ms, .attempts = 1 },
         else => return .{ .timeout_ms = info_timeout_ms, .attempts = 2 },
     }
 }
@@ -53,12 +67,31 @@ fn clampMs(ms: u64) u32 {
     return @intCast(@min(ms, std.math.maxInt(u32)));
 }
 
+pub const FlashOptions = struct {
+    /// Send data as BLK_STREAM and zero runs as BLK_ZERO. Only a TCP link
+    /// takes them.
+    stream: bool = false,
+    /// Read the range back as a SHA-256 after the writes.
+    verify: bool = false,
+};
+
+/// The `zero_unit` bytes from `at`, fewer at the end of `image`.
+fn unitAt(image: []const u8, at: usize) []const u8 {
+    return image[at..][0..@min(zero_unit, image.len - at)];
+}
+
+fn isZero(bytes: []const u8) bool {
+    return std.mem.allEqual(u8, bytes, 0);
+}
+
 pub const Error = error{
     Timeout,
     /// The board answered with an err frame. See `Client.remote`.
     Remote,
     BadReply,
     HashMismatch,
+    /// The sum in a BLK_STREAM reply is not the sum of the data sent.
+    SumMismatch,
     ImageTooLarge,
 };
 
@@ -106,8 +139,7 @@ pub fn Client(comptime L: type) type {
             self.seq +%= 1;
             const len = try proto.encode(self.tx, kind, self.seq, payload);
             const policy = policyFor(kind, payload);
-            const scaled = @as(f64, @floatFromInt(policy.timeout_ms)) * self.timeout_scale;
-            const timeout_ms: u32 = @intFromFloat(@max(1, @min(scaled, 4e9)));
+            const timeout_ms = self.scaled(policy.timeout_ms);
             for (0..policy.attempts) |_| {
                 try self.link.send(self.tx[0..len]);
                 const frame = (try self.await(self.seq, timeout_ms)) orelse continue;
@@ -116,6 +148,50 @@ pub fn Client(comptime L: type) type {
                 return frame;
             }
             return error.Timeout;
+        }
+
+        fn scaled(self: *const Self, timeout_ms: u32) u32 {
+            const ms = @as(f64, @floatFromInt(timeout_ms)) * self.timeout_scale;
+            return @intFromFloat(@max(1, @min(ms, 4e9)));
+        }
+
+        /// Sends BLK_STREAM, its pad and `data` as raw bytes, then checks the
+        /// sum in the reply. A partial last sector is sent with zeros after it.
+        fn blkStream(self: *Self, dev: u8, lba: u64, data: []const u8) !void {
+            if (comptime !@hasDecl(L, "sendStream")) return error.StreamNeedsTcp;
+            assert(data.len > 0);
+            const whole = data.len / sector_size * sector_size;
+            var tail: [sector_size]u8 = @splat(0);
+            @memcpy(tail[0 .. data.len - whole], data[whole..]);
+            const count = std.math.cast(u32, std.math.divCeil(usize, data.len, sector_size) catch unreachable) orelse
+                return error.ImageTooLarge;
+
+            var sum: proto.BlkStream.Sum = .{};
+            sum.update(data[0..whole]);
+            if (whole < data.len) sum.update(&tail);
+
+            var req: [13]u8 = undefined;
+            _ = (proto.BlkStream{ .dev = dev, .lba = lba, .count = count }).write(&req);
+            self.seq +%= 1;
+            const len = try proto.encode(self.tx, .blk_stream, self.seq, &req);
+            const pad = proto.BlkStream.pad(self.link.streamOffset() + len);
+            @memset(self.tx[len..][0..pad], 0);
+            try self.link.sendStream(self.tx[0 .. len + pad]);
+            try self.link.sendStream(data[0..whole]);
+            if (whole < data.len) try self.link.sendStream(&tail);
+
+            const timeout_ms = self.scaled(policyFor(.blk_stream, &req).timeout_ms);
+            const frame = (try self.await(self.seq, timeout_ms)) orelse return error.Timeout;
+            if (frame.kind == .err) return self.fail(frame.payload);
+            if (frame.kind != .ok) return error.BadReply;
+            const got = proto.BlkStream.Sum.read(frame.payload) catch return error.BadReply;
+            if (got.a != sum.a or got.b != sum.b) return error.SumMismatch;
+        }
+
+        fn blkZero(self: *Self, dev: u8, lba: u64, count: u32) !void {
+            var req: [13]u8 = undefined;
+            _ = (proto.BlkZero{ .dev = dev, .lba = lba, .count = count }).write(&req);
+            _ = try self.request(.blk_zero, &req);
         }
 
         fn await(self: *Self, seq: u16, timeout_ms: u32) !?proto.Frame {
@@ -145,43 +221,39 @@ pub fn Client(comptime L: type) type {
             return proto.Info.read(frame.payload) catch error.BadReply;
         }
 
+        pub fn netUp(self: *Self, up: proto.NetUp) !proto.NetUpReply {
+            var payload: [proto.NetUp.size]u8 = undefined;
+            const len = up.write(&payload);
+            const frame = try self.request(.net_up, payload[0..len]);
+            return proto.NetUpReply.read(frame.payload) catch error.BadReply;
+        }
+
         /// Writes `image` to block device `dev` from sector `lba`. The last
-        /// sector is padded with zeros. After the writes, the board hashes
+        /// sector is padded with zeros. With `verify`, the board then hashes
         /// the whole range and the hash must equal the local SHA-256.
         pub fn flashBlk(
             self: *Self,
             dev: u8,
             lba: u64,
             image: []const u8,
+            options: FlashOptions,
             progress: *std.Io.Writer,
         ) !void {
             assert(image.len > 0);
             const sectors = std.math.divCeil(usize, image.len, sector_size) catch unreachable;
             const count = std.math.cast(u32, sectors) orelse return error.ImageTooLarge;
 
-            const chunk = try self.alloc.alloc(u8, chunk_size);
-            defer self.alloc.free(chunk);
-            const payload = try self.alloc.alloc(u8, 9 + chunk_size);
-            defer self.alloc.free(payload);
+            if (options.stream) {
+                try self.writeRuns(dev, lba, image, progress);
+            } else {
+                try self.writeChunks(dev, lba, image, progress);
+            }
+            if (!options.verify) return;
 
             var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
-            var done: usize = 0;
-            while (done < image.len) {
-                const take = @min(image.len - done, chunk_size);
-                const padded = std.mem.alignForward(usize, take, sector_size);
-                @memcpy(chunk[0..take], image[done..][0..take]);
-                @memset(chunk[take..padded], 0);
-                sha.update(chunk[0..padded]);
-
-                const at = lba + done / sector_size;
-                const len = (proto.BlkWrite{ .dev = dev, .lba = at, .data = chunk[0..padded] }).write(payload);
-                _ = try self.request(.blk_write, payload[0..len]);
-
-                done += take;
-                try progress.print("written {d} of {d} KiB\n", .{ done / 1024, image.len / 1024 });
-                try progress.flush();
-            }
-
+            sha.update(image);
+            const zeros: [sector_size]u8 = @splat(0);
+            sha.update(zeros[0 .. sectors * sector_size - image.len]);
             var hash_req: [13]u8 = undefined;
             _ = (proto.BlkHash{ .dev = dev, .lba = lba, .count = count }).write(&hash_req);
             const frame = try self.request(.blk_hash, &hash_req);
@@ -194,6 +266,57 @@ pub fn Client(comptime L: type) type {
             }
             try progress.print("hash {x} matches\n", .{&want});
             try progress.flush();
+        }
+
+        fn writeChunks(self: *Self, dev: u8, lba: u64, image: []const u8, progress: *std.Io.Writer) !void {
+            const chunk = try self.alloc.alloc(u8, chunk_size);
+            defer self.alloc.free(chunk);
+            const payload = try self.alloc.alloc(u8, 9 + chunk_size);
+            defer self.alloc.free(payload);
+
+            var done: usize = 0;
+            while (done < image.len) {
+                const take = @min(image.len - done, chunk_size);
+                const padded = std.mem.alignForward(usize, take, sector_size);
+                @memcpy(chunk[0..take], image[done..][0..take]);
+                @memset(chunk[take..padded], 0);
+
+                const at = lba + done / sector_size;
+                const len = (proto.BlkWrite{ .dev = dev, .lba = at, .data = chunk[0..padded] }).write(payload);
+                _ = try self.request(.blk_write, payload[0..len]);
+
+                done += take;
+                try progress.print("written {d} of {d} KiB\n", .{ done / 1024, image.len / 1024 });
+                try progress.flush();
+            }
+        }
+
+        /// Each all-zero `zero_unit` run goes as BLK_ZERO and each other
+        /// run as BLK_STREAM, so every sector gets written.
+        fn writeRuns(self: *Self, dev: u8, lba: u64, image: []const u8, progress: *std.Io.Writer) !void {
+            var done: usize = 0;
+            while (done < image.len) {
+                const zero = isZero(unitAt(image, done));
+                const max: usize = if (zero) zero_run_max else stream_run_max;
+                var end = done;
+                while (end < image.len and end - done < max) {
+                    const unit = unitAt(image, end);
+                    if (isZero(unit) != zero) break;
+                    end += unit.len;
+                }
+
+                const at = lba + done / sector_size;
+                if (zero) {
+                    const count: u32 = @intCast(std.math.divCeil(usize, end - done, sector_size) catch unreachable);
+                    try self.blkZero(dev, at, count);
+                } else {
+                    try self.blkStream(dev, at, image[done..end]);
+                }
+
+                done = end;
+                try progress.print("written {d} of {d} KiB\n", .{ done / 1024, image.len / 1024 });
+                try progress.flush();
+            }
         }
 
         /// Sets the mode request for the next boot, then resets the whole
@@ -215,8 +338,10 @@ fn coreName(core_type: u8) []const u8 {
     };
 }
 
-/// Prints the `riverctl info` text. JTAG is the transport in use.
-pub fn writeInfo(writer: *std.Io.Writer, info: proto.Info) !void {
+pub const Transport = enum { jtag, ethernet };
+
+/// Prints the `riverctl info` text. `current` is the transport in use.
+pub fn writeInfo(writer: *std.Io.Writer, info: proto.Info, current: Transport) !void {
     try writer.print("SoC: {s}\n", .{std.mem.sliceTo(&info.soc_name, 0)});
     if (info.mem_size == 0) {
         try writer.writeAll("Memory: unknown\n");
@@ -230,9 +355,11 @@ pub fn writeInfo(writer: *std.Io.Writer, info: proto.Info) !void {
     }
     try writer.print("Cores: {d} {s}\n", .{ info.hart_count, coreName(info.core_type) });
     try writer.writeAll("RCP transports:\n");
-    // This link is JTAG, whatever the board lists.
-    try writer.writeAll("  - JTAG (current)\n");
-    if (info.transports & 2 != 0) try writer.writeAll("  - Ethernet\n");
+    // The link in use is listed, whatever the board lists.
+    try writer.print("  - JTAG{s}\n", .{if (current == .jtag) " (current)" else ""});
+    if (info.transports & 2 != 0 or current == .ethernet) {
+        try writer.print("  - Ethernet{s}\n", .{if (current == .ethernet) " (current)" else ""});
+    }
 }
 
 const testing = std.testing;
@@ -251,10 +378,17 @@ const FakeLink = struct {
     // Requests after which the board stops answering.
     silent_after: ?u32 = null,
     corrupt_hash: bool = false,
+    corrupt_sum: bool = false,
     // What the board saw.
     requests: u32 = 0,
     writes: u32 = 0,
     hashes: u32 = 0,
+    streams: u32 = 0,
+    zeros: u32 = 0,
+    // Bytes from the link, for the stream pad.
+    received: u64 = 0,
+    // The BLK_STREAM that takes the next raw bytes.
+    stream: ?struct { seq: u16, pad: u2, at: usize, left: usize, start: usize } = null,
     mode: ?bool = null,
     soc_resets: u32 = 0,
     core_resets: u32 = 0,
@@ -286,6 +420,8 @@ const FakeLink = struct {
 
     pub fn send(self: *FakeLink, bytes: []const u8) !void {
         for (bytes) |byte| {
+            self.received += 1;
+            if (self.takeStream(byte)) continue;
             const frame = self.decoder.feed(byte) orelse continue;
             self.requests += 1;
             if (self.silent) continue;
@@ -294,6 +430,36 @@ const FakeLink = struct {
             }
             self.handle(frame);
         }
+    }
+
+    pub fn sendStream(self: *FakeLink, bytes: []const u8) !void {
+        return self.send(bytes);
+    }
+
+    pub fn streamOffset(self: *const FakeLink) u64 {
+        return self.received;
+    }
+
+    fn takeStream(self: *FakeLink, byte: u8) bool {
+        const s = if (self.stream) |*s| s else return false;
+        if (s.pad > 0) {
+            s.pad -= 1;
+            return true;
+        }
+        self.disk[s.at] = byte;
+        s.at += 1;
+        s.left -= 1;
+        if (s.left == 0) {
+            var sum: proto.BlkStream.Sum = .{};
+            sum.update(self.disk[s.start..s.at]);
+            if (self.corrupt_sum) sum.b +%= 1;
+            var buf: [proto.BlkStream.Sum.size]u8 = undefined;
+            _ = sum.write(&buf);
+            const seq = s.seq;
+            self.stream = null;
+            self.reply(.ok, seq, &buf);
+        }
+        return true;
     }
 
     pub fn recv(self: *FakeLink, buf: []u8, timeout_ms: u32) !usize {
@@ -358,6 +524,25 @@ const FakeLink = struct {
                 }
                 @memcpy(self.disk[at..][0..req.data.len], req.data);
                 self.writes += 1;
+                self.reply(.ok, frame.seq, "");
+            },
+            .blk_stream => {
+                const req = proto.BlkStream.read(frame.payload) catch unreachable;
+                const at = req.lba * sector_size;
+                self.streams += 1;
+                self.stream = .{
+                    .seq = frame.seq,
+                    .pad = proto.BlkStream.pad(self.received),
+                    .at = at,
+                    .left = req.count * sector_size,
+                    .start = at,
+                };
+            },
+            .blk_zero => {
+                const req = proto.BlkZero.read(frame.payload) catch unreachable;
+                const at = req.lba * sector_size;
+                @memset(self.disk[at..][0 .. req.count * sector_size], 0);
+                self.zeros += 1;
                 self.reply(.ok, frame.seq, "");
             },
             .blk_hash => {
@@ -448,7 +633,7 @@ test "flash-blk writes 64 KiB chunks and the hash matches" {
 
     var progress: std.Io.Writer.Allocating = .init(testing.allocator);
     defer progress.deinit();
-    try client.flashBlk(0, 16, image, &progress.writer);
+    try client.flashBlk(0, 16, image, .{ .verify = true }, &progress.writer);
 
     try testing.expectEqual(@as(u32, 3), fake.writes);
     const at = 16 * sector_size;
@@ -469,7 +654,7 @@ test "flash-blk reports a hash mismatch" {
     var progress: std.Io.Writer.Allocating = .init(testing.allocator);
     defer progress.deinit();
     const image: [1000]u8 = @splat(0xa5);
-    try testing.expectError(error.HashMismatch, client.flashBlk(0, 0, &image, &progress.writer));
+    try testing.expectError(error.HashMismatch, client.flashBlk(0, 0, &image, .{ .verify = true }, &progress.writer));
 }
 
 test "flash-blk stops on a board error and names the failure" {
@@ -481,7 +666,7 @@ test "flash-blk stops on a board error and names the failure" {
     var progress: std.Io.Writer.Allocating = .init(testing.allocator);
     defer progress.deinit();
     const image: [4096]u8 = @splat(1);
-    try testing.expectError(error.Remote, client.flashBlk(0, 0, &image, &progress.writer));
+    try testing.expectError(error.Remote, client.flashBlk(0, 0, &image, .{ .verify = true }, &progress.writer));
     try testing.expectEqualStrings("out of range", client.remote.msg);
     try testing.expectEqual(@as(u16, 7), client.remote.code);
 }
@@ -519,7 +704,7 @@ test "reboot drops a partial frame in the decoder" {
 test "info text has the board shape" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try writeInfo(&out.writer, FakeLink.device_info);
+    try writeInfo(&out.writer, FakeLink.device_info, .jtag);
     try testing.expectEqualStrings(
         \\SoC: Estuary V1
         \\Memory: 1GB
@@ -539,7 +724,7 @@ test "info text says unknown memory and sizes in MB" {
     info.hart_count = 2;
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try writeInfo(&out.writer, info);
+    try writeInfo(&out.writer, info, .jtag);
     try testing.expectEqualStrings(
         \\SoC: Estuary V1
         \\Memory: unknown
@@ -551,7 +736,7 @@ test "info text says unknown memory and sizes in MB" {
 
     info.mem_size = 256 << 20;
     out.clearRetainingCapacity();
-    try writeInfo(&out.writer, info);
+    try writeInfo(&out.writer, info, .jtag);
     try testing.expect(std.mem.indexOf(u8, out.written(), "Memory: 256MB\n") != null);
 }
 
@@ -564,7 +749,7 @@ fn flashChecked(fake: *FakeLink, lba: u64, image: []const u8) !void {
     defer client.deinit();
     var progress: std.Io.Writer.Allocating = .init(testing.allocator);
     defer progress.deinit();
-    try client.flashBlk(0, lba, image, &progress.writer);
+    try client.flashBlk(0, lba, image, .{ .verify = true }, &progress.writer);
     const at = lba * sector_size;
     try testing.expectEqualSlices(u8, image, fake.disk[at..][0..image.len]);
 }
@@ -596,7 +781,7 @@ test "a timeout inside a flash is an error and no hash runs" {
 
     var progress: std.Io.Writer.Allocating = .init(testing.allocator);
     defer progress.deinit();
-    try testing.expectError(error.Timeout, client.flashBlk(0, 0, image, &progress.writer));
+    try testing.expectError(error.Timeout, client.flashBlk(0, 0, image, .{ .verify = true }, &progress.writer));
     try testing.expectEqual(@as(u32, 1), fake.writes);
     try testing.expectEqual(@as(u32, 0), fake.hashes);
 }
@@ -611,7 +796,7 @@ test "a hash that gets no reply is sent once" {
 
     var progress: std.Io.Writer.Allocating = .init(testing.allocator);
     defer progress.deinit();
-    try testing.expectError(error.Timeout, client.flashBlk(0, 0, &image, &progress.writer));
+    try testing.expectError(error.Timeout, client.flashBlk(0, 0, &image, .{ .verify = true }, &progress.writer));
     // One write, then one hash request with no resend.
     try testing.expectEqual(@as(u32, 2), fake.requests);
 }
@@ -668,6 +853,10 @@ test "reply timeouts follow the size of the request" {
     const info = policyFor(.info, "");
     try testing.expectEqual(@as(u32, 5000), info.timeout_ms);
     try testing.expectEqual(@as(u8, 2), info.attempts);
+
+    const net_up = policyFor(.net_up, "");
+    try testing.expect(net_up.timeout_ms > 10_000);
+    try testing.expectEqual(@as(u8, 1), net_up.attempts);
 }
 
 test "info text marks JTAG current even when the board does not list it" {
@@ -675,7 +864,104 @@ test "info text marks JTAG current even when the board does not list it" {
     info.transports = 0;
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try writeInfo(&out.writer, info);
+    try writeInfo(&out.writer, info, .jtag);
     try testing.expect(std.mem.indexOf(u8, out.written(), "  - JTAG (current)\n") != null);
     try testing.expect(std.mem.indexOf(u8, out.written(), "Ethernet") == null);
+}
+
+test "info text marks Ethernet current over the network" {
+    var info = FakeLink.device_info;
+    info.transports = 3;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeInfo(&out.writer, info, .ethernet);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "  - JTAG\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "  - Ethernet (current)\n") != null);
+}
+
+// 4 KiB data, 8 KiB zero, 4 KiB data, 4 KiB zero, then 1000 data bytes.
+fn mixedImage(image: []u8) void {
+    fillImage(image);
+    @memset(image[4096..12288], 0);
+    @memset(image[16384..20480], 0);
+}
+
+fn flashStream(fake: *FakeLink, lba: u64, image: []const u8, verify: bool) !void {
+    var client = try testClient(fake);
+    defer client.deinit();
+    var progress: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer progress.deinit();
+    try client.flashBlk(0, lba, image, .{ .stream = true, .verify = verify }, &progress.writer);
+}
+
+test "a streamed flash sends zero runs as BLK_ZERO and the rest as BLK_STREAM" {
+    var fake: FakeLink = try .init(testing.allocator, 64 * 1024);
+    defer fake.deinit();
+    // A zero run must write its zeros, so the disk starts with other bytes.
+    @memset(fake.disk, 0xA5);
+    // The HELLO of a real connection puts the first frame at an odd offset.
+    fake.received = 3;
+    var image: [20480 + 1000]u8 = undefined;
+    mixedImage(&image);
+
+    try flashStream(&fake, 1, &image, false);
+    const at = sector_size;
+    try testing.expectEqualSlices(u8, &image, fake.disk[at..][0..image.len]);
+    // The rest of the last sector is zero, and the sector after it stays.
+    const end = at + image.len;
+    try testing.expect(std.mem.allEqual(u8, fake.disk[end..][0 .. 1024 - 1000], 0));
+    try testing.expectEqual(@as(u8, 0xA5), fake.disk[at + 21504]);
+    try testing.expectEqual(@as(u32, 3), fake.streams);
+    try testing.expectEqual(@as(u32, 2), fake.zeros);
+    try testing.expectEqual(@as(u32, 0), fake.writes);
+    try testing.expectEqual(@as(u32, 0), fake.hashes);
+}
+
+test "a streamed image that ends in zeros writes them as BLK_ZERO" {
+    var fake: FakeLink = try .init(testing.allocator, 64 * 1024);
+    defer fake.deinit();
+    @memset(fake.disk, 0xA5);
+    var image: [4096 + 700]u8 = undefined;
+    fillImage(&image);
+    @memset(image[4096..], 0);
+
+    try flashStream(&fake, 0, &image, false);
+    try testing.expectEqualSlices(u8, &image, fake.disk[0..image.len]);
+    try testing.expect(std.mem.allEqual(u8, fake.disk[image.len..5120], 0));
+    try testing.expectEqual(@as(u8, 0xA5), fake.disk[5120]);
+    try testing.expectEqual(@as(u32, 1), fake.streams);
+    try testing.expectEqual(@as(u32, 1), fake.zeros);
+}
+
+test "verify hashes the range after a streamed flash" {
+    var fake: FakeLink = try .init(testing.allocator, 64 * 1024);
+    defer fake.deinit();
+    var image: [20480 + 1000]u8 = undefined;
+    mixedImage(&image);
+
+    try flashStream(&fake, 0, &image, true);
+    try testing.expectEqual(@as(u32, 1), fake.hashes);
+}
+
+test "a stream sum that does not match is an error" {
+    var fake: FakeLink = try .init(testing.allocator, 64 * 1024);
+    defer fake.deinit();
+    fake.corrupt_sum = true;
+    var image: [4096]u8 = undefined;
+    fillImage(&image);
+
+    try testing.expectError(error.SumMismatch, flashStream(&fake, 0, &image, false));
+}
+
+test "stream and zero timeouts follow the block count" {
+    var payload: [13]u8 = undefined;
+    _ = (proto.BlkStream{ .dev = 0, .lba = 0, .count = 128 }).write(&payload);
+    const stream = policyFor(.blk_stream, &payload);
+    // 10 s plus 64 KiB at 4 kB/s, and no resend of raw data.
+    try testing.expectEqual(@as(u32, 10_000 + 16_384), stream.timeout_ms);
+    try testing.expectEqual(@as(u8, 1), stream.attempts);
+
+    const zero = policyFor(.blk_zero, &payload);
+    try testing.expectEqual(@as(u32, 10_000 + 16_384), zero.timeout_ms);
+    try testing.expectEqual(@as(u8, 2), zero.attempts);
 }

@@ -29,6 +29,7 @@ pub const Type = enum(u8) {
     net_up = 6,
     hello = 7,
     blk_stream = 8,
+    blk_zero = 9,
     ok = 0x80,
     err = 0x81,
 };
@@ -259,6 +260,60 @@ pub const BlkStream = struct {
     /// The pad bytes after a frame that ends at `stream_offset`.
     pub fn pad(stream_offset: u64) u2 {
         return @truncate(0 -% stream_offset);
+    }
+
+    /// The reply to a BLK_STREAM. Over the data as 64-bit little endian
+    /// words, from zero: a = a + w, then b = b + a, both mod 2^64.
+    pub const Sum = struct {
+        a: u64 = 0,
+        b: u64 = 0,
+
+        pub const size = 16;
+
+        /// `bytes.len` must be a multiple of 8.
+        pub fn update(self: *Sum, bytes: []const u8) void {
+            assert(bytes.len % 8 == 0);
+            var at: usize = 0;
+            while (at < bytes.len) : (at += 8) {
+                self.a +%= std.mem.readInt(u64, bytes[at..][0..8], .little);
+                self.b +%= self.a;
+            }
+        }
+
+        pub fn read(bytes: []const u8) ParseError!Sum {
+            try checkLen(bytes, size);
+            if (bytes.len != size) return error.Invalid;
+            return .{
+                .a = std.mem.readInt(u64, bytes[0..8], .little),
+                .b = std.mem.readInt(u64, bytes[8..16], .little),
+            };
+        }
+
+        /// `out` must hold 16 bytes.
+        pub fn write(self: Sum, out: []u8) usize {
+            assert(out.len >= size);
+            std.mem.writeInt(u64, out[0..8], self.a, .little);
+            std.mem.writeInt(u64, out[8..16], self.b, .little);
+            return size;
+        }
+    };
+};
+
+/// Writes `count` zero blocks from `lba`.
+pub const BlkZero = struct {
+    dev: u8,
+    lba: u64,
+    count: u32,
+
+    const Impl = DevRange(BlkZero);
+
+    pub fn read(bytes: []const u8) ParseError!BlkZero {
+        return Impl.read(bytes);
+    }
+
+    /// `out` must hold 13 bytes.
+    pub fn write(self: BlkZero, out: []u8) usize {
+        return Impl.write(self, out);
     }
 };
 
@@ -733,4 +788,27 @@ test "ErrCode values match the board" {
 
 test {
     _ = @import("proto_vectors.zig");
+}
+
+test "BlkStream.Sum adds 64-bit words into a, and each a into b" {
+    var sum: BlkStream.Sum = .{};
+    var bytes: [24]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], 1, .little);
+    std.mem.writeInt(u64, bytes[8..16], 2, .little);
+    std.mem.writeInt(u64, bytes[16..24], std.math.maxInt(u64), .little);
+    sum.update(&bytes);
+    try testing.expectEqual(@as(u64, 2), sum.a);
+    try testing.expectEqual(@as(u64, 6), sum.b);
+
+    var out: [BlkStream.Sum.size]u8 = undefined;
+    _ = sum.write(&out);
+    try testing.expectEqual(sum, try BlkStream.Sum.read(&out));
+    try testing.expectError(error.Truncated, BlkStream.Sum.read(out[0..15]));
+}
+
+test "BlkZero round trips" {
+    const req: BlkZero = .{ .dev = 1, .lba = 0x800000, .count = 0x20000 };
+    var out: [13]u8 = undefined;
+    const len = req.write(&out);
+    try testing.expectEqual(req, try BlkZero.read(out[0..len]));
 }
