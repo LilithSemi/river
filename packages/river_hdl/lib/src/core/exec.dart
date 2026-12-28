@@ -563,6 +563,9 @@ abstract class ExecutionUnit extends Module {
   // A registered read done with a valid answer, for the load chain. Null
   // when the read done has no early part.
   Logic? _memDoneReg;
+  // High when the stores before a fence have left the core. Null when a
+  // fence does not wait for them.
+  Logic? _memDrained;
   // The last exclusive bus access had EXOKAY. Null with no exclusive bus.
   Logic? _memExOkay;
   // A write of another master hit the reserved line. Null with no snoop.
@@ -937,6 +940,7 @@ abstract class ExecutionUnit extends Module {
     Logic? interruptTake,
     Logic? interruptCause,
     Logic? memDoneReg,
+    Logic? memDrained,
     Logic? memExOkay,
     Logic? reservationLost,
     Logic? virtIn,
@@ -1217,6 +1221,9 @@ abstract class ExecutionUnit extends Module {
     }
     if (memDoneReg != null) {
       _memDoneReg = addInput('memDoneReg', memDoneReg);
+    }
+    if (memDrained != null) {
+      _memDrained = addInput('memDrained', memDrained);
     }
     if (memExOkay != null) _memExOkay = addInput('memExOkay', memExOkay);
     if (reservationLost != null) {
@@ -2744,6 +2751,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     super.interruptTake,
     super.interruptCause,
     super.memDoneReg,
+    super.memDrained,
     super.memExOkay,
     super.reservationLost,
     super.virtIn,
@@ -5485,8 +5493,10 @@ class DynamicExecutionUnit extends ExecutionUnit {
                       then: [dataFence < 1],
                       orElse: [fence < 1],
                     ),
-                    _stepNext(mopStep),
-                    microcodeRead.en < 0,
+                    If(
+                      _memDrained ?? Const(1),
+                      then: [_stepNext(mopStep), microcodeRead.en < 0],
+                    ),
                   ]),
                   if (mop.containsKey('ValidateField'))
                     CaseItem(
@@ -5927,6 +5937,7 @@ class StaticExecutionUnit extends ExecutionUnit {
     super.interruptTake,
     super.interruptCause,
     super.memDoneReg,
+    super.memDrained,
     super.memExOkay,
     super.reservationLost,
     super.virtIn,
@@ -8240,7 +8251,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                     then: [dataFence < 1],
                     orElse: [fence < 1],
                   ),
-                  mopStep < mopStep + 1,
+                  If(_memDrained ?? Const(1), then: [mopStep < mopStep + 1]),
                 ]),
               );
             } else if (mop is RiscVInterruptHold) {

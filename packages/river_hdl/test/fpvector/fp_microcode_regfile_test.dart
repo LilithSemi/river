@@ -100,32 +100,55 @@ void main() {
   ];
   final storeParkPc = (storeBody.length - 1) * 4;
 
-  test(
-    'fld does not write the integer register file (rc1-f)',
-    timeout: Timeout(Duration(minutes: 20)),
-    () => coreTest(
-      memImage({
-        0x0: body,
-        0x2000: [0x1234ABCD, 0],
-      }),
-      {Register.x19: 0x123, Register.x20: 0x123},
-      config,
-      nextPc: parkPc,
-      maxCycles: 40000,
+  // The five stage build. Its physical L1s need Sv39 in the config.
+  final five = RiverCoreConfigV1.fullPipelined(
+    interrupts: [],
+    mmu: HarborMmuConfig(
+      mxlen: RiscVMxlen.rv64,
+      pagingModes: const [RiscVPagingMode.bare, RiscVPagingMode.sv39],
+      tlbLevels: const [],
+      pmp: HarborPmpConfig.none,
+      pma: const HarborPmaConfig(
+        regions: [HarborPmaRegion(start: 0, size: 0x10000)],
+      ),
     ),
+    clock: config.clock,
   );
 
-  test(
-    'fsd does not read the integer register file (rc1-f)',
-    timeout: Timeout(Duration(minutes: 20)),
-    () => coreTest(
-      memImage({0x0: storeBody}),
-      const <Register, int>{},
-      config,
-      nextPc: storeParkPc,
-      maxCycles: 40000,
-      // f19 is zero out of reset. The integer x19 sentinel must not appear.
-      memStates: {0x2008: 0},
-    ),
-  );
+  for (final (tier, config) in [('rc1-f', config), ('five stage', five)]) {
+    test(
+      'fld does not write the integer register file ($tier)',
+      timeout: Timeout(Duration(minutes: 20)),
+      () => coreTest(
+        memImage({
+          0x0: body,
+          0x2000: [0x1234ABCD, 0],
+        }),
+        {Register.x19: 0x123, Register.x20: 0x123},
+        config,
+        nextPc: parkPc,
+        maxCycles: 40000,
+      ),
+    );
+
+    test(
+      'fsd does not read the integer register file ($tier)',
+      timeout: Timeout(Duration(minutes: 20)),
+      () => coreTest(
+        memImage({
+          0x0: storeBody,
+          // The five stage build posts the store, so the old value must be
+          // seen to change.
+          if (config == five) 0x2008: [0xDEAD, 0],
+        }),
+        const <Register, int>{},
+        config,
+        nextPc: storeParkPc,
+        maxCycles: 40000,
+        drainStores: config == five,
+        // f19 is zero out of reset. The integer x19 sentinel must not appear.
+        memStates: {0x2008: 0},
+      ),
+    );
+  }
 }

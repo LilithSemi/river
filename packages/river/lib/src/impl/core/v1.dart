@@ -141,8 +141,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          stages: RiverPipelineStages.single,
        );
 
-  /// Experimental rc1-f with a pipelined integer path. It is not a fixed tier
-  /// profile.
+  /// rc1-f with a pipelined integer path. The rc1-f preset of genip uses
+  /// [RiverPipelineStages.five]. [full] is the serial microcode form.
   RiverCoreConfigV1.fullPipelined({
     int vendorId = 0,
     int archId = riverArchId,

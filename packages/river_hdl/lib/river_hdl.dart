@@ -21,6 +21,8 @@ export 'src/core/issue.dart';
 export 'src/core/mmu.dart';
 export 'src/core/compressed_fetch_buffer.dart';
 export 'src/core/instruction_aligner.dart';
+export 'src/core/commit_pipeline.dart';
+export 'src/core/inorder/inorder_pipeline.dart';
 export 'src/core/pipeline.dart';
 export 'src/core/prefetch_fetcher.dart';
 export 'src/core/pipelined_fetcher.dart';

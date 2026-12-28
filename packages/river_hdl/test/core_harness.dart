@@ -51,6 +51,9 @@ Future<void> coreTest(
   // RIVER_MEM_* set the harness keeps the instantaneous MemoryModel it always
   // had. See adversarial_memory.dart.
   AdversarialMemory? memory,
+  // Wait for the five stage store buffer and the L1 store slot to empty
+  // before the memory compare. The program must park in a loop at nextPc.
+  bool drainStores = false,
 }) async {
   final behaviour = memory ?? AdversarialMemory.fromEnvironment();
   final clk = SimpleClockGenerator(20).clk;
@@ -265,6 +268,17 @@ Future<void> coreTest(
   final doneAtStop = core.pipeline.done.value;
   final pcAtStop = core.pipeline.nextPc.value;
   await settleCommit(clk);
+  final pipe = core.pipeline;
+  if (drainStores && reached && pipe is InOrderPipeline) {
+    final idle = pipe.longOp.input('stores_idle');
+    var drained = false;
+    for (var i = 0; i < 400 && !drained; i++) {
+      final e = pipe.mem.sbEmpty.value, s = idle.value;
+      drained = e.isValid && e.toBool() && s.isValid && s.toBool();
+      if (!drained) await clk.nextPosedge;
+    }
+    expect(drained, isTrue, reason: 'the stores did not drain');
+  }
 
   if (trace && !reached) {
     final tail = distinctPcs.length > 40

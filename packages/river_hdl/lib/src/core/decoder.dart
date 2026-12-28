@@ -28,6 +28,10 @@ abstract class InstructionDecoder extends Module {
   late final int decodeRomAddrWidth;
   final List<String> staticInstructions;
 
+  /// When true, the outputs keep their values while enable is low. When
+  /// false, they go to 0.
+  final bool holdWhenDisabled;
+
   Logic get done => output('done');
   Logic get valid => output('valid');
   Logic get index => output('index');
@@ -70,6 +74,7 @@ abstract class InstructionDecoder extends Module {
     required this.microcode,
     required this.mxlen,
     this.staticInstructions = const [],
+    this.holdWhenDisabled = false,
     super.name = 'river_instruction_decoder',
   }) {
     clk = addInput('clk', clk);
@@ -162,18 +167,20 @@ abstract class InstructionDecoder extends Module {
               if (microcodeRead != null)
                 ...decodeMicrocode(input, microcodeRead, keyRead),
             ],
-            orElse: [
-              valid < 0,
-              index < 0,
-              done < 0,
-              if (microcodeRead != null) ...[
-                microcodeRead.en < 0,
-                microcodeRead.addr < 0,
-              ],
-              ...instrTypeMap.entries.map((entry) => entry.value < 0),
-              ...fields.entries.map((entry) => entry.value < 0),
-              ...this.reset(),
-            ],
+            orElse: holdWhenDisabled
+                ? []
+                : [
+                    valid < 0,
+                    index < 0,
+                    done < 0,
+                    if (microcodeRead != null) ...[
+                      microcodeRead.en < 0,
+                      microcodeRead.addr < 0,
+                    ],
+                    ...instrTypeMap.entries.map((entry) => entry.value < 0),
+                    ...fields.entries.map((entry) => entry.value < 0),
+                    ...this.reset(),
+                  ],
           ),
         ],
       ),
@@ -735,6 +742,7 @@ class StaticInstructionDecoder extends InstructionDecoder {
     super.counterWidth = 32,
     super.pcIn,
     this.flat = false,
+    super.holdWhenDisabled,
     super.name = 'river_static_instruction_decoder',
   });
 
@@ -874,7 +882,7 @@ class StaticInstructionDecoder extends InstructionDecoder {
       }
       if (isComp) {
         for (final role in const ['rd', 'rs1', 'rs2']) {
-          put(role, _compRegKey(op, role), () => compReg(op, instr, role), i);
+          put(role, compRegKey(op, role), () => compReg(op, instr, role), i);
         }
       }
       put(
@@ -896,9 +904,9 @@ class StaticInstructionDecoder extends InstructionDecoder {
     ];
   }
 
-  // A name for the value that [compReg] gives. Two operations with the same
-  // name have the same value.
-  String _compRegKey(RiscVOperation op, String role) {
+  /// A name for the value that [compReg] gives. Two operations with the same
+  /// name have the same value.
+  String compRegKey(RiscVOperation op, String role) {
     final fixed = switch (role) {
       'rd' => op.fixedRd,
       'rs1' => op.fixedRs1,

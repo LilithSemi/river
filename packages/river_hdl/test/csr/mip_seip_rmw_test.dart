@@ -40,7 +40,15 @@ void main() {
       clock: clock,
       resetVector: 0,
     ),
-    'rc1-f': () => RiverCoreConfigV1.full(
+    'rc1-f': () => RiverCoreConfigV1.fullPipelined(
+      mmu: mmu(),
+      interrupts: [],
+      clock: clock,
+      resetVector: 0,
+      stages: RiverPipelineStages.five,
+    ),
+    // The serial microcode form of rc1-f.
+    'rc1-f serial': () => RiverCoreConfigV1.full(
       mmu: mmu(),
       interrupts: [],
       clock: clock,

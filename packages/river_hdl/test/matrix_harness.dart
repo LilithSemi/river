@@ -43,6 +43,10 @@ class MatrixCell {
   /// PC the program halts at (the trailing nop).
   final int nextPc;
 
+  /// GPRs that the ISA lets take more than one value, with the values the HDL
+  /// can give. They are not compared with the golden.
+  final Map<Register, Set<int>> anyOf;
+
   const MatrixCell(
     this.name,
     this.program, {
@@ -51,6 +55,7 @@ class MatrixCell {
     this.checkRegs = const [],
     this.checkMem = const [],
     required this.nextPc,
+    this.anyOf = const {},
   });
 }
 
@@ -289,7 +294,7 @@ Future<_Golden> _emulatorGolden(
   // A paged config starts at the prologue, not at the cell program, so the
   // emulator gets the same prologue, page tables and satp seed. The map is an
   // identity map, so the architectural results do not change.
-  if (config.mmu.hasPaging) {
+  if (matrixPaged(config)) {
     for (var i = 0; i < matrixPagedPrologue.length; i++) {
       ww(config.resetVector + i * 4, matrixPagedPrologue[i]);
     }
@@ -377,7 +382,7 @@ class _MatrixCore {
     final core = RiverCore(
       config,
       busConfig: wbConfig,
-      resetPrivilege: config.mmu.hasPaging ? PrivilegeMode.supervisor.id : null,
+      resetPrivilege: matrixPaged(config) ? PrivilegeMode.supervisor.id : null,
     );
     core.input('clk').srcConnection! <= clk;
     core.input('reset').srcConnection! <= reset;
@@ -495,9 +500,12 @@ class _MatrixCore {
       return '${sb.toString().trimRight()}\n';
     }
 
-    final sb = StringBuffer(wordsAt(0, program));
+    // The five stage pipeline runs on past nextPc while its stores drain, so
+    // it gets a `jal x0, 0` loop after the program.
+    final five = core.pipeline is InOrderPipeline;
+    final sb = StringBuffer(wordsAt(0, [...program, if (five) 0x0000006F]));
     dataMem.forEach((addr, words) => sb.write(wordsAt(addr, words)));
-    if (config.mmu.hasPaging) {
+    if (matrixPaged(config)) {
       sb.write(wordsAt(config.resetVector, matrixPagedPrologue));
       matrixPageTable().forEach(
         (addr, words) => sb.write(wordsAt(addr, words)),
@@ -512,7 +520,7 @@ class _MatrixCore {
   Future<String?> runHdl(MatrixCell cell, _Golden golden) async {
     // Reset clears the regfile / pipeline / CSR state from the prior cell.
     // The prologue reads satp out of a GPR, so a paged config always seeds.
-    final seed = config.mmu.hasPaging
+    final seed = matrixPaged(config)
         ? {...cell.seed, matrixSatpSeedReg: matrixSatp}
         : cell.seed;
     reset.inject(1);
@@ -571,13 +579,24 @@ class _MatrixCore {
       }
     }
     await settleCommit(clk);
+    final pipe = core.pipeline;
+    if (reached && pipe is InOrderPipeline) {
+      final idle = pipe.longOp.input('stores_idle');
+      var drained = false;
+      for (var i = 0; i < 400 && !drained; i++) {
+        final e = pipe.mem.sbEmpty.value, s = idle.value;
+        drained = e.isValid && e.toBool() && s.isValid && s.toBool();
+        if (!drained) await clk.nextPosedge;
+      }
+      if (!drained) return 'the stores did not drain after nextPc';
+    }
 
     if (!reached) {
       return 'did not reach nextPc=0x${cell.nextPc.toRadixString(16)} '
           '(stuck at pc=0x${lastPc.toRadixString(16)}'
           '${trapCause < 0 ? '' : ', trapCause=$trapCause'})';
     }
-    if (config.mmu.hasPaging && !sawWalk) {
+    if (matrixPaged(config) && !sawWalk) {
       return 'NO PAGE-TABLE WALK: the core never read the root page table at '
           '0x${matrixRootTable.toRadixString(16)}, so it did not translate and '
           'this cell proves nothing about the MMU';
@@ -586,7 +605,7 @@ class _MatrixCore {
     // trap goes to M-mode, where paging is off, so the rest of the cell runs on
     // untranslated addresses and still reaches nextPc with the right answers.
     // The identity map faults on nothing, so any trap here is a real defect.
-    if (config.mmu.hasPaging && trapCause >= 0) {
+    if (matrixPaged(config) && trapCause >= 0) {
       return 'UNEXPECTED TRAP (cause=$trapCause) under Sv39. The identity map '
           'permits every access these cells make, and the trap drops the core '
           'into M-mode where translation stops';
@@ -610,6 +629,12 @@ class _MatrixCore {
       final v = storage.getData(LogicValue.ofInt(e.key, xlen))!.toInt();
       if ((v & mask) != (e.value & mask)) {
         return 'mem[0x${e.key.toRadixString(16)}] HDL=$v golden=${e.value}';
+      }
+    }
+    for (final e in cell.anyOf.entries) {
+      final v = core.regs.getData(LogicValue.ofInt(e.key.value, 5))!.toInt();
+      if (!e.value.any((a) => (a & mask) == (v & mask))) {
+        return '${e.key} HDL=$v, not one of ${e.value}';
       }
     }
     return null;

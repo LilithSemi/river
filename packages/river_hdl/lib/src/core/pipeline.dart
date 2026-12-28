@@ -8,6 +8,7 @@ import '../microcode_rom.dart';
 import 'decode_control.dart';
 import 'decoder.dart';
 import 'exec.dart';
+import 'commit_pipeline.dart';
 import 'compressed_fetch_buffer.dart';
 import 'fetcher.dart';
 import 'prefetch_fetcher.dart';
@@ -29,31 +30,10 @@ import 'stages.dart';
 /// (fetch → decode → rename), then dispatches to an [IssueQueue]
 /// that feeds OoO functional units (2× ALU, 1× memory, 1× branch, 1× CSR).
 /// A [ReorderBuffer] ensures in-order commit.
-class RiverPipeline extends Module {
+class RiverPipeline extends RiverCommitPipeline {
   final MicrocodeRom microcode;
   final RiscVMxlen mxlen;
   final int vlen;
-
-  Logic get done => output('done');
-  Logic get valid => output('valid');
-  Logic get nextSp => output('nextSp');
-  Logic get nextPc => output('nextPc');
-  Logic get nextMode => output('nextMode');
-  Logic get trap => output('trap');
-  Logic get trapCause => output('trapCause');
-  Logic get trapInterrupt => output('trapInterrupt');
-  Logic get trapTval => output('trapTval');
-  Logic get fpFlags => output('fpFlags');
-  Logic get trapEpc => output('trapEpc');
-  Logic get isReturn => output('isReturn');
-  Logic get returnLevel => output('returnLevel');
-  Logic get memGuest => output('memGuest');
-  Logic get memExclusive => output('memExclusive');
-  Logic get fence => output('fence');
-  Logic get dataFence => output('dataFence');
-  Logic get xlateFence => output('xlateFence');
-  Logic get interruptHold => output('interruptHold');
-  Logic get counter => output('counter');
 
   // FetchUnit, or PrefetchFetchUnit when prefetchFetch is enabled. Both expose
   // done/valid/result/pc_out outputs; the pipeline reads them via output wires.
@@ -121,6 +101,8 @@ class RiverPipeline extends Module {
     Logic? interruptCause,
     Logic? chainHold,
     Logic? memDoneReg,
+    // High when the stores before a fence have left the core.
+    Logic? memDrained,
     // The last exclusive bus access had EXOKAY.
     Logic? memExOkay,
     // A write of another master hit the line of the last exclusive read.
@@ -383,6 +365,9 @@ class RiverPipeline extends Module {
     if (chainHold != null) chainHold = addInput('chainHold', chainHold);
     if (memDoneReg != null) {
       memDoneReg = addInput('memDoneReg', memDoneReg);
+    }
+    if (memDrained != null) {
+      memDrained = addInput('memDrained', memDrained);
     }
     if (memExOkay != null) memExOkay = addInput('memExOkay', memExOkay);
     if (reservationLost != null) {
@@ -1049,6 +1034,7 @@ class RiverPipeline extends Module {
               interruptTake: interruptTake,
               interruptCause: interruptCause,
               memDoneReg: memDoneReg,
+              memDrained: memDrained,
               memExOkay: memExOkay,
               reservationLost: reservationLost,
               exclusiveAmo: exclusiveAmo,
@@ -1121,6 +1107,7 @@ class RiverPipeline extends Module {
               interruptTake: interruptTake,
               interruptCause: interruptCause,
               memDoneReg: memDoneReg,
+              memDrained: memDrained,
               memExOkay: memExOkay,
               reservationLost: reservationLost,
               exclusiveAmo: exclusiveAmo,
@@ -1304,6 +1291,8 @@ class RiverPipeline extends Module {
           ),
         ]);
       }
+      // High while the instruction runs a fence step, before the commit.
+      addOutput('fenceWait') <= exec.fence | exec.dataFence;
 
       if (!fastRestart)
         Sequential(clk, [

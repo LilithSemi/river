@@ -9,6 +9,9 @@ import 'core/fence_flush_control.dart';
 import 'formal/rvfi.dart';
 import 'core/mmu.dart';
 import 'core/misaligned_load.dart';
+import 'core/physical_l1.dart' show riverAddressInRange;
+import 'core/commit_pipeline.dart';
+import 'core/inorder/inorder_pipeline.dart';
 import 'core/pipeline.dart';
 import 'inferred_rom.dart';
 
@@ -20,7 +23,7 @@ class RiverCore extends BridgeModule {
 
   late final HarborRegisterFile regs;
   late final DataPortInterface regWritePort;
-  late final RiverPipeline pipeline;
+  late final RiverCommitPipeline pipeline;
 
   /// True when the data cache has a snoop port: the core was given the
   /// invalidate inputs and its caches are behind the MMU. The core then has
@@ -132,6 +135,22 @@ class RiverCore extends BridgeModule {
 
     final pipelineEnable = Logic(name: 'pipelineEnable');
     final pc = Logic(name: 'pc', width: config.mxlen.size);
+    // The five stage pipeline. Its ID pc is the trigger compare pc, and a
+    // trigger hit is a halt request. Driven after the pipeline exists.
+    final five = config.pipelineStages != RiverPipelineStages.single;
+    if (five && withDebug && !boundaryDebug) {
+      throw UnsupportedError('the five stage pipeline needs boundary debug');
+    }
+    if (five && config.rvfi) {
+      throw UnsupportedError('the five stage pipeline has no rvfi trace');
+    }
+    final fiveIdPc = five
+        ? Logic(name: 'fiveIdPc', width: config.mxlen.size)
+        : null;
+    final fiveTrigger = five && withDebug && debugTriggers > 0
+        ? Logic(name: 'fiveTrigger')
+        : null;
+    final fiveEbreak = five && withDebug ? Logic(name: 'fiveEbreak') : null;
     final sp = Logic(name: 'sp', width: config.mxlen.size);
     final mode = Logic(name: 'mode', width: 3);
     // Virtualization (V) mode bit, only meaningful with H. Pushed to
@@ -332,7 +351,13 @@ class RiverCore extends BridgeModule {
               (t1[6] & mode.eq(PrivilegeMode.machine.id)) |
               (t1[4] & mode.eq(PrivilegeMode.supervisor.id)) |
               (t1[3] & mode.eq(PrivilegeMode.user.id));
-          m = m | (typeOk & execute & actionDebug & modeEn & tdata2[i].eq(pc));
+          m =
+              m |
+              (typeOk &
+                  execute &
+                  actionDebug &
+                  modeEn &
+                  tdata2[i].eq(fiveIdPc ?? pc));
         }
         triggerMatch = m.named('triggerMatch');
       }
@@ -417,6 +442,9 @@ class RiverCore extends BridgeModule {
         wbConfig.dataWidth == config.mxlen.size &&
         wbConfig.addressWidth <= config.mxlen.size &&
         wbConfig.effectiveSelWidth == config.mxlen.size ~/ 8;
+    if (five && !physicalCaches) {
+      throw UnsupportedError('the five stage pipeline needs physical caches');
+    }
     // LR, SC and AMO go on the bus as exclusive accesses only when another
     // hart shares memory, and only behind the AXI4 waist, which gives EXOKAY.
     final exclusiveBus =
@@ -532,7 +560,11 @@ class RiverCore extends BridgeModule {
       pipeExecWrite.addr,
       mmuExecRead.addr,
     );
-    final dportWe = execWriteActive;
+    // A store probe of the five stage pipeline checks like a write.
+    final memProbe = five ? Logic(name: 'memProbe') : null;
+    final dportWe = memProbe == null
+        ? execWriteActive
+        : (execWriteActive | memProbe);
     final dportWdata = mux<Logic>(
       execWriteActive,
       writeValue.zeroExtend(config.mxlen.size),
@@ -556,6 +588,9 @@ class RiverCore extends BridgeModule {
     // OoO still needs fault addresses carried through the ROB and precise
     // store-queue retirement. Preserve its existing ERR behavior for now.
     final handleAccessFaults = config.executionMode == ExecutionMode.inOrder;
+    if (five && !handleAccessFaults) {
+      throw UnsupportedError('the five stage pipeline needs access faults');
+    }
     final wbDatMisoExt = Logic(name: 'wbDatMisoExt', width: wbConfig.dataWidth);
 
     // Fetch arbiter (dual-dispatch): multiplex the two fetch lanes onto the
@@ -656,6 +691,9 @@ class RiverCore extends BridgeModule {
     // it must empty the data cache too: firmware uses it to read new flash
     // contents through the XIP window.
     final physFlush = Logic(name: 'physFlush');
+    // A fence sends the store slot to the bus, so that it does not wait for
+    // the slot to get old.
+    final storeDrain = physicalCaches ? Logic(name: 'storeDrain') : null;
     // High while the data access of the pipeline is exclusive (LR, SC or AMO).
     final memExclusive = exclusiveBus ? Logic(name: 'memExclusive') : null;
     // Driven from pipeline.fence below (forward ref); flushes the MMU fetch TLB.
@@ -803,6 +841,7 @@ class RiverCore extends BridgeModule {
       earlyDataDone: physicalCaches && config.postedStores,
       cacheTarget: target,
       cacheFlush: physicalCaches ? physFlush : null,
+      storeDrain: storeDrain,
       exclusive: memExclusive,
       invalValid: hasDataSnoop ? addInput('inval_valid', invalValid!) : null,
       invalAddr: hasDataSnoop
@@ -810,6 +849,7 @@ class RiverCore extends BridgeModule {
           : null,
       invalHold: hasDataSnoop ? addInput('inval_hold', invalHold!) : null,
       userProbe: userProbe,
+      dportProbe: memProbe,
     );
     if (hasDataSnoop) {
       addOutput('inval_busy') <= mmu.output('inval_busy');
@@ -919,6 +959,8 @@ class RiverCore extends BridgeModule {
 
     final Logic busErr;
     final Logic busDataIn;
+    // High when no posted write waits for its response.
+    Logic busDrained = Const(1);
     // The last exclusive access on the bus had EXOKAY.
     Logic busExOkay = Const(0);
     // The line of the last exclusive read had a snoop invalidate after it.
@@ -976,6 +1018,10 @@ class RiverCore extends BridgeModule {
       busErr = mmu.wbStb & wbError;
       busDataIn = wb.datMiso;
     } else {
+      // A write to idempotent memory ends when the bus takes it, and up to
+      // [postDepth] of them wait for their responses. A bus error of such a
+      // write is lost. A read or another write waits until they all answer.
+      const postDepth = 4;
       final waist = HarborMemoryMasterPort.create(
         module: this,
         name: 'dataBus',
@@ -983,6 +1029,7 @@ class RiverCore extends BridgeModule {
         config: HarborMemoryWaistConfig(
           addressWidth: wbConfig.addressWidth,
           dataWidth: wbConfig.dataWidth,
+          outstanding: postDepth,
         ),
         clk: clk,
         reset: resetBranch(),
@@ -999,8 +1046,21 @@ class RiverCore extends BridgeModule {
       final reading = Logic(name: 'busReading');
       final stb = mmu.wbStb;
       final write = stb & mmu.wbWe;
+      Logic inMemory = Const(0);
+      for (final region in config.mmu.pma.regions) {
+        if (region.memoryType == HarborPmaMemoryType.memory &&
+            region.idempotent &&
+            region.size > 0) {
+          inMemory |= riverAddressInRange(mmu.wbAdr, region.start, region.size);
+        }
+      }
+      final posted = Logic(name: 'busPosted', width: postDepth.bitLength);
+      final drained = posted.eq(0).named('busDrained');
+      busDrained = drained;
       final lock = mmu.wbLock;
-      waist.reqValid <= stb & ~sent & ~reading;
+      final postable = (write & inMemory & ~lock).named('busPostable');
+      final wait = (~postable & ~drained).named('busPostWait');
+      waist.reqValid <= stb & ~sent & ~reading & ~wait;
       waist.reqId <= Const(0, width: waist.config.idWidth);
       waist.reqWrite <= mmu.wbWe;
       waist.reqAddr <= busAddress;
@@ -1016,30 +1076,43 @@ class RiverCore extends BridgeModule {
             width: HarborMemoryWaistConfig.burstWidth,
           );
       waist.reqExclusive <= lock;
-      waist.wdataValid <= write & ~dataSent & ~reading;
+      waist.wdataValid <= write & ~dataSent & ~reading & ~wait;
       waist.wdataData <= mmu.wbDatMosi;
       waist.wdataStrb <= mmu.wbSel;
       waist.wdataLast <= Const(1);
-      waist.wrespReady <= write & sent;
+      waist.wrespReady <= ~drained | (write & sent & ~postable);
       waist.rdataReady <= reading;
       final reqFire = waist.reqValid & waist.reqReady;
-      final writeEnd = waist.wrespValid & waist.wrespReady;
+      final dataFire = waist.wdataValid & waist.wdataReady;
+      final respFire = waist.wrespValid & waist.wrespReady;
+      // With writes posted, the response is theirs. An exact write goes out
+      // only when none is posted.
+      final writeEnd = respFire & drained;
+      final postEnd = (postable & (sent | reqFire) & (dataSent | dataFire))
+          .named('busPostEnd');
       final readBeat = waist.rdataValid & reading;
       final liveBeat = readBeat & stb & ~mmu.wbWe & sent;
-      busAck = writeEnd | liveBeat;
+      busAck = postEnd | writeEnd | liveBeat;
       busErr = (writeEnd & waist.wrespErr) | (liveBeat & waist.rdataErr);
       busDataIn = waist.rdataData;
       Sequential(clk, [
         If(
           resetBranch(),
-          then: [sent < 0, dataSent < 0, reading < 0],
+          then: [sent < 0, dataSent < 0, reading < 0, posted < 0],
           orElse: [
             If(reqFire, then: [sent < 1, reading < ~mmu.wbWe]),
-            If(waist.wdataValid & waist.wdataReady, then: [dataSent < 1]),
+            If(dataFire, then: [dataSent < 1]),
             If(readBeat & waist.rdataLast, then: [reading < 0]),
             If(
-              ~stb | writeEnd | (readBeat & waist.rdataLast),
+              ~stb | postEnd | writeEnd | (readBeat & waist.rdataLast),
               then: [sent < 0, dataSent < 0],
+            ),
+            If(
+              postEnd & ~(respFire & ~drained),
+              then: [posted < posted + 1],
+              orElse: [
+                If(~postEnd & respFire & ~drained, then: [posted < posted - 1]),
+              ],
             ),
           ],
         ),
@@ -2162,123 +2235,217 @@ class RiverCore extends BridgeModule {
     // Drops the fetch unit's buffered words. Driven after the pipeline exists.
     final fetchFlush = Logic(name: 'fetchFlush');
 
+    // A fence ends only when the stores before it have left the core. The
+    // flop keeps the bus out of the sequencer path.
+    final memDrained = physicalCaches
+        ? flop(
+            clk,
+            mmu.output('stores_idle') & busDrained,
+            reset: resetBranch(),
+          ).named('memDrained')
+        : null;
+
     // Pipeline.
-    pipeline = RiverPipeline(
-      clk,
-      resetBranch(),
-      pipelineEnable,
-      sp,
-      pc,
-      mode,
-      config.hasCsrs ? csrRead : null,
-      config.hasCsrs ? csrWritePipe : null,
-      pipeFetchRead,
-      pipeExecRead,
-      pipeExecWrite,
-      rs1Read,
-      rs2Read,
-      rdWrite,
-      config.microcodeMode.onDecoder != MicrocodePipelineMode.none
-          ? microcodeDecodeRead
-          : null,
-      config.microcodeMode.onDecoder != MicrocodePipelineMode.none
-          ? microcodeKeyRead
-          : null,
-      config.microcodeMode.onExec != MicrocodePipelineMode.none
-          ? microcodeExecRead
-          : null,
-      useOoO: config.executionMode == ExecutionMode.outOfOrder,
-      useMixedDecoders:
-          config.microcodeMode.onDecoder == MicrocodePipelineMode.inParallel,
-      useMixedExecution:
-          config.microcodeMode.onExec == MicrocodePipelineMode.inParallel,
-      microcodePrefetch: config.microcodePrefetch,
-      microcodeInvalidate: execWrite?.en,
-      fetchAhead: config.fetchAhead,
-      fastRestart: config.fastRestart,
-      decodedBuffer: config.decodedBuffer,
-      keep: config.decodedBuffer ? keepNext : null,
-      keepAllow: keepAllow,
-      fetchFlush: config.fetchAhead ? fetchFlush : null,
-      microcode: microcode,
-      mxlen: config.mxlen,
-      vlen: config.vlen,
-      hasSupervisor: config.hasSupervisor,
-      hasUser: config.hasUser,
-      hasCompressed: config.extensions.any((e) => e.name == 'C'),
-      frm: csrs?.frm,
-      // Undeclared mstatus bits read as X, so only take these where the
-      // supervisor fields exist.
-      tsr: csrs != null && config.hasSupervisor ? csrs.mstatus[22] : null,
-      tvm: csrs != null && config.hasSupervisor ? csrs.mstatus[20] : null,
-      tw: csrs != null && config.hasSupervisor ? csrs.mstatus[21] : null,
-      seipSoftware: csrs?.seipSoftware,
-      fpEnabled: csrs?.hasFcsr == true
-          ? csrs!.mstatus.slice(14, 13).or()
-          : null,
-      mideleg: csrs?.mideleg,
-      medeleg: csrs?.medeleg,
-      mtvec: csrs?.mtvec,
-      stvec: csrs?.stvec,
-      interruptTake: interruptTake,
-      interruptCause: interruptCause,
-      chainHold: chainHold,
-      memDoneReg: useDCache ? null : mmu.output('dport_done_reg'),
-      memExOkay: exclusiveBus ? busExOkay : null,
-      reservationLost: exclusiveBus ? reservationLost : null,
-      exclusiveAmo: exclusiveBus,
-      fpRs1Port: fpRs1Port,
-      fpRs2Port: fpRs2Port,
-      fpRdPort: fpRdPort,
-      mepc: csrs?.mepc,
-      sepc: (csrs != null && config.hasSupervisor) ? csrs.sepc : null,
-      virt: virt,
-      mstateen0Se0: csrs?.mstateen0Se0,
-      hstateen0Se0: csrs?.hstateen0Se0,
-      memFaultGuest: config.hasHypervisor ? mmu.dportFaultGuest : null,
-      enableMisalignedLoads: enableMisalignedLoads,
-      exactMemoryReads: physicalCaches,
-      satpWriteFence: !asidTlb,
-      loadFaultTval: loadUnit?.faultAddress,
-      memAccessFault: !handleAccessFaults
-          ? null
-          : (useDCache
-                ? dcache!.respFaultIsAccess
-                : mux<Logic>(
-                    loadMisaligned,
-                    loadUnit?.accessFault ?? Const(0),
-                    mmu.dportDone & ~mmu.dportValid & ~mmu.dportFault,
-                  )),
-      ifetchAccessFault: !handleAccessFaults
-          ? null
-          : (useICache
-                ? icache!.respFaultIsAccess
-                : mmu.ifetchDone & ~mmu.ifetchValid & ~mmu.ifetchFault),
-      specCtl: csrs?.rpipelinectl.getRange(0, 4),
-      prfSeedEn: prfSeedModeIn == null ? null : (prfSeedModeIn & rdWrite.en),
-      prfSeedAddr: prfSeedModeIn == null ? null : rdWrite.addr,
-      prfSeedData: prfSeedModeIn == null ? null : rdWrite.data,
-      ifetchFault: config.mmu.hasPaging
-          ? (useICache ? icache!.respFault : mmu.ifetchFault)
-          : null,
-      rdWrite1: rdWrite1,
-      wr0Ready: wr0Ready,
-      wr1Ready: wr1Ready,
-      speculative: config.speculativeFetch,
-      dualDispatch: dualDispatch,
-      prefetchFetch: config.prefetchFetch,
-      prefetchDepth: config.prefetchDepth,
-      fetchOutstanding: config.fetchOutstanding,
-      fetchReadPort: fetchReadPort,
-      branchPredictor: config.branchPredictor,
-      loadStoreQueue: config.loadStoreQueue,
-      robDepth: config.robDepth,
-      storeQueueDepth: config.storeQueueDepth,
-      loadQueueDepth: config.loadQueueDepth,
-      memFetchRead1: pipeFetchRead1,
-      staticInstructions: staticInstructions,
-      rvfi: config.rvfi,
-    );
+    if (five) {
+      final fiveHalt = withDebug ? Logic(name: 'fiveHaltReq') : null;
+      pipeline = InOrderPipeline(
+        clk,
+        resetBranch(),
+        pipelineEnable,
+        sp,
+        pc,
+        mode,
+        config.hasCsrs ? csrRead : null,
+        config.hasCsrs ? csrWritePipe : null,
+        pipeFetchRead,
+        pipeExecRead,
+        pipeExecWrite,
+        rs1Read,
+        rs2Read,
+        rdWrite,
+        null,
+        null,
+        microcodeExecRead,
+        microcode: microcode,
+        mxlen: config.mxlen,
+        stages: config.pipelineStages,
+        regfileReadLatency: regs.readLatency,
+        hasSupervisor: config.hasSupervisor,
+        hasUser: config.hasUser,
+        exactMemoryReads: physicalCaches,
+        misalignedLoads: enableMisalignedLoads,
+        satpWriteFence: !asidTlb,
+        exclusiveAmo: exclusiveBus,
+        microcodePrefetch: config.microcodePrefetch,
+        // No line size, so IF asks for the next line before the queue is
+        // empty. At a line end that saves two cycles.
+        fetchLineBytes: null,
+        staticInstructions: staticInstructions,
+        mideleg: csrs?.mideleg,
+        medeleg: csrs?.medeleg,
+        mtvec: csrs?.mtvec,
+        stvec: csrs?.stvec,
+        mepc: csrs?.mepc,
+        sepc: (csrs != null && config.hasSupervisor) ? csrs.sepc : null,
+        interruptTake: interruptTake,
+        interruptCause: interruptCause,
+        memDoneReg: mmu.output('dport_done_reg'),
+        memDrained: mmu.output('stores_idle') & busDrained,
+        memExOkay: exclusiveBus ? busExOkay : null,
+        reservationLost: exclusiveBus ? reservationLost : null,
+        memAccessFault: !handleAccessFaults
+            ? null
+            : mmu.dportDone & ~mmu.dportValid & ~mmu.dportFault,
+        ifetchFault: config.mmu.hasPaging ? mmu.ifetchFault : null,
+        ifetchAccessFault: !handleAccessFaults
+            ? null
+            : mmu.ifetchDone & ~mmu.ifetchValid & ~mmu.ifetchFault,
+        frm: csrs?.frm,
+        tsr: csrs != null && config.hasSupervisor ? csrs.mstatus[22] : null,
+        tvm: csrs != null && config.hasSupervisor ? csrs.mstatus[20] : null,
+        tw: csrs != null && config.hasSupervisor ? csrs.mstatus[21] : null,
+        seipSoftware: csrs?.seipSoftware,
+        fpEnabled: csrs?.hasFcsr == true
+            ? csrs!.mstatus.slice(14, 13).or()
+            : null,
+        microcodeInvalidate: execWrite?.en,
+        fpRs1Port: fpRs1Port,
+        fpRs2Port: fpRs2Port,
+        fpRdPort: fpRdPort,
+        haltReq: fiveHalt,
+        resumeReq: withDebug ? debugHalted! & resumeReqIn! & ~haltReqIn! : null,
+        resumePc: debugDpc,
+        step: stepping,
+        ebreakHalt: fiveEbreak,
+      );
+      memProbe! <= pipeline.output('memProbe');
+      fiveIdPc! <= pipeline.output('id_pc');
+      if (fiveTrigger != null) {
+        fiveTrigger <= triggerMatch! & pipeline.output('id_valid');
+      }
+      if (fiveHalt != null) {
+        fiveHalt <= boundaryHaltRequest! | (fiveTrigger ?? Const(0));
+      }
+    }
+    if (!five) {
+      pipeline = RiverPipeline(
+        clk,
+        resetBranch(),
+        pipelineEnable,
+        sp,
+        pc,
+        mode,
+        config.hasCsrs ? csrRead : null,
+        config.hasCsrs ? csrWritePipe : null,
+        pipeFetchRead,
+        pipeExecRead,
+        pipeExecWrite,
+        rs1Read,
+        rs2Read,
+        rdWrite,
+        config.microcodeMode.onDecoder != MicrocodePipelineMode.none
+            ? microcodeDecodeRead
+            : null,
+        config.microcodeMode.onDecoder != MicrocodePipelineMode.none
+            ? microcodeKeyRead
+            : null,
+        config.microcodeMode.onExec != MicrocodePipelineMode.none
+            ? microcodeExecRead
+            : null,
+        useOoO: config.executionMode == ExecutionMode.outOfOrder,
+        useMixedDecoders:
+            config.microcodeMode.onDecoder == MicrocodePipelineMode.inParallel,
+        useMixedExecution:
+            config.microcodeMode.onExec == MicrocodePipelineMode.inParallel,
+        microcodePrefetch: config.microcodePrefetch,
+        microcodeInvalidate: execWrite?.en,
+        fetchAhead: config.fetchAhead,
+        fastRestart: config.fastRestart,
+        decodedBuffer: config.decodedBuffer,
+        keep: config.decodedBuffer ? keepNext : null,
+        keepAllow: keepAllow,
+        fetchFlush: config.fetchAhead ? fetchFlush : null,
+        microcode: microcode,
+        mxlen: config.mxlen,
+        vlen: config.vlen,
+        hasSupervisor: config.hasSupervisor,
+        hasUser: config.hasUser,
+        hasCompressed: config.extensions.any((e) => e.name == 'C'),
+        frm: csrs?.frm,
+        // Undeclared mstatus bits read as X, so only take these where the
+        // supervisor fields exist.
+        tsr: csrs != null && config.hasSupervisor ? csrs.mstatus[22] : null,
+        tvm: csrs != null && config.hasSupervisor ? csrs.mstatus[20] : null,
+        tw: csrs != null && config.hasSupervisor ? csrs.mstatus[21] : null,
+        seipSoftware: csrs?.seipSoftware,
+        fpEnabled: csrs?.hasFcsr == true
+            ? csrs!.mstatus.slice(14, 13).or()
+            : null,
+        mideleg: csrs?.mideleg,
+        medeleg: csrs?.medeleg,
+        mtvec: csrs?.mtvec,
+        stvec: csrs?.stvec,
+        interruptTake: interruptTake,
+        interruptCause: interruptCause,
+        chainHold: chainHold,
+        memDoneReg: useDCache ? null : mmu.output('dport_done_reg'),
+        memDrained: memDrained,
+        memExOkay: exclusiveBus ? busExOkay : null,
+        reservationLost: exclusiveBus ? reservationLost : null,
+        exclusiveAmo: exclusiveBus,
+        fpRs1Port: fpRs1Port,
+        fpRs2Port: fpRs2Port,
+        fpRdPort: fpRdPort,
+        mepc: csrs?.mepc,
+        sepc: (csrs != null && config.hasSupervisor) ? csrs.sepc : null,
+        virt: virt,
+        mstateen0Se0: csrs?.mstateen0Se0,
+        hstateen0Se0: csrs?.hstateen0Se0,
+        memFaultGuest: config.hasHypervisor ? mmu.dportFaultGuest : null,
+        enableMisalignedLoads: enableMisalignedLoads,
+        exactMemoryReads: physicalCaches,
+        satpWriteFence: !asidTlb,
+        loadFaultTval: loadUnit?.faultAddress,
+        memAccessFault: !handleAccessFaults
+            ? null
+            : (useDCache
+                  ? dcache!.respFaultIsAccess
+                  : mux<Logic>(
+                      loadMisaligned,
+                      loadUnit?.accessFault ?? Const(0),
+                      mmu.dportDone & ~mmu.dportValid & ~mmu.dportFault,
+                    )),
+        ifetchAccessFault: !handleAccessFaults
+            ? null
+            : (useICache
+                  ? icache!.respFaultIsAccess
+                  : mmu.ifetchDone & ~mmu.ifetchValid & ~mmu.ifetchFault),
+        specCtl: csrs?.rpipelinectl.getRange(0, 4),
+        prfSeedEn: prfSeedModeIn == null ? null : (prfSeedModeIn & rdWrite.en),
+        prfSeedAddr: prfSeedModeIn == null ? null : rdWrite.addr,
+        prfSeedData: prfSeedModeIn == null ? null : rdWrite.data,
+        ifetchFault: config.mmu.hasPaging
+            ? (useICache ? icache!.respFault : mmu.ifetchFault)
+            : null,
+        rdWrite1: rdWrite1,
+        wr0Ready: wr0Ready,
+        wr1Ready: wr1Ready,
+        speculative: config.speculativeFetch,
+        dualDispatch: dualDispatch,
+        prefetchFetch: config.prefetchFetch,
+        prefetchDepth: config.prefetchDepth,
+        fetchOutstanding: config.fetchOutstanding,
+        fetchReadPort: fetchReadPort,
+        branchPredictor: config.branchPredictor,
+        loadStoreQueue: config.loadStoreQueue,
+        robDepth: config.robDepth,
+        storeQueueDepth: config.storeQueueDepth,
+        loadQueueDepth: config.loadQueueDepth,
+        memFetchRead1: pipeFetchRead1,
+        staticInstructions: staticInstructions,
+        rvfi: config.rvfi,
+      );
+    }
     perfDecode <= (pipeline.tryOutput('perf_decode') ?? Const(0));
     perfExecute <= (pipeline.tryOutput('perf_execute') ?? Const(0));
 
@@ -2307,6 +2474,9 @@ class RiverCore extends BridgeModule {
     addSubModule(flushControl);
     icFlush <= flushControl.instructionFlush;
     physFlush <= icFlush & ~pipeline.xlateFence;
+    if (storeDrain != null) {
+      storeDrain <= pipeline.output('fenceWait');
+    }
     if (memExclusive != null) memExclusive <= pipeline.memExclusive;
     // A trap or a return changes the privilege a buffered word was fetched
     // under, and a CSR write can change translation or protection. The flop
@@ -2400,12 +2570,17 @@ class RiverCore extends BridgeModule {
             (mode.eq(Const(PrivilegeMode.supervisor.id, width: 3)) &
                 debugDcsr[13]) |
             (mode.eq(Const(PrivilegeMode.user.id, width: 3)) & debugDcsr[12]);
+        // On five the long-op unit decides an ebreak entry, so an interrupt
+        // with cause 3 is not taken for one.
         ebreakDebug! <=
-            committing &
-                pipeline.trap &
-                pipeline.trapCause.eq(Const(3, width: 6)) &
-                ebreakForMode;
+            (five
+                ? committing & pipeline.output('ebreak_enter')
+                : committing &
+                      pipeline.trap &
+                      pipeline.trapCause.eq(Const(3, width: 6)) &
+                      ebreakForMode);
         trapSuppress = ebreakDebug;
+        if (fiveEbreak != null) fiveEbreak <= ebreakForMode;
       }
       csrTrapActive <= committing & pipeline.trap & ~trapSuppress;
       csrTrapTargetIsM <=
@@ -2644,6 +2819,143 @@ class RiverCore extends BridgeModule {
       ),
     ];
 
+    // The debugger writes of dpc, dcsr and the triggers while halted.
+    final haltedWrites = !withDebug
+        ? <Conditional>[]
+        : <Conditional>[
+            // A debugger may rewrite dpc to redirect where we resume.
+            If(
+              input('debug_reg_write') & dbgIsDpc!,
+              then: [debugDpc! < dbgRegWdata],
+            ),
+            // A debugger may write dcsr (ebreak/step/prv bits). debugver
+            // (31:28) is read-only and cause (8:6) is hardware-set, so
+            // force the former and preserve the latter on every write.
+            If(
+              input('debug_reg_write') & dbgIsDcsr!,
+              then: [
+                debugDcsr! <
+                    (dbgRegWdata!.getRange(0, 32) &
+                            Const(0x0FFFFE3F, width: 32)) |
+                        Const(0x40000000, width: 32) |
+                        (debugDcsr & Const(0x000001C0, width: 32)),
+              ],
+            ),
+            // A debugger programs the hardware triggers. tselect picks
+            // one. tdata1 is the mcontrol config with type forced to 2.
+            // tdata2 is the match address.
+            if (hasTriggers) ...[
+              If(
+                dbgTselWrite!,
+                then: [tselect! < dbgRegWdata!.getRange(0, tselectW)],
+              ),
+              If(
+                dbgTdata1Write!,
+                then: [
+                  for (var i = 0; i < debugTriggers; i++)
+                    If(
+                      tselect!.eq(i),
+                      then: [
+                        tdata1[i] <
+                            (dbgRegWdata!.getRange(0, 32) &
+                                    Const(0x0FFFFFFF, width: 32)) |
+                                Const(2 << 28, width: 32),
+                      ],
+                    ),
+                ],
+              ),
+              If(
+                dbgTdata2Write!,
+                then: [
+                  for (var i = 0; i < debugTriggers; i++)
+                    If(tselect!.eq(i), then: [tdata2[i] < dbgRegWdata!]),
+                ],
+              ),
+            ],
+          ];
+
+    // The five stage pipeline commits each retire and each long op. It runs
+    // with no stop between two of them, so enable stays high.
+    final ebreakNow = ebreakDebug ?? Const(0);
+    final fiveBody = !five
+        ? <Conditional>[]
+        : <Conditional>[
+            pipelineEnable < 1,
+            If(
+              pipeline.done & ~ebreakNow,
+              then: [
+                If(
+                  pipeline.isReturn,
+                  then: [pc < retPc, mode < retMode],
+                  orElse: [pc < pipeline.nextPc, mode < pipeline.nextMode],
+                ),
+                fence < pipeline.fence | pipeline.xlateFence,
+              ],
+              orElse: [fence < 0],
+            ),
+          ];
+    // The long-op unit takes a halt with the pipeline drained and gives the
+    // pc of the next op as dpc. The cause is a trigger, a halt request or a
+    // step, in that order.
+    final fiveTop = !five
+        ? <Conditional>[]
+        : !withDebug
+        ? fiveBody
+        : <Conditional>[
+            If(
+              debugHalted!,
+              then: [
+                pipelineEnable < 0,
+                fence < 0,
+                ...haltedWrites,
+                If(
+                  resumeReqIn! & ~haltReqIn!,
+                  then: [
+                    debugHalted < 0,
+                    pc < debugDpc!,
+                    stepping! < debugDcsr![2],
+                  ],
+                ),
+              ],
+              orElse: [
+                ...fiveBody,
+                If(
+                  ebreakNow,
+                  then: [
+                    debugHalted < 1,
+                    pipelineEnable < 0,
+                    debugDpc < pipeline.trapEpc,
+                    debugDcsr <
+                        (debugDcsr & Const(0xFFFFFE3C, width: 32)) |
+                            (Const(1 << 6, width: 32) | dcsrPrv),
+                    stepping < Const(0),
+                  ],
+                ),
+                If(
+                  pipeline.output('halt_take'),
+                  then: [
+                    debugHalted < 1,
+                    pipelineEnable < 0,
+                    debugDpc < pipeline.output('dpc'),
+                    debugDcsr <
+                        (debugDcsr & Const(0xFFFFFE3C, width: 32)) |
+                            (mux<Logic>(
+                                  fiveTrigger ?? Const(0),
+                                  Const(2 << 6, width: 32),
+                                  mux<Logic>(
+                                    boundaryHaltRequest!,
+                                    Const(3 << 6, width: 32),
+                                    Const(4 << 6, width: 32),
+                                  ),
+                                ) |
+                                dcsrPrv),
+                    stepping < Const(0),
+                  ],
+                ),
+              ],
+            ),
+          ];
+
     Sequential(clk, [
       If(
         resetBranch(),
@@ -2670,7 +2982,9 @@ class RiverCore extends BridgeModule {
           // dcsr reset: debugver=4 (0.13.2), prv=3 (machine), cause=0.
           if (withDebug) debugDcsr! < Const(0x40000003, width: 32),
         ],
-        orElse: withDebug
+        orElse: five
+            ? fiveTop
+            : withDebug
             ? [
                 // While halted, freeze the pipeline and hold the PC; resume on
                 // the debugger's request. Otherwise enter debug mode at the
@@ -2679,58 +2993,7 @@ class RiverCore extends BridgeModule {
                   debugHalted!,
                   then: [
                     pipelineEnable < 0,
-                    // A debugger may rewrite dpc to redirect where we resume.
-                    If(
-                      input('debug_reg_write') & dbgIsDpc!,
-                      then: [debugDpc! < dbgRegWdata],
-                    ),
-                    // A debugger may write dcsr (ebreak/step/prv bits). debugver
-                    // (31:28) is read-only and cause (8:6) is hardware-set, so
-                    // force the former and preserve the latter on every write.
-                    If(
-                      input('debug_reg_write') & dbgIsDcsr!,
-                      then: [
-                        debugDcsr! <
-                            (dbgRegWdata!.getRange(0, 32) &
-                                    Const(0x0FFFFE3F, width: 32)) |
-                                Const(0x40000000, width: 32) |
-                                (debugDcsr & Const(0x000001C0, width: 32)),
-                      ],
-                    ),
-                    // A debugger programs the hardware triggers. tselect picks
-                    // one. tdata1 is the mcontrol config with type forced to 2.
-                    // tdata2 is the match address.
-                    if (hasTriggers) ...[
-                      If(
-                        dbgTselWrite!,
-                        then: [tselect! < dbgRegWdata!.getRange(0, tselectW)],
-                      ),
-                      If(
-                        dbgTdata1Write!,
-                        then: [
-                          for (var i = 0; i < debugTriggers; i++)
-                            If(
-                              tselect!.eq(i),
-                              then: [
-                                tdata1[i] <
-                                    (dbgRegWdata!.getRange(0, 32) &
-                                            Const(0x0FFFFFFF, width: 32)) |
-                                        Const(2 << 28, width: 32),
-                              ],
-                            ),
-                        ],
-                      ),
-                      If(
-                        dbgTdata2Write!,
-                        then: [
-                          for (var i = 0; i < debugTriggers; i++)
-                            If(
-                              tselect!.eq(i),
-                              then: [tdata2[i] < dbgRegWdata!],
-                            ),
-                        ],
-                      ),
-                    ],
+                    ...haltedWrites,
                     If(
                       boundaryDebug
                           ? (resumeReqIn! & ~haltReqIn!)
@@ -2753,7 +3016,7 @@ class RiverCore extends BridgeModule {
                         debugHalted < 1,
                         if (boundaryDebug) interruptHold < 0,
                         pipelineEnable < 0,
-                        debugDpc < pc,
+                        debugDpc! < pc,
                         // Halt cause = 3 (haltreq); keep the other dcsr bits.
                         debugDcsr <
                             (debugDcsr & Const(0xFFFFFE3C, width: 32)) |
@@ -2769,7 +3032,7 @@ class RiverCore extends BridgeModule {
                                 then: [
                                   debugHalted < 1,
                                   pipelineEnable < 0,
-                                  debugDpc < pc,
+                                  debugDpc! < pc,
                                   debugDcsr <
                                       (debugDcsr &
                                               Const(0xFFFFFE3C, width: 32)) |
@@ -2781,7 +3044,7 @@ class RiverCore extends BridgeModule {
                                     then: [
                                       debugHalted < 1,
                                       pipelineEnable < 0,
-                                      debugDpc < pipeline.trapEpc,
+                                      debugDpc! < pipeline.trapEpc,
                                       debugDcsr <
                                           (debugDcsr &
                                                   Const(
@@ -2802,7 +3065,7 @@ class RiverCore extends BridgeModule {
                                   // ebreak, latch pc into dpc, cause = 1.
                                   debugHalted < 1,
                                   pipelineEnable < 0,
-                                  debugDpc < pipeline.trapEpc,
+                                  debugDpc! < pipeline.trapEpc,
                                   debugDcsr <
                                       (debugDcsr &
                                               Const(0xFFFFFE3C, width: 32)) |

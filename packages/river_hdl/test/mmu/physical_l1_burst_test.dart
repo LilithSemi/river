@@ -323,6 +323,10 @@ void main() {
             ),
             isNotNull,
           );
+          // The store waits in the store slot before it goes on the bus.
+          for (var i = 0; i < 80 && b.txns.length == before; i++) {
+            await b.tick();
+          }
           expect(b.txns, hasLength(before + 1));
           final t = b.txns.last;
           expect(t.write, isTrue);

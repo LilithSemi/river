@@ -6,7 +6,11 @@ import 'package:test/test.dart';
 
 void main() {
   tearDown(Simulator.reset);
-  for (final microcoded in [false, true]) {
+  for (final (microcoded, five) in [
+    (false, false),
+    (true, false),
+    (true, true),
+  ]) {
     for (final (cached, remap, device) in [
       (false, false, false),
       (true, false, false),
@@ -15,8 +19,14 @@ void main() {
       (false, false, true),
       (true, false, true),
     ]) {
+      // The five stage build always has its L1s.
+      if (five && !cached) continue;
       test(
-        'Sv39 ${microcoded ? "microcoded" : "static"} cached=$cached ${device
+        'Sv39 ${five
+            ? "five stage"
+            : microcoded
+            ? "microcoded"
+            : "static"} cached=$cached ${device
             ? "physical MMIO"
             : remap
             ? "new ASID and root"
@@ -69,39 +79,51 @@ void main() {
           put(0x14000, BigInt.from((0x15 << 10) | 1), 8);
           put(0x15000, BigInt.from(((0x80020000 >> 12) << 10) | 0xc7), 8);
           put(0x80020000, BigInt.from(0x22222222), 8);
-          final core = RiverCore(
-            RiverCoreConfig(
-              mxlen: RiscVMxlen.rv64,
-              type: RiverCoreType.general,
-              extensions: [rv32i, rv64i, rvZicsr, rvPriv],
-              interrupts: [],
-              resetVector: 0,
-              microcodeMode: microcoded
-                  ? MicrocodeMode.full
-                  : MicrocodeMode.none,
-              l1cache: cached
-                  ? const HarborL1CacheConfig.unified(
-                      HarborL1dCacheConfig(size: 4096, ways: 1, lineSize: 16),
-                    )
-                  : null,
-              mmu: HarborMmuConfig(
-                mxlen: RiscVMxlen.rv64,
-                pagingModes: const [RiscVPagingMode.bare, RiscVPagingMode.sv39],
-                tlbLevels: const [],
-                pmp: HarborPmpConfig.none,
-                pma: const HarborPmaConfig(
-                  regions: [
-                    HarborPmaRegion.memory(start: 0, size: 0x20000),
-                    HarborPmaRegion.io(start: 0x200000, size: 0x1000),
-                    HarborPmaRegion.memory(start: 0x80000000, size: 0x10000000),
-                  ],
-                ),
-              ),
-              clock: const HarborClockConfig(
-                name: 'test',
-                rate: HarborFixedClockRate(100000000),
-              ),
+          final mmu = HarborMmuConfig(
+            mxlen: RiscVMxlen.rv64,
+            pagingModes: const [RiscVPagingMode.bare, RiscVPagingMode.sv39],
+            tlbLevels: const [],
+            pmp: HarborPmpConfig.none,
+            pma: const HarborPmaConfig(
+              regions: [
+                HarborPmaRegion.memory(start: 0, size: 0x20000),
+                HarborPmaRegion.io(start: 0x200000, size: 0x1000),
+                HarborPmaRegion.memory(start: 0x80000000, size: 0x10000000),
+              ],
             ),
+          );
+          const clock = HarborClockConfig(
+            name: 'test',
+            rate: HarborFixedClockRate(100000000),
+          );
+          final core = RiverCore(
+            five
+                ? RiverCoreConfigV1.fullPipelined(
+                    mmu: mmu,
+                    interrupts: [],
+                    clock: clock,
+                  )
+                : RiverCoreConfig(
+                    mxlen: RiscVMxlen.rv64,
+                    type: RiverCoreType.general,
+                    extensions: [rv32i, rv64i, rvZicsr, rvPriv],
+                    interrupts: [],
+                    resetVector: 0,
+                    microcodeMode: microcoded
+                        ? MicrocodeMode.full
+                        : MicrocodeMode.none,
+                    l1cache: cached
+                        ? const HarborL1CacheConfig.unified(
+                            HarborL1dCacheConfig(
+                              size: 4096,
+                              ways: 1,
+                              lineSize: 16,
+                            ),
+                          )
+                        : null,
+                    mmu: mmu,
+                    clock: clock,
+                  ),
             busConfig: WishboneConfig(
               addressWidth: 64,
               dataWidth: 64,
@@ -175,6 +197,18 @@ void main() {
               0x66,
               reason: 'program completed, not a fixture timeout',
             );
+            // The five stage build retires past a posted store, so the bus
+            // write can come after the marker.
+            final pipe = core.pipeline;
+            if (pipe is InOrderPipeline) {
+              final idle = pipe.longOp.input('stores_idle');
+              for (var i = 0; i < 400; i++) {
+                if (pipe.mem.sbEmpty.value.toBool() && idle.value.toBool()) {
+                  break;
+                }
+                await tick();
+              }
+            }
             expect(
               rootReads,
               greaterThan(0),
@@ -209,6 +243,7 @@ void main() {
             await Simulator.simulationEnded;
           }
         },
+        timeout: five ? const Timeout(Duration(minutes: 20)) : null,
       );
     }
   }

@@ -52,10 +52,20 @@ class CompressedFetchBuffer extends Module {
     Logic? accessFault,
     bool preciseInOrder = false,
     bool continuousRequests = false,
+    // Start the read at the redirect target in the cycle after the redirect,
+    // from a register. The redirect then has no path to the port address.
+    bool launchOnRedirect = false,
     int? cacheLineBytes,
     this.depth = 4,
     super.name = 'compressed_fetch_buffer',
   }) : super(definitionName: 'CompressedFetchBuffer') {
+    if (launchOnRedirect && !preciseInOrder) {
+      throw ArgumentError.value(
+        launchOnRedirect,
+        'launchOnRedirect',
+        'needs preciseInOrder',
+      );
+    }
     final minDepth = preciseInOrder && memRead.data.width == 64 ? 2 : 4;
     assert(
       depth >= minDepth && (depth & (depth - 1)) == 0,
@@ -240,10 +250,9 @@ class CompressedFetchBuffer extends Module {
                 wordCount.eq(0) &
                 ~faulted)
             .named('fault_catch');
-    final produce =
-        (reading & readDone & ~discard & ~redirect & enable & ~fifoFull).named(
-          'produce',
-        );
+    var produceIn = reading & readDone & ~discard;
+    if (!launchOnRedirect) produceIn = produceIn & ~redirect;
+    final produce = (produceIn & enable & ~fifoFull).named('produce');
     final nFetchPc = mux(
       produce,
       fetchPc + Const(wordBytes, width: w),
@@ -291,7 +300,14 @@ class CompressedFetchBuffer extends Module {
             started < 1,
             faulted < 0,
             discard < (reading & ~response),
-            reading < (reading & ~response),
+            if (launchOnRedirect) ...[
+              reading < ((reading & ~response) | enable),
+              If(
+                ~(reading & ~response),
+                then: [requestPc < (mux(redirect, redirectPc, pc) & alignMask)],
+              ),
+            ] else
+              reading < (reading & ~response),
           ],
           orElse: [
             head < head + wordsPopped.zeroExtend(ptrBits + 1),
@@ -300,8 +316,17 @@ class CompressedFetchBuffer extends Module {
             If(
               response,
               then: [
-                reading < relaunch,
-                If(relaunch, then: [requestPc < nFetchPc]),
+                if (launchOnRedirect) ...[
+                  // A dropped response starts the read at the redirect target.
+                  reading < (relaunch | (discard & enable)),
+                  If.block([
+                    Iff(relaunch, [requestPc < nFetchPc]),
+                    ElseIf(discard, [requestPc < fetchPc]),
+                  ]),
+                ] else ...[
+                  reading < relaunch,
+                  If(relaunch, then: [requestPc < nFetchPc]),
+                ],
                 discard < 0,
                 If(
                   ~discard & ~memRead.valid & (fault | accessFaultIn),

@@ -37,22 +37,25 @@ Future<Map<String, int>> runAmoIrq({
   required int n,
   required int memLatency,
   int maxCycles = 80000,
+  bool five = false,
 }) async {
   await Simulator.reset();
 
-  final config = RiverCoreConfigV1.full(
-    interrupts: [],
-    mmu: HarborMmuConfig(
-      mxlen: RiscVMxlen.rv64,
-      pagingModes: const [RiscVPagingMode.bare],
-      tlbLevels: const [],
-      pmp: HarborPmpConfig.none,
-    ),
-    clock: const HarborClockConfig(
-      name: 'sysclk',
-      rate: HarborFixedClockRate(48000000),
-    ),
-  );
+  final config = five
+      ? _five()
+      : RiverCoreConfigV1.full(
+          interrupts: [],
+          mmu: HarborMmuConfig(
+            mxlen: RiscVMxlen.rv64,
+            pagingModes: const [RiscVPagingMode.bare],
+            tlbLevels: const [],
+            pmp: HarborPmpConfig.none,
+          ),
+          clock: const HarborClockConfig(
+            name: 'sysclk',
+            rate: HarborFixedClockRate(48000000),
+          ),
+        );
 
   const handlerPc = 0x200;
   const loopPc = 0x14;
@@ -148,7 +151,26 @@ Future<Map<String, int>> runAmoIrq({
   memWrite.data <= wbDatMosi;
 
   final wbAckReg = Logic(name: 'wbAck');
-  final readyForAck = wbWe | memRead.valid;
+  // A line refill holds CYC while the address moves, so the read data of a
+  // new address needs the full latency again.
+  Logic settled = Const(1);
+  if (five && memLatency >= 2) {
+    final lastAdr = Logic(name: 'wbLastAdr', width: wbAdr.width);
+    final age = Logic(name: 'wbBeatAge', width: 8);
+    final same = wbAdr.eq(lastAdr);
+    Sequential(clk, [
+      lastAdr < wbAdr,
+      If(
+        ~(wbCyc & wbStb) | ~same,
+        then: [age < 0],
+        orElse: [
+          If(age.lt(255), then: [age < age + 1]),
+        ],
+      ),
+    ]);
+    settled = same & age.gte(memLatency - 2);
+  }
+  final readyForAck = wbWe | (memRead.valid & settled);
   Sequential(clk, [
     If(
       reset,
@@ -289,15 +311,42 @@ Future<Map<String, int>> runAmoIrq({
   };
 }
 
+/// The five stage build. Its physical L1s need Sv39 in the config. The PMA
+/// memory holds the code and the counter, so the L1s see both.
+RiverCoreConfig _five() => RiverCoreConfigV1.fullPipelined(
+  interrupts: [],
+  mmu: HarborMmuConfig(
+    mxlen: RiscVMxlen.rv64,
+    pagingModes: const [RiscVPagingMode.bare, RiscVPagingMode.sv39],
+    tlbLevels: const [],
+    pmp: HarborPmpConfig.none,
+    pma: const HarborPmaConfig(
+      regions: [
+        HarborPmaRegion(start: 0, size: 0x10000),
+        HarborPmaRegion(start: 0x80000000, size: 0x10000),
+      ],
+    ),
+  ),
+  clock: const HarborClockConfig(
+    name: 'sysclk',
+    rate: HarborFixedClockRate(48000000),
+  ),
+);
+
 void main() {
-  for (final memLatency in [0, 4]) {
+  for (final (five, memLatency) in [
+    (false, 0),
+    (false, 4),
+    (true, 0),
+    (true, 4),
+  ]) {
     test(
       'amoadd keeps exactly N increments under repeated timer IRQs '
-      '(memLatency=$memLatency)',
+      '(memLatency=$memLatency${five ? ', five stage' : ''})',
       timeout: Timeout(Duration(minutes: 15)),
       () async {
         const n = 16;
-        final r = await runAmoIrq(n: n, memLatency: memLatency);
+        final r = await runAmoIrq(n: n, memLatency: memLatency, five: five);
 
         expect(r['reachedPark'], 1, reason: 'core did not reach the park PC');
         // The test is only meaningful if interrupts actually fired.

@@ -87,41 +87,12 @@ class BranchUnit extends Module {
     addOutput('redirect_pc', width: xlen);
     addOutput('busy');
 
-    // Branch condition evaluation (combinational)
-    final branchTaken = Logic(name: 'branch_taken');
-
-    Combinational([
-      Case(
-        issueCondition,
-        [
-          CaseItem(Const(0, width: 3), [
-            // BEQ
-            branchTaken < issueSrc1.eq(issueSrc2),
-          ]),
-          CaseItem(Const(1, width: 3), [
-            // BNE
-            branchTaken < issueSrc1.neq(issueSrc2),
-          ]),
-          CaseItem(Const(4, width: 3), [
-            // BLT (signed): .lt is unsigned, so use the signed-compare helper.
-            branchTaken < bmSignedLt(issueSrc1, issueSrc2, xlen),
-          ]),
-          CaseItem(Const(5, width: 3), [
-            // BGE (signed): not-less-than (signed).
-            branchTaken < ~bmSignedLt(issueSrc1, issueSrc2, xlen),
-          ]),
-          CaseItem(Const(6, width: 3), [
-            // BLTU (unsigned)
-            branchTaken < issueSrc1.lt(issueSrc2),
-          ]),
-          CaseItem(Const(7, width: 3), [
-            // BGEU (unsigned)
-            branchTaken < issueSrc1.gte(issueSrc2),
-          ]),
-        ],
-        defaultItem: [branchTaken < Const(0)],
-      ),
-    ]);
+    final branchTaken = branchCompute(
+      issueSrc1,
+      issueSrc2,
+      issueCondition,
+      xlen,
+    );
 
     // Target computation
     final branchTarget = mux(
@@ -185,4 +156,44 @@ class BranchUnit extends Module {
       ),
     ]);
   }
+}
+
+/// The branch condition [cond] (funct3: 0 eq, 1 ne, 4 lt, 5 ge, 6 ltu,
+/// 7 geu) on [src1] and [src2], as combinational logic.
+Logic branchCompute(Logic src1, Logic src2, Logic cond, int xlen) {
+  final branchTaken = Logic(name: 'branch_taken');
+
+  Combinational([
+    Case(
+      cond,
+      [
+        CaseItem(Const(0, width: 3), [
+          // BEQ
+          branchTaken < src1.eq(src2),
+        ]),
+        CaseItem(Const(1, width: 3), [
+          // BNE
+          branchTaken < src1.neq(src2),
+        ]),
+        CaseItem(Const(4, width: 3), [
+          // BLT (signed): .lt is unsigned, so use the signed-compare helper.
+          branchTaken < bmSignedLt(src1, src2, xlen),
+        ]),
+        CaseItem(Const(5, width: 3), [
+          // BGE (signed): not-less-than (signed).
+          branchTaken < ~bmSignedLt(src1, src2, xlen),
+        ]),
+        CaseItem(Const(6, width: 3), [
+          // BLTU (unsigned)
+          branchTaken < src1.lt(src2),
+        ]),
+        CaseItem(Const(7, width: 3), [
+          // BGEU (unsigned)
+          branchTaken < src1.gte(src2),
+        ]),
+      ],
+      defaultItem: [branchTaken < Const(0)],
+    ),
+  ]);
+  return branchTaken;
 }

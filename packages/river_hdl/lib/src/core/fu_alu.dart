@@ -66,172 +66,7 @@ class AluUnit extends Module {
 
     final operand2 = mux(issueUseImm, issueImm, issueSrc2);
 
-    // Single-cycle ALU operations
-    final aluResult = Logic(name: 'alu_result', width: xlen);
-
-    // Single-cycle ALU op set, matching the in-order ALU (exec.dart) so both
-    // datapaths agree. funct is 7 bits (RiscVAluFunct has >32 values).
-    // Bitmanip uses the shared alu_ops helpers. The mul/div family is NOT in
-    // this Case: it executes on the latched multi-cycle path below.
-    CaseItem ci(RiscVAluFunct f, Logic result) =>
-        CaseItem(Const(f.index, width: 7), [aluResult < result]);
-    final mask = Const(xlen - 1, width: xlen);
-    Logic bit1(Logic shamt) => Const(1, width: xlen) << (shamt & mask);
-
-    Combinational([
-      Case(
-        issueFunct,
-        [
-          ci(RiscVAluFunct.add, issueSrc1 + operand2),
-          ci(RiscVAluFunct.sub, issueSrc1 - operand2),
-          ci(RiscVAluFunct.and_, issueSrc1 & operand2),
-          ci(RiscVAluFunct.or_, issueSrc1 | operand2),
-          ci(RiscVAluFunct.xor_, issueSrc1 ^ operand2),
-          ci(RiscVAluFunct.sll, issueSrc1 << operand2.slice(5, 0)),
-          ci(RiscVAluFunct.srl, issueSrc1 >>> operand2.slice(5, 0)),
-          ci(RiscVAluFunct.sra, issueSrc1 >> operand2.slice(5, 0)),
-          ci(
-            RiscVAluFunct.slt,
-            bmSignedLt(issueSrc1, operand2, xlen).zeroExtend(xlen),
-          ),
-          ci(RiscVAluFunct.sltu, issueSrc1.lt(operand2).zeroExtend(xlen)),
-          // 32-bit word variants
-          ci(
-            RiscVAluFunct.addw,
-            (issueSrc1 + operand2).slice(31, 0).signExtend(xlen),
-          ),
-          ci(
-            RiscVAluFunct.subw,
-            (issueSrc1 - operand2).slice(31, 0).signExtend(xlen),
-          ),
-          ci(
-            RiscVAluFunct.sllw,
-            (issueSrc1.slice(31, 0) << operand2.slice(4, 0)).signExtend(xlen),
-          ),
-          ci(
-            RiscVAluFunct.srlw,
-            (issueSrc1.slice(31, 0) >>> operand2.slice(4, 0)).signExtend(xlen),
-          ),
-          ci(
-            RiscVAluFunct.sraw,
-            (issueSrc1.slice(31, 0) >> operand2.slice(4, 0)).signExtend(xlen),
-          ),
-          // M extension (mul/div) is handled by the multi-cycle path below,
-          // not this single-cycle Case, so its heavy datapath is registered.
-          // Zbb logical-with-negate + extends
-          ci(RiscVAluFunct.andn, issueSrc1 & ~operand2),
-          ci(RiscVAluFunct.orn, issueSrc1 | ~operand2),
-          ci(RiscVAluFunct.xnor, ~(issueSrc1 ^ operand2)),
-          ci(RiscVAluFunct.sextb, issueSrc1.slice(7, 0).signExtend(xlen)),
-          ci(RiscVAluFunct.sexth, issueSrc1.slice(15, 0).signExtend(xlen)),
-          ci(RiscVAluFunct.zexth, issueSrc1.slice(15, 0).zeroExtend(xlen)),
-          ci(RiscVAluFunct.zextb, issueSrc1.slice(7, 0).zeroExtend(xlen)),
-          ci(RiscVAluFunct.zextw, issueSrc1.slice(31, 0).zeroExtend(xlen)),
-          ci(RiscVAluFunct.notOp, ~issueSrc1),
-          // Zbb min/max
-          ci(
-            RiscVAluFunct.minOp,
-            mux(bmSignedLt(issueSrc1, operand2, xlen), issueSrc1, operand2),
-          ),
-          ci(
-            RiscVAluFunct.maxOp,
-            mux(bmSignedLt(issueSrc1, operand2, xlen), operand2, issueSrc1),
-          ),
-          ci(
-            RiscVAluFunct.minuOp,
-            mux(issueSrc1.lt(operand2), issueSrc1, operand2),
-          ),
-          ci(
-            RiscVAluFunct.maxuOp,
-            mux(issueSrc1.lt(operand2), operand2, issueSrc1),
-          ),
-          // Zbb rotates
-          ci(RiscVAluFunct.rol, bmRotl(issueSrc1, operand2, xlen)),
-          ci(RiscVAluFunct.ror, bmRotr(issueSrc1, operand2, xlen)),
-          ci(
-            RiscVAluFunct.rolw,
-            bmRotl(
-              issueSrc1.slice(31, 0),
-              operand2.slice(31, 0),
-              32,
-            ).signExtend(xlen),
-          ),
-          ci(
-            RiscVAluFunct.rorw,
-            bmRotr(
-              issueSrc1.slice(31, 0),
-              operand2.slice(31, 0),
-              32,
-            ).signExtend(xlen),
-          ),
-          // Zbb counts
-          ci(RiscVAluFunct.clz, bmClz(issueSrc1, xlen)),
-          ci(RiscVAluFunct.ctz, bmCtz(issueSrc1, xlen)),
-          ci(RiscVAluFunct.cpop, bmPopcount(issueSrc1, xlen)),
-          ci(
-            RiscVAluFunct.clzw,
-            bmClz(issueSrc1.slice(31, 0), 32).zeroExtend(xlen),
-          ),
-          ci(
-            RiscVAluFunct.ctzw,
-            bmCtz(issueSrc1.slice(31, 0), 32).zeroExtend(xlen),
-          ),
-          ci(
-            RiscVAluFunct.cpopw,
-            bmPopcount(issueSrc1.slice(31, 0), 32).zeroExtend(xlen),
-          ),
-          // Zbb byte ops
-          ci(RiscVAluFunct.orcb, bmOrcb(issueSrc1, xlen)),
-          ci(RiscVAluFunct.rev8, bmRev8(issueSrc1, xlen)),
-          // Zba shift-add (and unsigned-word forms)
-          ci(RiscVAluFunct.sh1add, (issueSrc1 << 1) + operand2),
-          ci(RiscVAluFunct.sh2add, (issueSrc1 << 2) + operand2),
-          ci(RiscVAluFunct.sh3add, (issueSrc1 << 3) + operand2),
-          ci(
-            RiscVAluFunct.adduw,
-            issueSrc1.slice(31, 0).zeroExtend(xlen) + operand2,
-          ),
-          ci(
-            RiscVAluFunct.sh1adduw,
-            (issueSrc1.slice(31, 0).zeroExtend(xlen) << 1) + operand2,
-          ),
-          ci(
-            RiscVAluFunct.sh2adduw,
-            (issueSrc1.slice(31, 0).zeroExtend(xlen) << 2) + operand2,
-          ),
-          ci(
-            RiscVAluFunct.sh3adduw,
-            (issueSrc1.slice(31, 0).zeroExtend(xlen) << 3) + operand2,
-          ),
-          // Zbs single-bit
-          ci(RiscVAluFunct.bset, issueSrc1 | bit1(operand2)),
-          ci(RiscVAluFunct.bclr, issueSrc1 & ~bit1(operand2)),
-          ci(RiscVAluFunct.binv, issueSrc1 ^ bit1(operand2)),
-          ci(
-            RiscVAluFunct.bext,
-            (issueSrc1 >>> (operand2 & mask)) & Const(1, width: xlen),
-          ),
-          // Zicond
-          ci(
-            RiscVAluFunct.czeroEqz,
-            mux(
-              operand2.eq(Const(0, width: xlen)),
-              Const(0, width: xlen),
-              issueSrc1,
-            ),
-          ),
-          ci(
-            RiscVAluFunct.czeroNez,
-            mux(
-              operand2.eq(Const(0, width: xlen)),
-              issueSrc1,
-              Const(0, width: xlen),
-            ),
-          ),
-        ],
-        defaultItem: [aluResult < Const(0, width: xlen)],
-      ),
-    ]);
+    final aluResult = aluCompute(issueSrc1, operand2, issueFunct, xlen);
 
     // mul/div: multi-cycle, functionally exact.
     // mul/div are combinationally heavy (a 2*XLEN product / XLEN-wide divide).
@@ -400,4 +235,178 @@ class AluUnit extends Module {
       ),
     ]);
   }
+}
+
+/// The one-cycle ALU result of [src1] and [operand2] for [funct], as
+/// combinational logic. Only the functions in [functs] are built, all of
+/// them when it is null. Each other function, mul and div too, gives 0.
+Logic aluCompute(
+  Logic src1,
+  Logic operand2,
+  Logic funct,
+  int xlen, {
+  Set<RiscVAluFunct>? functs,
+}) {
+  final aluResult = Logic(name: 'alu_result', width: xlen);
+
+  // Single-cycle ALU op set, matching the in-order ALU (exec.dart) so both
+  // datapaths agree. funct is 7 bits (RiscVAluFunct has >32 values).
+  // Bitmanip uses the shared alu_ops helpers. The mul and div functions are
+  // not in this Case. The caller runs them on a multi-cycle path.
+  CaseItem? ci(RiscVAluFunct f, Logic Function() result) =>
+      functs == null || functs.contains(f)
+      ? CaseItem(Const(f.index, width: 7), [aluResult < result()])
+      : null;
+  // RV32 shifts use rs2[4:0] and RV64 shifts use rs2[5:0].
+  final shamt = xlen.bitLength - 2;
+  final mask = Const(xlen - 1, width: xlen);
+  Logic bit1(Logic shamt) => Const(1, width: xlen) << (shamt & mask);
+
+  Combinational([
+    Case(
+      funct,
+      [
+        ci(RiscVAluFunct.add, () => src1 + operand2),
+        ci(RiscVAluFunct.sub, () => src1 - operand2),
+        ci(RiscVAluFunct.and_, () => src1 & operand2),
+        ci(RiscVAluFunct.or_, () => src1 | operand2),
+        ci(RiscVAluFunct.xor_, () => src1 ^ operand2),
+        ci(RiscVAluFunct.sll, () => src1 << operand2.slice(shamt, 0)),
+        ci(RiscVAluFunct.srl, () => src1 >>> operand2.slice(shamt, 0)),
+        ci(RiscVAluFunct.sra, () => src1 >> operand2.slice(shamt, 0)),
+        ci(
+          RiscVAluFunct.slt,
+          () => bmSignedLt(src1, operand2, xlen).zeroExtend(xlen),
+        ),
+        ci(RiscVAluFunct.sltu, () => src1.lt(operand2).zeroExtend(xlen)),
+        // 32-bit word variants
+        ci(
+          RiscVAluFunct.addw,
+          () => (src1 + operand2).slice(31, 0).signExtend(xlen),
+        ),
+        ci(
+          RiscVAluFunct.subw,
+          () => (src1 - operand2).slice(31, 0).signExtend(xlen),
+        ),
+        ci(
+          RiscVAluFunct.sllw,
+          () => (src1.slice(31, 0) << operand2.slice(4, 0)).signExtend(xlen),
+        ),
+        ci(
+          RiscVAluFunct.srlw,
+          () => (src1.slice(31, 0) >>> operand2.slice(4, 0)).signExtend(xlen),
+        ),
+        ci(
+          RiscVAluFunct.sraw,
+          () => (src1.slice(31, 0) >> operand2.slice(4, 0)).signExtend(xlen),
+        ),
+        // Zbb logical-with-negate + extends
+        ci(RiscVAluFunct.andn, () => src1 & ~operand2),
+        ci(RiscVAluFunct.orn, () => src1 | ~operand2),
+        ci(RiscVAluFunct.xnor, () => ~(src1 ^ operand2)),
+        ci(RiscVAluFunct.sextb, () => src1.slice(7, 0).signExtend(xlen)),
+        ci(RiscVAluFunct.sexth, () => src1.slice(15, 0).signExtend(xlen)),
+        ci(RiscVAluFunct.zexth, () => src1.slice(15, 0).zeroExtend(xlen)),
+        ci(RiscVAluFunct.zextb, () => src1.slice(7, 0).zeroExtend(xlen)),
+        ci(RiscVAluFunct.zextw, () => src1.slice(31, 0).zeroExtend(xlen)),
+        ci(RiscVAluFunct.notOp, () => ~src1),
+        // Zbb min/max
+        ci(
+          RiscVAluFunct.minOp,
+          () => mux(bmSignedLt(src1, operand2, xlen), src1, operand2),
+        ),
+        ci(
+          RiscVAluFunct.maxOp,
+          () => mux(bmSignedLt(src1, operand2, xlen), operand2, src1),
+        ),
+        ci(RiscVAluFunct.minuOp, () => mux(src1.lt(operand2), src1, operand2)),
+        ci(RiscVAluFunct.maxuOp, () => mux(src1.lt(operand2), operand2, src1)),
+        // Zbb rotates
+        ci(RiscVAluFunct.rol, () => bmRotl(src1, operand2, xlen)),
+        ci(RiscVAluFunct.ror, () => bmRotr(src1, operand2, xlen)),
+        ci(
+          RiscVAluFunct.rolw,
+          () => bmRotl(
+            src1.slice(31, 0),
+            operand2.slice(31, 0),
+            32,
+          ).signExtend(xlen),
+        ),
+        ci(
+          RiscVAluFunct.rorw,
+          () => bmRotr(
+            src1.slice(31, 0),
+            operand2.slice(31, 0),
+            32,
+          ).signExtend(xlen),
+        ),
+        // Zbb counts
+        ci(RiscVAluFunct.clz, () => bmClz(src1, xlen)),
+        ci(RiscVAluFunct.ctz, () => bmCtz(src1, xlen)),
+        ci(RiscVAluFunct.cpop, () => bmPopcount(src1, xlen)),
+        ci(
+          RiscVAluFunct.clzw,
+          () => bmClz(src1.slice(31, 0), 32).zeroExtend(xlen),
+        ),
+        ci(
+          RiscVAluFunct.ctzw,
+          () => bmCtz(src1.slice(31, 0), 32).zeroExtend(xlen),
+        ),
+        ci(
+          RiscVAluFunct.cpopw,
+          () => bmPopcount(src1.slice(31, 0), 32).zeroExtend(xlen),
+        ),
+        // Zbb byte ops
+        ci(RiscVAluFunct.orcb, () => bmOrcb(src1, xlen)),
+        ci(RiscVAluFunct.rev8, () => bmRev8(src1, xlen)),
+        // Zba shift-add (and unsigned-word forms)
+        ci(RiscVAluFunct.sh1add, () => (src1 << 1) + operand2),
+        ci(RiscVAluFunct.sh2add, () => (src1 << 2) + operand2),
+        ci(RiscVAluFunct.sh3add, () => (src1 << 3) + operand2),
+        ci(
+          RiscVAluFunct.adduw,
+          () => src1.slice(31, 0).zeroExtend(xlen) + operand2,
+        ),
+        ci(
+          RiscVAluFunct.sh1adduw,
+          () => (src1.slice(31, 0).zeroExtend(xlen) << 1) + operand2,
+        ),
+        ci(
+          RiscVAluFunct.sh2adduw,
+          () => (src1.slice(31, 0).zeroExtend(xlen) << 2) + operand2,
+        ),
+        ci(
+          RiscVAluFunct.sh3adduw,
+          () => (src1.slice(31, 0).zeroExtend(xlen) << 3) + operand2,
+        ),
+        // Zbs single-bit
+        ci(RiscVAluFunct.bset, () => src1 | bit1(operand2)),
+        ci(RiscVAluFunct.bclr, () => src1 & ~bit1(operand2)),
+        ci(RiscVAluFunct.binv, () => src1 ^ bit1(operand2)),
+        ci(
+          RiscVAluFunct.bext,
+          () => (src1 >>> (operand2 & mask)) & Const(1, width: xlen),
+        ),
+        // Zicond
+        ci(
+          RiscVAluFunct.czeroEqz,
+          () => mux(
+            operand2.eq(Const(0, width: xlen)),
+            Const(0, width: xlen),
+            src1,
+          ),
+        ),
+        ci(
+          RiscVAluFunct.czeroNez,
+          () => mux(
+            operand2.eq(Const(0, width: xlen)),
+            src1,
+            Const(0, width: xlen),
+          ),
+        ),
+      ].nonNulls.toList(),
+      defaultItem: [aluResult < Const(0, width: xlen)],
+    ),
+  ]);
+  return aluResult;
 }

@@ -826,7 +826,7 @@ class RiverGenIpConfig {
   /// and the maskrom jump target). Picks the first `sram` region.
   HarborDeviceSpec? get dfuRamRegion => _firstDeviceOfType('sram');
 
-  static RiverCoreConfig _fullPipelinedFive({
+  static RiverCoreConfig _fullFive({
     required int hartId,
     required HarborMmuConfig mmu,
     required List<InterruptController> interrupts,
@@ -846,10 +846,10 @@ class RiverGenIpConfig {
     'rc1-mi': RiverCoreConfigV1.micro,
     'rc1-s': RiverCoreConfigV1.small,
     'rc1-ma': RiverCoreConfigV1.macro,
-    // River Core V1 Full: the full ISA with the F/D FPU. This is the core the
-    // Delta SoC family carries, so a stock rv64gc/lp64d NixOS runs.
-    'rc1-f': RiverCoreConfigV1.full,
-    'rc1-f-p5x': _fullPipelinedFive,
+    // River Core V1 Full: the full ISA with the F/D FPU on the five stage
+    // pipeline. This is the core the Delta SoC family carries, so a stock
+    // rv64gc/lp64d NixOS runs.
+    'rc1-f': _fullFive,
   };
 
   RiscVMxlen get mxlen {
@@ -982,8 +982,9 @@ class RiverGenIpConfig {
             flashFirmwarePath != null)
         ? bootRomBase
         : (memories.isNotEmpty ? memories.first.address! : 0);
-    // Use the ECP5 RAM output register for the full core.
-    if ((coreModel == 'rc1-f' || coreModel == 'rc1-f-p5x') &&
+    // Use the ECP5 RAM output register for the full core. The five stage
+    // decode reads with a latency of 0 or 1 only, so ECP5 keeps one stage.
+    if (coreModel == 'rc1-f' &&
         effectiveTarget is FpgaTarget &&
         (effectiveTarget as FpgaTarget).vendor == 'ecp5') {
       return RiverCoreConfigV1.fullPipelined(
@@ -993,9 +994,7 @@ class RiverGenIpConfig {
         clock: clock,
         resetVector: resetVector,
         regfileReadLatency: 2,
-        stages: coreModel == 'rc1-f'
-            ? RiverPipelineStages.single
-            : RiverPipelineStages.five,
+        stages: RiverPipelineStages.single,
       );
     }
     return factory(
@@ -2123,7 +2122,7 @@ class RiverGenIpConfig {
       baseAddress: rcpAddress,
       socName: displayName,
       coreType: switch (cores.first) {
-        'rc1-f' || 'rc1-f-p5x' => 1,
+        'rc1-f' => 1,
         'rc1-ma' => 2,
         _ => 0,
       },

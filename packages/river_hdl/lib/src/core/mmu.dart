@@ -129,6 +129,9 @@ class RiverMmu extends Module {
     bool earlyDataDone = false,
     HarborDeviceTarget? cacheTarget,
     Logic? cacheFlush,
+    // Sends the store slot of the physical data cache to the bus. With a
+    // physical L1 the MMU has the output `stores_idle`.
+    Logic? storeDrain,
     // High for an exclusive data access, held with the request.
     Logic? exclusive,
     // Line invalidates for the physical data cache from a DMA snoop. With
@@ -136,6 +139,9 @@ class RiverMmu extends Module {
     Logic? invalValid,
     Logic? invalAddr,
     Logic? invalHold,
+    // High with a dport write request that only checks the store. The
+    // answer comes with no bus access.
+    Logic? dportProbe,
     super.name = 'river_mmu',
   }) {
     final xlen = mmuConfig.mxlen.size;
@@ -682,6 +688,43 @@ class RiverMmu extends Module {
       return hit;
     }
 
+    // A probe is a data request that only checks a store. It translates and
+    // checks the permission like a write and then ends with no bus access.
+    // Valid is low for an address above the bus. Data bit 0 is high when the
+    // address is not in idempotent memory.
+    final probeIn = dportProbe == null
+        ? null
+        : addInput('dport_probe', dportProbe);
+    final reqProbe = probeIn == null ? null : Logic(name: 'reqProbe');
+    if (probeIn != null && hasPaging && !lateLaunch) {
+      throw ArgumentError('dportProbe needs single-stage translation');
+    }
+    List<Conditional> probeEnd(Logic pa, Logic high) => [
+      busActive < 0,
+      dpDoneR < 1,
+      dpValidR < ~high,
+      dpRdataR < (~inMemoryOf(pa)).zeroExtend(dpRdataR.width),
+      arbState < 0,
+    ];
+    Logic highBit(Logic a) => narrow ? highOf(a) : Const(0);
+    // The data access at [pa], or the end of a probe in its place.
+    List<Conditional> access(Logic pa, List<Conditional> normal) =>
+        probeIn == null
+        ? normal
+        : [If(probeIn, then: probeEnd(lowOf(pa), highBit(pa)), orElse: normal)];
+    // The launch of an armed walk access. The request access of a probe
+    // ends the probe in its place.
+    List<Conditional> launchOrProbe(List<Conditional> normal) =>
+        reqProbe == null
+        ? normal
+        : [
+            If(
+              reqProbe & arbState.eq(1) & launchKind.eq(1),
+              then: probeEnd(walkAddr, narrow ? walkHigh! : Const(0)),
+              orElse: normal,
+            ),
+          ];
+
     if (postStores) {
       if (hasTwoStage) {
         throw ArgumentError('postStores does not support two-stage paging');
@@ -905,6 +948,7 @@ class RiverMmu extends Module {
           reqPriv < 0,
           reqSum < 0,
           reqMxr < 0,
+          if (reqProbe != null) reqProbe < 0,
           if (hasTwoStage) ...[
             gWalking < 0,
             gWalkArmed < 0,
@@ -1318,7 +1362,7 @@ class RiverMmu extends Module {
                     If(
                       fetchRetry,
                       then: [busActive < 0, arbState < 0],
-                      orElse: [
+                      orElse: launchOrProbe([
                         cycR < 1,
                         stbR < 1,
                         adrR < walkAddr,
@@ -1332,7 +1376,7 @@ class RiverMmu extends Module {
                               sizeSel(reqSize),
                               fullSel,
                             ),
-                      ],
+                      ]),
                     ),
                   ]),
 
@@ -1363,15 +1407,11 @@ class RiverMmu extends Module {
                         restrictedIn &
                         dataPagingOn &
                         invalidLoadVa,
-                    [
-                      dpDoneR < 1,
-                      dpValidR < 0,
-                      dpFaultR < 1,
-                      arbState < 0,
-                    ],
+                    [dpDoneR < 1, dpValidR < 0, dpFaultR < 1, arbState < 0],
                   ),
                 Iff(~busActive & ~dpDoneR & dportEn & ~privStale, [
                   if (checkMisaligned) restrictedR < restrictedIn,
+                  if (reqProbe != null) reqProbe < probeIn!,
                   arbState < 1,
                   busActive < 1,
                   isFetchWalk < 0,
@@ -1395,7 +1435,7 @@ class RiverMmu extends Module {
                                 dpFaultR < 1,
                                 arbState < 0,
                               ],
-                              orElse: [
+                              orElse: access(dtlbPa, [
                                 // Direct translated access at the cached PA.
                                 cycR < 1,
                                 stbR < 1,
@@ -1403,7 +1443,7 @@ class RiverMmu extends Module {
                                 weR < dportWe,
                                 datMosiR < dportWdata,
                                 selR < sizeSel(dportSize),
-                              ],
+                              ]),
                             ),
                           ],
                           orElse: [
@@ -1438,22 +1478,25 @@ class RiverMmu extends Module {
                       ],
                       orElse: [
                         walking < 0,
-                        cycR < 1,
-                        stbR < 1,
-                        ...setAdr(dportAddr),
-                        weR < dportWe,
-                        datMosiR < dportWdata,
-                        selR < sizeSel(dportSize),
+                        ...access(dportAddr, [
+                          cycR < 1,
+                          stbR < 1,
+                          ...setAdr(dportAddr),
+                          weR < dportWe,
+                          datMosiR < dportWdata,
+                          selR < sizeSel(dportSize),
+                        ]),
                       ],
                     )
-                  else ...[
-                    cycR < 1,
-                    stbR < 1,
-                    ...setAdr(dportAddr),
-                    weR < dportWe,
-                    datMosiR < dportWdata,
-                    selR < sizeSel(dportSize),
-                  ],
+                  else
+                    ...access(dportAddr, [
+                      cycR < 1,
+                      stbR < 1,
+                      ...setAdr(dportAddr),
+                      weR < dportWe,
+                      datMosiR < dportWdata,
+                      selR < sizeSel(dportSize),
+                    ]),
                 ]),
 
                 Iff(
@@ -1705,6 +1748,9 @@ class RiverMmu extends Module {
         fetchValid: fastFetch ? fastWant : null,
         fetchAddr: fastFetch ? lowOf(fastPa) : null,
         retryAddr: fastFetch && lateLaunch ? lowOf(walkAddr) : null,
+        storeDrain: storeDrain == null
+            ? null
+            : addInput('store_drain', storeDrain),
         exclusive: exclusive == null
             ? null
             : exclusiveIn & arbState.eq(1) & ~walking,
@@ -1726,6 +1772,7 @@ class RiverMmu extends Module {
       }
 
       storeTaken <= physical.output('store_taken');
+      addOutput('stores_idle') <= physical.output('stores_idle');
       if (fastFetch) {
         fastAck <= physical.output('fetch_ack');
         fastErr <= physical.output('fetch_error');

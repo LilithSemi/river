@@ -5,10 +5,11 @@ import 'package:river/river.dart';
 /// combinations are actually buildable. List-driven and extensible.
 
 /// Microarchitecture axis.
-enum Uarch { inOrder, ooo, oooDual }
+enum Uarch { inOrder, ooo, oooDual, inOrderP5 }
 
 String uarchLabel(Uarch u) => switch (u) {
   Uarch.inOrder => 'inorder',
+  Uarch.inOrderP5 => 'inorder_p5',
   Uarch.ooo => 'ooo',
   Uarch.oooDual => 'ooo_dual',
 };
@@ -64,8 +65,27 @@ const _inOrderOnlyCategories = {
   'v', // vector uses vector loads/stores (OoO mem FU incomplete) + in-order path
 };
 
+/// The five stage build has the rc1-f extension set, so it runs only the
+/// categories that set covers.
+const _inOrderP5Categories = {
+  'base',
+  'loadstore',
+  'branch',
+  'csr',
+  'm',
+  'a',
+  'fd',
+};
+
+/// The memory that the physical L1s of the five stage build can hold. Every
+/// cell address is below it.
+const matrixP5Pma = HarborPmaConfig(
+  regions: [HarborPmaRegion(start: 0, size: 0x10000)],
+);
+
 /// Whether (microarch, category) is a buildable + runnable matrix cell-set.
 bool microarchSupports(Uarch u, String category) {
+  if (u == Uarch.inOrderP5) return _inOrderP5Categories.contains(category);
   if (u == Uarch.inOrder) return !_speculativeOnlyCategories.contains(category);
   return !_inOrderOnlyCategories.contains(category);
 }
@@ -143,6 +163,26 @@ RiverCoreConfig matrixConfig(
   // default (a split 64B I / 256B D, 1 way, 8B line).
   HarborL1CacheConfig? l1,
 }) {
+  if (u == Uarch.inOrderP5) {
+    if (mxlen != RiscVMxlen.rv64 || cached || paged || l1 != null) {
+      throw ArgumentError('the five stage build is rv64 and bare with its L1s');
+    }
+    return RiverCoreConfigV1.fullPipelined(
+      regfileReadLatency: regfileReadLatency,
+      clock: const HarborClockConfig(
+        name: 'sysclk',
+        rate: HarborFixedClockRate(48000000),
+      ),
+      interrupts: const [],
+      mmu: HarborMmuConfig(
+        mxlen: mxlen,
+        pagingModes: const [RiscVPagingMode.bare, RiscVPagingMode.sv39],
+        tlbLevels: const [],
+        pmp: HarborPmpConfig.none,
+        pma: matrixP5Pma,
+      ),
+    );
+  }
   final base = mxlen == RiscVMxlen.rv64
       ? <RiscVExtension>[rv64i, rv32i]
       : <RiscVExtension>[rv32i];
@@ -189,3 +229,8 @@ RiverCoreConfig matrixConfig(
         : BranchPredictor.btfn,
   );
 }
+
+/// True for the paged variant. The five stage build also has Sv39, because its
+/// physical L1s need it, but it runs the cells in M-mode from 0.
+bool matrixPaged(RiverCoreConfig c) =>
+    c.mmu.hasPaging && c.resetVector == matrixPagedResetVector;

@@ -98,8 +98,10 @@ class RiverPhysicalL1 extends Module {
     Logic? fetchValid,
     Logic? fetchAddr,
     Logic? retryAddr,
-    // High for an exclusive data access. It goes around the data cache, and
-    // the bus output `lock` is high for it.
+    // High to send the store slot to the bus now, for a fence.
+    Logic? storeDrain,
+    // High for an exclusive data access. It goes around the data cache and
+    // the store slot, and the bus output `lock` is high for it.
     Logic? exclusive,
   }) {
     // The address can be narrower than a data word. The caches have ports
@@ -336,9 +338,106 @@ class RiverPhysicalL1 extends Module {
       dcache.input('flush').srcConnection! <= flush | (valid & bypass & write);
     }
 
-    dcache.input('mem_done').srcConnection! <= dDone;
-    dcache.input('mem_valid').srcConnection! <= success;
-    dcache.input('mem_last').srcConnection! <= last;
+    // A store from the data cache goes into a slot that holds one
+    // doubleword, and the cache gets its answer in the next cycle. Later
+    // stores to that doubleword join the slot while the bus is busy. The
+    // slot goes first on the bus, so each later access sees its bytes.
+    final lanes = xlen ~/ 8;
+    Logic sizeMask(Logic s) => mux<Logic>(
+      s.eq(0),
+      Const(1, width: lanes),
+      mux<Logic>(
+        s.eq(1),
+        Const(3, width: lanes),
+        mux<Logic>(
+          s.eq(2),
+          Const(15, width: lanes),
+          Const((1 << lanes) - 1, width: lanes),
+        ),
+      ),
+    );
+    final slotValid = Logic(name: 'storeSlotValid');
+    final slotAddr = Logic(name: 'storeSlotAddr', width: aw);
+    final slotData = Logic(name: 'storeSlotData', width: xlen);
+    final slotMask = Logic(name: 'storeSlotMask', width: lanes);
+    final slotAnswer = Logic(name: 'storeSlotAnswer');
+    final busMerged = Logic(name: 'memoryMerged');
+    final busMask = Logic(name: 'memoryMask', width: lanes);
+    final storeAt = low(dcache.memAddr);
+    final storeLane = storeAt.getRange(0, laneBits);
+    final storeWord = [
+      storeAt.getRange(laneBits, aw),
+      Const(0, width: laneBits),
+    ].swizzle().named('storeWord');
+    final storeMask = (sizeMask(dcache.memSize) << storeLane).named(
+      'storeMask',
+    );
+    final storeBits = [
+      for (var i = 0; i < lanes; i++) storeMask[i].replicate(8),
+    ].rconcat();
+    final storeData =
+        dcache.memWdata << [storeLane, Const(0, width: 3)].swizzle();
+    // The slot waits for more stores to its doubleword. It goes on the bus
+    // when another access needs the bus, on a flush, or when it is old.
+    final slotNeed = Logic(name: 'storeSlotNeed');
+    final slotAge = Logic(name: 'storeSlotAge', width: 6);
+    final drainNow = storeDrain == null
+        ? Const(0)
+        : addInput('store_drain', storeDrain);
+    final otherStore =
+        (dcache.memEn & dcache.memWe & ~slotAnswer & ~slotAddr.eq(storeWord))
+            .named('storeSlotOther');
+    final slotIssue =
+        (~active &
+                ~done &
+                slotValid &
+                (slotNeed | otherStore | flush | drainNow | slotAge.eq(63)))
+            .named('storeSlotIssue');
+    final slotFresh = (~slotValid | slotIssue).named('storeSlotFresh');
+    final slotTake =
+        (dcache.memEn &
+                dcache.memWe &
+                ~slotAnswer &
+                (slotFresh | slotAddr.eq(storeWord)))
+            .named('storeSlotTake');
+    Sequential(clk, [
+      If(
+        reset,
+        then: [slotValid < 0, slotAnswer < 0, slotMask < 0, slotAge < 0],
+        orElse: [
+          slotAnswer < slotTake,
+          slotAge <
+              mux<Logic>(
+                slotTake,
+                Const(0, width: 6),
+                mux<Logic>(slotAge.eq(63), slotAge, slotAge + 1),
+              ),
+          If(
+            slotTake,
+            then: [
+              slotValid < 1,
+              slotAddr < storeWord,
+              If(
+                slotFresh,
+                then: [slotData < storeData, slotMask < storeMask],
+                orElse: [
+                  slotData <
+                      ((slotData & ~storeBits) | (storeData & storeBits)),
+                  slotMask < (slotMask | storeMask),
+                ],
+              ),
+            ],
+            orElse: [
+              If(slotIssue, then: [slotValid < 0]),
+            ],
+          ),
+        ],
+      ),
+    ]);
+
+    dcache.input('mem_done').srcConnection! <= dDone | slotAnswer;
+    dcache.input('mem_valid').srcConnection! <= success | slotAnswer;
+    dcache.input('mem_last').srcConnection! <= last | slotAnswer;
     // D-cache bypass responses are lane-zero; refill beats are aligned.
     dcache.input('mem_rdata').srcConnection! <=
         result >>>
@@ -357,7 +456,7 @@ class RiverPhysicalL1 extends Module {
     final iRaw = icache?.memEn ?? Const(0);
     final dRead = (dcache.memEn & ~dcache.memWe).named('dRefill');
     final iEn = (iRaw | iHeld).named('iRequest');
-    final dEn = (dcache.memEn | dHeld).named('dRequest');
+    final dEn = (dRead | dHeld).named('dRequest');
     final iAddr = mux<Logic>(
       iHeld,
       iHeldAddr,
@@ -371,11 +470,10 @@ class RiverPhysicalL1 extends Module {
     final dAddr = mux<Logic>(dHeld, dHeldAddr, low(dcache.memAddr));
     final dLen = mux<Logic>(dHeld, dHeldLen, dcache.memLen);
     final dSize = mux<Logic>(dHeld, dHeldSize, dcache.memSize);
-    final dWe = ~dHeld & dcache.memWe;
     final iServed = ((active | done) & owner.eq(1)).named('iServed');
     final dServed = ((active | done) & owner.eq(2)).named('dServed');
-    final iTake = (take & iEn).named('iTake');
-    final dTake = (take & ~iEn & dEn).named('dTake');
+    final iTake = (take & ~slotValid & iEn).named('iTake');
+    final dTake = (take & ~slotValid & ~iEn & dEn).named('dTake');
     Sequential(clk, [
       If(
         reset,
@@ -414,8 +512,13 @@ class RiverPhysicalL1 extends Module {
     ]);
     final bypassEn = valid & bypass & ~exclWait;
     final request = iEn | dEn | bypassEn;
+    slotNeed <= iEn | dEn | (valid & bypass);
     final requestAddr = mux<Logic>(iEn, iAddr, mux<Logic>(dEn, dAddr, addr));
-    final requestWrite = mux<Logic>(iEn, Const(0), mux<Logic>(dEn, dWe, write));
+    final requestWrite = mux<Logic>(
+      iEn,
+      Const(0),
+      mux<Logic>(dEn, Const(0), write),
+    );
     final requestData = mux<Logic>(dEn, dcache.memWdata, data);
     final requestSize = mux<Logic>(
       iEn,
@@ -447,6 +550,8 @@ class RiverPhysicalL1 extends Module {
           beat < 0,
           last < 0,
           aborted < 0,
+          busMerged < 0,
+          busMask < 0,
         ],
         orElse: [
           done < 0,
@@ -476,23 +581,47 @@ class RiverPhysicalL1 extends Module {
             orElse: [
               // Completion bubble lets a refill end or a bypass withdraw.
               If(
-                ~done & request,
+                slotIssue,
                 then: [
                   active < 1,
                   beat < 0,
-                  busLen < requestLen,
-                  busAddr < requestAddr,
-                  busWrite < requestWrite,
-                  busData < requestData,
-                  busSize < requestSize,
-                  busDevice < ~iEn & ~dEn & riverDeviceAddress(addr, pma),
-                  busLock < ~iEn & ~dEn & excl,
-                  owner <
-                      mux<Logic>(
-                        iEn,
-                        Const(1, width: 2),
-                        mux<Logic>(dEn, Const(2, width: 2), Const(0, width: 2)),
-                      ),
+                  busLen < 0,
+                  busAddr < slotAddr,
+                  busWrite < 1,
+                  busData < slotData,
+                  busSize < laneBits,
+                  busDevice < 0,
+                  busMerged < 1,
+                  busLock < 0,
+                  busMask < slotMask,
+                  owner < 3,
+                ],
+                orElse: [
+                  If(
+                    ~done & request,
+                    then: [
+                      busMerged < 0,
+                      active < 1,
+                      beat < 0,
+                      busLen < requestLen,
+                      busAddr < requestAddr,
+                      busWrite < requestWrite,
+                      busData < requestData,
+                      busSize < requestSize,
+                      busDevice < ~iEn & ~dEn & riverDeviceAddress(addr, pma),
+                      busLock < ~iEn & ~dEn & excl,
+                      owner <
+                          mux<Logic>(
+                            iEn,
+                            Const(1, width: 2),
+                            mux<Logic>(
+                              dEn,
+                              Const(2, width: 2),
+                              Const(0, width: 2),
+                            ),
+                          ),
+                    ],
+                  ),
                 ],
               ),
             ],
@@ -531,6 +660,10 @@ class RiverPhysicalL1 extends Module {
       ),
     ]);
     addOutput('store_taken') <= storeLive & storeAsked & ~orphanR;
+    // High when no store of the data cache goes into the slot, waits in it
+    // or is on the bus. A store that the bus took can still wait for its
+    // answer.
+    addOutput('stores_idle') <= ~storeLive & ~slotValid & ~(active & busWrite);
     final dOk = dcache.respValid & ~orphan;
     final dErr = dcache.respFault & ~orphan;
     final bypassDone = done & owner.eq(0);
@@ -591,20 +724,11 @@ class RiverPhysicalL1 extends Module {
     addOutput('data', width: xlen) <=
         busData <<
             [busAddr.getRange(0, laneBits), Const(0, width: 3)].swizzle();
-    final lanes = xlen ~/ 8;
-    final mask = mux<Logic>(
-      busSize.eq(0),
-      Const(1, width: lanes),
-      mux<Logic>(
-        busSize.eq(1),
-        Const(3, width: lanes),
+    addOutput('sel', width: lanes) <=
         mux<Logic>(
-          busSize.eq(2),
-          Const(15, width: lanes),
-          Const((1 << lanes) - 1, width: lanes),
-        ),
-      ),
-    );
-    addOutput('sel', width: lanes) <= mask << busAddr.getRange(0, laneBits);
+          busMerged,
+          busMask,
+          sizeMask(busSize) << busAddr.getRange(0, laneBits),
+        );
   }
 }
