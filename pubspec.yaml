@@ -17,7 +17,7 @@ dependency_overrides:
     git:
       url: https://git.lilithsemi.com/LilithSemi/harbor
       path: packages/harbor
-      ref: 379b95159c43355a8ae8ea450e40d1d4772d160f
+      ref: 52b3c94d513eaa7bab6bedc0c66977d83621150a
 
 dev_dependencies:
   coverage: ^1.15.0
