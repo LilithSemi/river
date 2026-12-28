@@ -9,6 +9,7 @@
 # tools only. The flake sets hardware.river.ipPackage and nixpkgs.pkgs.
 {
   config,
+  geyser,
   harbor,
   lib,
   modules,
@@ -257,6 +258,11 @@ in
   # The other Ethernet drivers stay off.
   boot.kernelPatches = [
     (pkgs.callPackage "${harbor}/pkgs/harbor-kmod/intree.nix" { } {
+      inherit (pkgs.linuxPackages.kernel) src;
+    })
+    # The Geyser LED driver, so the board LEDs are LED class devices.
+    (pkgs.callPackage ./geyser-intree.nix { } {
+      inherit geyser;
       inherit (pkgs.linuxPackages.kernel) src;
     })
     {
