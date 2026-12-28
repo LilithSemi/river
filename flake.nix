@@ -35,6 +35,12 @@
         treefmt-nix.follows = "treefmt-nix";
       };
     };
+    # The Geyser kmod source for the kernel. The rev is the Geyser pin of
+    # packages/river_hdl/pubspec.yaml.
+    geyser = {
+      url = "git+https://git.lilithsemi.com/LilithSemi/geyser?rev=8928f85a40cc51701e0ae2183dfbada3553f16af";
+      flake = false;
+    };
     mixos = {
       url = "git+https://codeberg.org/jmbaur/mixos";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -62,7 +68,12 @@
           0
         ];
       };
+      # The Dart pin and the kernel source pin of Geyser must be one revision.
+      geyserPin =
+        (builtins.fromJSON (builtins.readFile ./pubspec.lock.json)).packages.geyser.description.resolved-ref;
     in
+    assert inputs.geyser.rev == geyserPin
+      || throw "the geyser input is ${inputs.geyser.rev} and pubspec.lock.json pins ${geyserPin}";
     flake-parts.lib.mkFlake { inherit inputs; } {
       imports = [
         inputs.flake-parts.flakeModules.easyOverlay
@@ -267,7 +278,11 @@
                   modules = [
                     ./nix/module.nix
                     ./nix/finix-sdcard.nix
-                    { _module.args.harbor = inputs.harbor; }
+                    {
+                      _module.args = {
+                        inherit (inputs) geyser harbor;
+                      };
+                    }
                     inputs.finix.nixosModules.mdevd
                     (import ./nix/finix-etc.nix inputs.finix)
                     (import ./nix/finix-wrappers.nix inputs.finix)

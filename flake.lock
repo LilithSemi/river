@@ -119,6 +119,23 @@
         "type": "github"
       }
     },
+    "geyser": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798496412,
+        "narHash": "sha256-Dbj8iVj6+byhwx9Oysd13M+LNj9cHcF0lGmZypMNltc=",
+        "ref": "refs/heads/main",
+        "rev": "8928f85a40cc51701e0ae2183dfbada3553f16af",
+        "revCount": 5,
+        "type": "git",
+        "url": "https://git.lilithsemi.com/LilithSemi/geyser"
+      },
+      "original": {
+        "rev": "8928f85a40cc51701e0ae2183dfbada3553f16af",
+        "type": "git",
+        "url": "https://git.lilithsemi.com/LilithSemi/geyser"
+      }
+    },
     "harbor": {
       "inputs": {
         "flakever": [
@@ -375,6 +392,7 @@
         "finix": "finix",
         "flake-parts": "flake-parts",
         "flakever": "flakever",
+        "geyser": "geyser",
         "harbor": "harbor",
         "mixos": "mixos",
         "nixpkgs": "nixpkgs",

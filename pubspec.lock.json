@@ -140,6 +140,17 @@
       "source": "hosted",
       "version": "4.0.0"
     },
+    "geyser": {
+      "dependency": "transitive",
+      "description": {
+        "path": "ip",
+        "ref": "8928f85a40cc51701e0ae2183dfbada3553f16af",
+        "resolved-ref": "8928f85a40cc51701e0ae2183dfbada3553f16af",
+        "url": "https://git.lilithsemi.com/LilithSemi/geyser"
+      },
+      "source": "git",
+      "version": "0.0.1"
+    },
     "glob": {
       "dependency": "transitive",
       "description": {
@@ -595,6 +606,6 @@
     }
   },
   "sdks": {
-    "dart": ">=3.11.2 <4.0.0"
+    "dart": ">=3.13.0 <4.0.0"
   }
 }
