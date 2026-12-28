@@ -239,6 +239,9 @@ class FpgaTarget extends Target {
   /// targets accept this setting.
   final int? xilinxLut6Cost;
 
+  /// Build a Xilinx part with the Vivado flow in place of openXC7.
+  final bool vivado;
+
   const FpgaTarget({
     required this.vendor,
     required this.device,
@@ -246,6 +249,7 @@ class FpgaTarget extends Target {
     this.xilinxLut6Cost,
     this.speedGrade,
     this.clockNPortName,
+    this.vivado = false,
   }) : assert(
          xilinxLut6Cost == null || (vendor == 'spartan7' && xilinxLut6Cost > 0),
        );
@@ -290,8 +294,8 @@ class FpgaTarget extends Target {
             frequency: frequency,
             pinMap: pins,
             extraConstraints: extraConstraints,
-            useOpenXc7: true,
-            useHimbaechel: true,
+            useOpenXc7: !vivado,
+            useHimbaechel: !vivado,
             xilinxLut6Cost: xilinxLut6Cost,
           );
         }
@@ -309,8 +313,8 @@ class FpgaTarget extends Target {
             frequency: frequency,
             pinMap: pins,
             extraConstraints: extraConstraints,
-            useOpenXc7: true,
-            useHimbaechel: true,
+            useOpenXc7: !vivado,
+            useHimbaechel: !vivado,
           );
         }
         if (prefix.startsWith('xc7k')) {
@@ -322,8 +326,8 @@ class FpgaTarget extends Target {
             frequency: frequency,
             pinMap: pins,
             extraConstraints: extraConstraints,
-            useOpenXc7: true,
-            useHimbaechel: true,
+            useOpenXc7: !vivado,
+            useHimbaechel: !vivado,
           );
         }
         throw UnsupportedError('Unsupported Xilinx device: $device');
@@ -1077,6 +1081,7 @@ class RiverGenIpConfig {
           xilinxLut6Cost: explicit.xilinxLut6Cost,
           speedGrade: explicit.speedGrade ?? b.speedGrade,
           clockNPortName: b.clockNPortName,
+          vivado: b.vendor == HarborFpgaVendor.vivado,
         );
       }
       return explicit;
@@ -1098,6 +1103,7 @@ class RiverGenIpConfig {
       package: b.package,
       speedGrade: xilinx ? b.speedGrade : null,
       clockNPortName: xilinx ? b.clockNPortName : null,
+      vivado: b.vendor == HarborFpgaVendor.vivado,
     );
   }
 
