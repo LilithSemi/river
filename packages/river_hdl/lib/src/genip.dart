@@ -1366,6 +1366,9 @@ class RiverGenIpConfig {
             (e) => HarborCpu(
               model: coreDisplayName(cores[e.$1]),
               compatible: ['lilith,river-${cores[e.$1].replaceAll('-', '')}'],
+              flags: cores[e.$1] == 'rc1-f'
+                  ? const ['lilith,store-bus-error-irq']
+                  : const [],
               hartId: e.$2.hartId,
               isa: e.$2.isa.dtIsaString,
               isaBase: e.$2.isa.dtIsaBase,

@@ -3,6 +3,8 @@ import 'package:river_hdl/river_hdl.dart';
 import 'package:test/test.dart';
 
 void main() {
+  _cpuFlagTests();
+
   group('ECP5 speed grade', () {
     test('parses and forwards each supported grade', () {
       for (final grade in ['6', '7', '8']) {
@@ -78,7 +80,8 @@ void main() {
       expect(a.noFsm, isTrue);
       expect(a.speedGrade, '1');
       final b =
-          Target.parse('spartan7:xc7s50:csga324:nofsm:lut6cost=3') as FpgaTarget;
+          Target.parse('spartan7:xc7s50:csga324:nofsm:lut6cost=3')
+              as FpgaTarget;
       expect(b.noFsm, isTrue);
       expect(b.xilinxLut6Cost, 3);
       expect(
@@ -598,6 +601,37 @@ void main() {
       expect(soc.masters.length, equals(1), reason: 'core only');
       await soc.build();
       expect(soc.generateDts(), isNot(contains('harbor,dma')));
+    });
+  });
+}
+
+void _cpuFlagTests() {
+  group('cpu device tree flags', () {
+    Future<String> dts(String core) async {
+      final config = RiverGenIpConfig(
+        name: 'cpu_flag_soc',
+        cores: [core],
+        clockFrequency: 48000000,
+        oscFrequencyOverride: 48000000,
+        devices: parseRiverDevices([
+          'sram:0x80000000:4K',
+          'uart=uart:0x10000000',
+        ]),
+      );
+      final soc = await config.buildSoC();
+      await soc.build();
+      return soc.generateDts();
+    }
+
+    test('an rc1-f cpu node has the store bus error flag', () async {
+      expect(await dts('rc1-f'), contains('lilith,store-bus-error-irq;'));
+    });
+
+    test('an rc1-ma cpu node has no store bus error flag', () async {
+      expect(
+        await dts('rc1-ma'),
+        isNot(contains('lilith,store-bus-error-irq')),
+      );
     });
   });
 }
