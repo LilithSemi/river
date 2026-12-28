@@ -1358,6 +1358,15 @@ class RiverGenIpConfig {
     return _buildSoC(memoryShape: shape);
   }
 
+  /// Local reset flops exist on simulation, ECP5, openXC7 and Vivado targets.
+  static bool _hasLocalResetFlops(HarborDeviceTarget? t) =>
+      t == null ||
+      t is HarborSimTarget ||
+      (t is HarborFpgaTarget &&
+          (t.vendor == HarborFpgaVendor.ecp5 ||
+              t.vendor == HarborFpgaVendor.openXc7 ||
+              t.vendor == HarborFpgaVendor.vivado));
+
   Future<HarborSoC> _buildSoC({
     ({int idWidth, HarborAxi4Exclusive? exclusive})? memoryShape,
     bool probe = false,
@@ -1456,7 +1465,7 @@ class RiverGenIpConfig {
           ? HarborFabricTopology.crossbar
           : null,
       fabricClockDomain: 'bus',
-      localResetDomains: const {'bus'},
+      localResetDomains: _hasLocalResetFlops(target) ? const {'bus'} : const {},
       acpiOemId: 'LILSMI',
       acpiOemTableId: 'RIVER',
       interruptContexts: interruptContexts,

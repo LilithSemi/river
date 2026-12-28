@@ -211,6 +211,11 @@ void main() {
       expect(config.buildTarget(), isA<HarborFpgaTarget>());
     });
 
+    test('an asic config builds a SoC', () async {
+      final config = _config(asic, pdkRoot: pdk);
+      await config.buildSoC();
+    }, skip: skip);
+
     test('a non asic build skips the top port check', () async {
       final config = _config(
         Target.parse('ecp5:lfe5u-45f:CABGA381'),
