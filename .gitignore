@@ -30,3 +30,7 @@ objects
 *.dts
 *.asl
 *.aml
+
+# Zig build output
+.zig-cache/
+zig-out/
