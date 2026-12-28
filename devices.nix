@@ -449,7 +449,19 @@ in
       stream-v1-base
       // {
         target = "gf180mcu:3v3";
+        # HarborSram does not tile macros yet, so the canary has no RAM.
+        memories = [ "flash_0=flash:0x20000000:16M" ];
         pdkRoot = "${gf180mcu-pdk}/${gf180mcu-pdk.pdkPath}";
+        pads = [
+          "clk:clock:west:8"
+          "reset:input:west:10"
+          "uart_tx:output:south:0"
+          "uart_rx:input:south:1"
+          "spi_clk:output:north:0"
+          "spi_cs_n:output:north:1"
+          "spi_io:bidir:north:2:4"
+        ];
+        fabSlot = "1x1";
       }
     );
     topCell = stream-v1-base.socName;

@@ -23,6 +23,8 @@ lib.extendMkDerivation {
     "target"
     "pdkRoot"
     "pins"
+    "pads"
+    "fabSlot"
   ];
 
   extendDrvArgs =
@@ -45,6 +47,9 @@ lib.extendMkDerivation {
       board ? null,
       pdkRoot ? null,
       pins ? [ ],
+      # ASIC pad table entries (name:kind:edge:position[:width]) and the fab slot.
+      pads ? [ ],
+      fabSlot ? null,
       bootProgram ? null,
       ...
     }@args:
@@ -111,6 +116,8 @@ lib.extendMkDerivation {
       # Quote each pin: a spec may carry a space-separated IOSTANDARD/attr
       # (e.g. "clk=R2 SSTL135"), which must reach genip as ONE --pin argument.
       pinFlags = lib.concatMapStringsSep " " (p: "--pin '${p}'") pins;
+      padFlags = lib.concatMapStringsSep " " (p: "--pad ${lib.escapeShellArg p}") pads;
+      fabSlotFlag = lib.optionalString (fabSlot != null) "--fab-slot ${lib.escapeShellArg fabSlot}";
       bootProgramFlag = lib.optionalString (bootProgram != null) "--boot-program ${bootProgram}";
     in
     builtins.removeAttrs args [
@@ -126,6 +133,8 @@ lib.extendMkDerivation {
       "board"
       "pdkRoot"
       "pins"
+      "pads"
+      "fabSlot"
       "bootProgram"
     ]
     // {
@@ -140,7 +149,7 @@ lib.extendMkDerivation {
 
       buildPhase = ''
         runHook preBuild
-        river-genip ${cliArgs} ${coreFlags} ${clockFlags} ${memoryFlags} ${deviceFlags} ${targetFlag} ${boardFlag} ${pdkRootFlag} ${pinFlags} ${bootProgramFlag} --output "$out"
+        river-genip ${cliArgs} ${coreFlags} ${clockFlags} ${memoryFlags} ${deviceFlags} ${targetFlag} ${boardFlag} ${pdkRootFlag} ${pinFlags} ${padFlags} ${fabSlotFlag} ${bootProgramFlag} --output "$out"
         runHook postBuild
       '';
 
