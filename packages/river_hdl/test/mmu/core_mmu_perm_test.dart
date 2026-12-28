@@ -88,8 +88,8 @@ void main() {
         '@11000\n${pte(0x4801)}\n'
         // l0[0]: identity-map virtual page 0 -> PA 0 as a supervisor RX page so the
         // S-mode code (after mret) can be fetched through translation (V|R|X, U=0).
-        '@12000\n${pte(0x00B)}\n'
-        '@12100\n${pte(0xC01F)}\n' // l0[32] leaf: V|R|W|X|U=1 -> user page
+        '@12000\n${pte(0x0CB)}\n'
+        '@12100\n${pte(0xC0DF)}\n' // l0[32] leaf: V|R|W|X|U|A|D -> user page
         '@30000\n${pte(0xCAFEF00D)}\n',
         {Register.x5: 13}, // loadPageFault: S-mode denied the user page
         config,

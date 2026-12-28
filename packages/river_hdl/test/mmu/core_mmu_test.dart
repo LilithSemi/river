@@ -40,8 +40,8 @@ void main() {
   // PTEs: non-leaf = (nextPPN<<10)|V; leaf = (physPPN<<10)|V|R|W|X.
   //   l2[0]   @ 0x10000 = (0x11<<10)|1     = 0x4401
   //   l1[0]   @ 0x11000 = (0x12<<10)|1     = 0x4801
-  //   l0[0]   @ 0x12000 = (0x00<<10)|0xF   = 0x000F  (identity map of page 0)
-  //   l0[0x20]@ 0x12100 = (0x30<<10)|0xF   = 0xC00F
+  //   l0[0]   @ 0x12000 = (0x00<<10)|0xCF  = 0x00CF  (identity map of page 0)
+  //   l0[0x20]@ 0x12100 = (0x30<<10)|0xCF  = 0xC0CF
   // The paged tests run in S-mode, so the FETCH also translates: l0[0] identity
   // maps the code page (0x0) so the instructions fetch cleanly while the data
   // access at 0x20000 translates to the different page 0x30000.
@@ -81,9 +81,9 @@ void main() {
 @11000
 01 48 00 00 00 00 00 00
 @12000
-0F 00 00 00 00 00 00 00
+CF 00 00 00 00 00 00 00
 @12100
-0F C0 00 00 00 00 00 00
+CF C0 00 00 00 00 00 00
 @30000
 0D F0 FE CA 00 00 00 00
 ''',
@@ -118,9 +118,9 @@ void main() {
 @11000
 01 48 00 00 00 00 00 00
 @12000
-0F 00 00 00 00 00 00 00
+CF 00 00 00 00 00 00 00
 @12100
-0F C0 00 00 00 00 00 00
+CF C0 00 00 00 00 00 00
 @30000
 00 00 00 00 00 00 00 00
 ''',
@@ -164,7 +164,7 @@ void main() {
   //   l3[0] @ 0x10000 = (0x11<<10)|1 = 0x4401
   //   l2[0] @ 0x11000 = (0x12<<10)|1 = 0x4801
   //   l1[0] @ 0x12000 = (0x13<<10)|1 = 0x4C01
-  //   l0[0x20] @ 0x13100 = (0x30<<10)|0xF = 0xC00F
+  //   l0[0x20] @ 0x13100 = (0x30<<10)|0xCF = 0xC0CF
   test(
     'Sv48 dport load translates 0x20000 -> 0x30000 (4-level)',
     timeout: Timeout(Duration(seconds: 60)),
@@ -179,9 +179,9 @@ void main() {
 @12000
 01 4C 00 00 00 00 00 00
 @13000
-0F 00 00 00 00 00 00 00
+CF 00 00 00 00 00 00 00
 @13100
-0F C0 00 00 00 00 00 00
+CF C0 00 00 00 00 00 00
 @30000
 0D F0 FE CA 00 00 00 00
 ''',

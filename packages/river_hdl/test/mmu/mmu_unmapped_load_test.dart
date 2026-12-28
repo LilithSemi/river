@@ -59,7 +59,7 @@ void main() {
 @11000
 01 48 00 00 00 00 00 00
 @12000
-0F 00 00 00 00 00 00 00
+CF 00 00 00 00 00 00 00
 ''';
 
       final clk = SimpleClockGenerator(20).clk;

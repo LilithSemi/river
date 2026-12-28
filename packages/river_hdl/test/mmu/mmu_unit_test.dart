@@ -150,7 +150,7 @@ void _testMmu(int fetchEntries, int dataEntries) {
         Const(0x4801, width: 64),
         mux(
           a.eq(0x12100),
-          Const(0xC00F, width: 64),
+          Const(0xC0CF, width: 64),
           mux(a.eq(0x30000), Const(0xCAFEF00D, width: 64), Const(0, width: 64)),
         ),
       ),
@@ -390,7 +390,7 @@ void _testMmu(int fetchEntries, int dataEntries) {
       mux(
         a.eq(0x11000),
         Const(0x4801, width: 64),
-        mux(a.eq(0x12100), Const(0xC00F, width: 64), Const(0, width: 64)),
+        mux(a.eq(0x12100), Const(0xC0CF, width: 64), Const(0, width: 64)),
       ),
     );
     misoSrc <= memData(mmu.wbAdr);
@@ -700,8 +700,8 @@ void _testMmu(int fetchEntries, int dataEntries) {
   test(
     'Sv39 fetch translation returns the instruction at the mapped PA',
     () async {
-      // leaf 0xC00F = V|R|W|X -> executable.
-      final (done, rdata, fault) = await runFetch(0xC00F);
+      // leaf 0xC0CF = V|R|W|X|A|D -> executable.
+      final (done, rdata, fault) = await runFetch(0xC0CF);
       expect(done, isTrue, reason: 'ifetchDone never asserted');
       expect(fault, isFalse, reason: 'a mapped executable page must not fault');
       expect(rdata, 0xCAFEF00D);
@@ -709,8 +709,8 @@ void _testMmu(int fetchEntries, int dataEntries) {
   );
 
   test('Sv39 fetch of a non-executable page raises ifetch_fault', () async {
-    // leaf 0xC007 = V|R|W (no X) -> fetch is a page fault.
-    final (done, _, fault) = await runFetch(0xC007);
+    // leaf 0xC0C7 = V|R|W|A|D (no X) -> fetch is a page fault.
+    final (done, _, fault) = await runFetch(0xC0C7);
     expect(done, isTrue, reason: 'a faulting fetch must still complete');
     expect(fault, isTrue, reason: 'a non-X page must raise ifetch_fault');
   });
@@ -770,7 +770,7 @@ void _testMmu(int fetchEntries, int dataEntries) {
         Const(0x4801, width: 64),
         mux(
           a.eq(0x12100),
-          Const(0xC00F, width: 64),
+          Const(0xC0CF, width: 64),
           mux(a.eq(0x30000), Const(0xCAFEF00D, width: 64), Const(0, width: 64)),
         ),
       ),
@@ -887,7 +887,7 @@ void _testMmu(int fetchEntries, int dataEntries) {
         Const(0x4801, width: 64),
         mux(
           a.eq(0x12100),
-          Const(0xC00F, width: 64),
+          Const(0xC0CF, width: 64),
           mux(a.eq(0x30000), Const(0xCAFEF00D, width: 64), Const(0, width: 64)),
         ),
       ),
@@ -950,11 +950,11 @@ void _testMmu(int fetchEntries, int dataEntries) {
     expect(walks, 2, reason: 'a flush mid-run must cause a second walk');
   });
 
-  // Svadu hardware A/D update: a translated access whose leaf PTE has A=0 (or
-  // D=0 on a store) writes the updated PTE back to memory before the access.
-  // The leaf PTE is 0xC00F at 0x12100 (V|R|W|X, A=0, D=0). Returns the value
-  // written to the leaf PTE, or null if no writeback occurred.
-  Future<int?> adWriteback({required bool write}) async {
+  // Svade: a translated access whose leaf has A clear, or D clear on a store,
+  // gives a page fault and writes nothing to the leaf. The leaf at 0x12100 is
+  // 0xC00F (V R W X) with [flags] added. Returns the first write to the leaf
+  // or null, and if the access faulted.
+  Future<(int?, bool)> adAccess({required bool write, int flags = 0}) async {
     final clk = SimpleClockGenerator(20).clk;
     final reset = Logic(name: 'reset');
     final dportEn = Logic(name: 'dportEn');
@@ -1001,7 +1001,11 @@ void _testMmu(int fetchEntries, int dataEntries) {
       mux(
         a.eq(0x11000),
         Const(0x4801, width: 64),
-        mux(a.eq(0x12100), Const(0xC00F, width: 64), Const(0, width: 64)),
+        mux(
+          a.eq(0x12100),
+          Const(0xC00F | flags, width: 64),
+          Const(0, width: 64),
+        ),
       ),
     );
     misoSrc <= memData(mmu.wbAdr);
@@ -1032,8 +1036,12 @@ void _testMmu(int fetchEntries, int dataEntries) {
     await clk.nextPosedge;
     dportEn.inject(1);
     int? pteWrite;
+    var faulted = false;
     for (var i = 0; i < 120; i++) {
       await clk.nextPosedge;
+      if (mmu.dportDone.value.toBool() && mmu.dportFault.value.toBool()) {
+        faulted = true;
+      }
       final cyc = mmu.wbCyc.value;
       final stb = mmu.wbStb.value;
       final we = mmu.wbWe.value;
@@ -1050,20 +1058,24 @@ void _testMmu(int fetchEntries, int dataEntries) {
     }
     await Simulator.endSimulation();
     await Simulator.simulationEnded;
-    return pteWrite;
+    return (pteWrite, faulted);
   }
 
-  test('Svadu: a load writes the leaf PTE back with A set', () async {
-    final pte = await adWriteback(write: false);
-    expect(pte, isNotNull, reason: 'a load with A=0 must write the PTE back');
-    expect((pte! >> 6) & 1, 1, reason: 'A (bit 6) set on access');
-    expect((pte >> 7) & 1, 0, reason: 'D (bit 7) not set by a load');
+  test('Svade: a load through a leaf with A clear faults', () async {
+    final (pte, faulted) = await adAccess(write: false);
+    expect(faulted, isTrue, reason: 'a load with A clear must fault');
+    expect(pte, isNull, reason: 'the walker must not write the leaf');
   });
 
-  test('Svadu: a store writes the leaf PTE back with A and D set', () async {
-    final pte = await adWriteback(write: true);
-    expect(pte, isNotNull, reason: 'a store with D=0 must write the PTE back');
-    expect((pte! >> 6) & 1, 1, reason: 'A (bit 6) set on access');
-    expect((pte >> 7) & 1, 1, reason: 'D (bit 7) set by a store');
+  test('Svade: a store through a leaf with D clear faults', () async {
+    final (pte, faulted) = await adAccess(write: true, flags: 0x40);
+    expect(faulted, isTrue, reason: 'a store with D clear must fault');
+    expect(pte, isNull, reason: 'the walker must not write the leaf');
+  });
+
+  test('Svade: a store through a leaf with A and D set goes on', () async {
+    final (pte, faulted) = await adAccess(write: true, flags: 0xC0);
+    expect(faulted, isFalse);
+    expect(pte, isNull);
   });
 }

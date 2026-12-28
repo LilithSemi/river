@@ -22,7 +22,7 @@ import 'package:test/test.dart';
 ///   0x0c nop
 ///
 /// Page tables (Sv39, identity for the low code page, nothing at VPN0 = 8):
-///   L2[0]@0x10000 = 0x4401 ; L1[0]@0x11000 = 0x4801 ; L0[0]@0x12000 = 0x000F
+///   L2[0]@0x10000 = 0x4401 ; L1[0]@0x11000 = 0x4801 ; L0[0]@0x12000 = 0x00CF
 void main() {
   tearDown(() async {
     await Simulator.reset();
@@ -58,7 +58,7 @@ void main() {
 @11000
 01 48 00 00 00 00 00 00
 @12000
-0F 00 00 00 00 00 00 00
+CF 00 00 00 00 00 00 00
 ''';
 
       final clk = SimpleClockGenerator(20).clk;

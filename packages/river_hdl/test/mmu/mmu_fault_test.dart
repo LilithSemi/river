@@ -36,7 +36,7 @@ void main() {
         ),
       );
 
-      // l0 leaf @ 0x12100 = 0xC00B: V=1,R=1,W=0,X=1 -> read-only (store faults).
+      // l0 leaf @ 0x12100 = 0xC0CB: V R X A D, W=0 -> read-only (store faults).
       const memString = '''@0
 73 10 05 18 37 06 02 00 93 06 50 00 23 30 d6 00
 13 00 00 00
@@ -45,9 +45,9 @@ void main() {
 @11000
 01 48 00 00 00 00 00 00
 @12000
-0F 00 00 00 00 00 00 00
+CF 00 00 00 00 00 00 00
 @12100
-0B C0 00 00 00 00 00 00
+CB C0 00 00 00 00 00 00
 ''';
 
       final clk = SimpleClockGenerator(20).clk;

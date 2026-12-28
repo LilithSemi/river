@@ -78,7 +78,7 @@ void main() {
       Const(0x4401, width: 64),
       mux(
         a.eq(0x11008),
-        Const(0x1000000F, width: 64),
+        Const(0x100000CF, width: 64),
         mux(
           a.eq(0x40001000),
           Const(0xCAFEF00D, width: 64),

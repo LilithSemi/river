@@ -208,6 +208,12 @@ class TwoCoreRun {
     }
   }
 
+  void _store64(int a, int value) {
+    for (var i = 0; i < 8; i++) {
+      memory[a + i] = (value >> (8 * i)) & 0xff;
+    }
+  }
+
   void _loadWords(int base, List<int> words) {
     for (final (i, w) in words.indexed) {
       for (var b = 0; b < 4; b++) {
@@ -344,7 +350,8 @@ void _waistMemory(
 /// address or after [maxCycles]. Then the posted writes drain.
 ///
 /// [snoop] puts a snoop stage between the cores, so that a store of one
-/// core invalidates the line in the other.
+/// core invalidates the line in the other. [preload] gives doublewords that
+/// go into memory after the programs.
 Future<TwoCoreRun> runTwoCores(
   List<int> program0,
   List<int> program1, {
@@ -353,6 +360,7 @@ Future<TwoCoreRun> runTwoCores(
   bool snoop = true,
   int writeLatency = 8,
   int maxCycles = 200000,
+  Map<int, int> preload = const {},
 }) async {
   final clk = SimpleClockGenerator(20).clk;
   final reset = Logic(name: 'tbReset')..inject(1);
@@ -363,6 +371,7 @@ Future<TwoCoreRun> runTwoCores(
     ..exclusive = top.exclusive
     .._loadWords(0x0, program0)
     .._loadWords(0x1000, program1);
+  preload.forEach(run._store64);
   _waistMemory(top, clk, reset, run, writeLatency: writeLatency);
   await top.build();
   Simulator.setMaxSimTime(20 * 2 * (maxCycles + 1000));

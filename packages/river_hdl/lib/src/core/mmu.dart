@@ -346,20 +346,12 @@ class RiverMmu extends Module {
     // so leaf-permission checks use the X bit and the fetch U-bit rule, and a
     // fault/result routes to the ifetch ports rather than the dport ports.
     final isFetchWalk = Logic(name: 'isFetchWalk');
-    // Svadu hardware A/D update: after a leaf read whose A (or, for a write, D)
-    // bit needs setting, the walk writes the updated PTE back to memory (an extra
-    // bus transaction) before the translated access. `adWrite` is 1 while that
-    // writeback is in flight; `adTransPa` stashes the translated PA to resume.
-    final adWrite = Logic(name: 'adWrite');
     // What the armed access of a walk is: 0 a read of the next table entry,
-    // 1 the access of the request, 2 the write of an updated entry. The
-    // launch sets the bus controls from it, so the controls do not wait for
-    // the acknowledge of the entry before.
+    // 1 the access of the request. The launch sets the bus controls from it,
+    // so the controls do not wait for the acknowledge of the entry before.
     final lateLaunch = hasPaging && !hasTwoStage;
     final openCapture = lateLaunch;
-    final launchKind = Logic(name: 'launchKind', width: 2);
-    final adPte = Logic(name: 'adPte', width: xlen);
-    final adTransPa = Logic(name: 'adTransPa', width: busConfig.addressWidth);
+    final launchKind = Logic(name: 'launchKind');
 
     // A bus narrower than a physical address. An access with an address bit
     // set above the bus has no target. The flop adrHigh keeps its request off
@@ -373,7 +365,6 @@ class RiverMmu extends Module {
     }
     final adrHigh = narrow ? Logic(name: 'adrHigh') : null;
     final walkHigh = narrow ? Logic(name: 'walkHigh') : null;
-    final adTransHigh = narrow ? Logic(name: 'adTransHigh') : null;
     Logic lowOf(Logic a) => narrow ? a.getRange(0, busBits) : a;
     Logic highOf(Logic a) => a.getRange(busBits).or();
     List<Conditional> setAdr(Logic a) => [
@@ -636,9 +627,8 @@ class RiverMmu extends Module {
             dtlbValid &
                 ~satpFlush &
                 dtlbUsable &
-                // A write to a page cached not-yet-dirty (D=0, bit 7) must re-walk
-                // so the Svadu writeback sets the D bit; reads always hit (A is
-                // already set on the cached leaf).
+                // A write to a cached leaf with D clear walks again, and the
+                // walk gives the store page fault.
                 ~(dportWe & ~dtlbPte[7]) &
                 dportAddr.slice(xlen - 1, 12).eq(dtlbVpn),
           )
@@ -646,15 +636,9 @@ class RiverMmu extends Module {
     final dtlbPermFault = hasPaging
         ? leafPermFault(dtlbPte, Const(0), dportWe)
         : Const(0);
-    // Svadu hardware A/D update (single-stage only; two-stage A/D is deferred).
-    // After a leaf read, set A (bit 6) and, for a write, D (bit 7); if the bit
-    // was not already set, write the updated PTE back before the access.
-    final adABit = Const(1, width: xlen) << 6;
-    final adDBit = Const(1, width: xlen) << 7;
-    final pteWithAd = hasPaging
-        ? wbDatMiso | adABit | mux(reqWe, adDBit, Const(0, width: xlen))
-        : Const(0, width: xlen);
-    final adDoWrite = hasPaging
+    // Svade: the walker does not write A or D. A leaf with A clear, or D clear
+    // for a store, gives a page fault, and software sets the bits.
+    final adFault = hasPaging
         ? ((~wbDatMiso[6] | (reqWe & ~wbDatMiso[7])) & dtlbUsable)
         : Const(0);
     final dtlbPa = hasPaging
@@ -708,7 +692,6 @@ class RiverMmu extends Module {
                   weR &
                   arbState.eq(1) &
                   ~walking &
-                  ~adWrite &
                   ~posted &
                   ~wbAck &
                   ~wbErr &
@@ -726,7 +709,6 @@ class RiverMmu extends Module {
                   weR &
                   arbState.eq(1) &
                   ~walking &
-                  ~adWrite &
                   ~posted &
                   ~exclusiveIn &
                   (narrow ? ~adrHigh! : Const(1)) &
@@ -798,7 +780,7 @@ class RiverMmu extends Module {
           arbState.eq(1) &
           ~weR &
           ~permitted &
-          (hasPaging ? ~walking & ~adWrite : Const(1));
+          (hasPaging ? ~walking : Const(1));
       if (hasPaging && xlen == 64) {
         for (final entry in [(8, 39), (9, 48), (10, 57)]) {
           invalidLoadVa |=
@@ -808,31 +790,20 @@ class RiverMmu extends Module {
       }
     }
 
-    // Each table entry of a walk loads the fill fields and the address that
-    // the A/D write resumes to. The last load is the leaf, so these enables
-    // do not wait for the leaf checks or the arbiter.
+    // Each table entry of a walk loads the fill fields. The last load is the
+    // leaf, so these enables do not wait for the leaf checks or the arbiter.
     if (hasPaging) {
       final entryBack =
           busActive & ackLive & walking & ~(hasTwoStage ? gWalking : Const(0));
-      final pa = leafPa(wbDatMiso, reqAddr, walkLevel);
-      ftlb.loadFillOn(clk, entryBack, reqAddr, pteWithAd, walkLevel);
-      dtlb.loadFillOn(clk, entryBack, reqAddr, pteWithAd, walkLevel);
-      Sequential(clk, [
-        If(
-          entryBack,
-          then: [adTransPa < lowOf(pa), if (narrow) adTransHigh! < highOf(pa)],
-        ),
-      ]);
-    } else {
-      adTransPa <= Const(0, width: busBits);
-      if (narrow) adTransHigh! <= Const(0);
+      ftlb.loadFillOn(clk, entryBack, reqAddr, wbDatMiso, walkLevel);
+      dtlb.loadFillOn(clk, entryBack, reqAddr, wbDatMiso, walkLevel);
     }
 
     // Stores the leaf of a walk in the cache of its port.
     final Conditional tlbFillOf = If(
       isFetchWalk,
-      then: ftlb.fill(reqAddr, pteWithAd, walkLevel),
-      orElse: [If(dtlbUsable, then: dtlb.fill(reqAddr, pteWithAd, walkLevel))],
+      then: ftlb.fill(reqAddr, wbDatMiso, walkLevel),
+      orElse: [If(dtlbUsable, then: dtlb.fill(reqAddr, wbDatMiso, walkLevel))],
     );
     final tlbFill = hasAsid
         ? If(~walkStale! & ~tlbDrop!, then: [tlbFillOf])
@@ -864,9 +835,7 @@ class RiverMmu extends Module {
     // instruction cache. The arbiter waits two cycles so the fill is seen.
     final retryCacheable = Logic(name: 'fetchRetryCacheable');
     final fetchRetry = fastFetch && lateLaunch
-        ? (isFetchWalk & ~walking & ~launchKind[1] & retryCacheable).named(
-            'fetchRetry',
-          )
+        ? (isFetchWalk & ~walking & retryCacheable).named('fetchRetry')
         : Const(0);
     final retryNow = busActive & walkArmed & ~cycR & fetchRetry;
     final retryR1 = flop(clk, retryNow, reset: reset);
@@ -910,9 +879,7 @@ class RiverMmu extends Module {
           ifFaultR < 0,
           isFetchWalk < 0,
           posted < 0,
-          adWrite < 0,
           launchKind < 0,
-          adPte < 0,
           if (narrow) ...[adrHigh! < 0, walkHigh! < 0],
           ...ftlb.reset(),
           ...dtlb.reset(),
@@ -992,7 +959,7 @@ class RiverMmu extends Module {
           // flags say when the value is the answer.
           if (openCapture) ...[
             If(
-              cycR & arbState.eq(1) & ~walking & ~adWrite,
+              cycR & arbState.eq(1) & ~walking,
               then: [
                 dpRdataR <
                     (wbDatMiso >>
@@ -1005,19 +972,13 @@ class RiverMmu extends Module {
                         ].swizzle()),
               ],
             ),
-            If(
-              cycR & arbState.eq(2) & ~walking & ~adWrite,
-              then: [ifRdataR < wbDatMiso],
-            ),
+            If(cycR & arbState.eq(2) & ~walking, then: [ifRdataR < wbDatMiso]),
           ],
           if (fastFetch)
             If(
               fastAck | fastErr,
               then: [ifDoneR < 1, ifValidR < fastAck, ifRdataR < fastData],
             ),
-          // An entry that the walker reads is held for its write back.
-          if (lateLaunch) If(cycR & walking, then: [adPte < pteWithAd]),
-
           // A response can come only while a transaction is on the bus, and a
           // launch only while none is. The two groups are apart so a launch
           // does not wait for the response logic.
@@ -1035,8 +996,8 @@ class RiverMmu extends Module {
                   arbState < 0,
                 ]),
                 // A physical bus error terminates the ORIGINAL access, including
-                // errors reading PTEs or writing A/D bits. Leave the page/guest
-                // fault flags clear: done & !valid & !fault denotes an access fault.
+                // errors reading PTEs. Leave the page/guest fault flags clear: done &
+                // !valid & !fault denotes an access fault.
                 Iff(busActive & (errLive | blockedRead), [
                   cycR < 0,
                   stbR < 0,
@@ -1049,7 +1010,6 @@ class RiverMmu extends Module {
                   if (hasPaging) ...[
                     walking < 0,
                     walkArmed < 0,
-                    adWrite < 0,
                     ...ftlb.flush(),
                     ...dtlb.flush(),
                   ],
@@ -1166,15 +1126,16 @@ class RiverMmu extends Module {
                         Iff(pteLeaf(wbDatMiso), [
                           If(
                             leafPermFault(
-                              wbDatMiso,
-                              isFetchWalk,
-                              reqWe,
-                              atPriv: priv == null && dataPriv == null
-                                  ? null
-                                  : reqPriv,
-                              atSum: sumIn == null ? null : reqSum,
-                              atMxr: mxrIn == null ? null : reqMxr,
-                            ),
+                                  wbDatMiso,
+                                  isFetchWalk,
+                                  reqWe,
+                                  atPriv: priv == null && dataPriv == null
+                                      ? null
+                                      : reqPriv,
+                                  atSum: sumIn == null ? null : reqSum,
+                                  atMxr: mxrIn == null ? null : reqMxr,
+                                ) |
+                                adFault,
                             then: [
                               // Permission violation -> page fault.
                               walking < 0,
@@ -1194,48 +1155,21 @@ class RiverMmu extends Module {
                               // Cache the walked leaf so a same-page re-access skips
                               // the walk (4KB leaves only). Fetch leaf -> ftlb, data
                               // leaf -> dtlb (single-stage only, dtlbUsable gates out
-                              // guest leaves). Cache the A/D-updated leaf so a hit
-                              // reflects the post-Svadu state.
+                              // guest leaves).
                               tlbFill,
                               walking < 0,
-                              If(
-                                adDoWrite,
-                                then: [
-                                  // Svadu: write the updated PTE (A, and D on a write)
-                                  // back to its address (walkAddr still holds the PTE
-                                  // pointer), then resume with the translated access.
-                                  adWrite < 1,
-                                  walkArmed < 1,
-                                  if (lateLaunch)
-                                    launchKind < 2
-                                  else ...[
-                                    weR < 1,
-                                    datMosiR < pteWithAd,
-                                    selR < fullSel,
-                                  ],
-                                ],
-                                orElse: [
-                                  // A/D already set: arm the translated access directly.
-                                  walkArmed < 1,
-                                  ...setWalk(
-                                    leafPa(wbDatMiso, reqAddr, walkLevel),
-                                  ),
-                                  if (lateLaunch)
-                                    launchKind < 1
-                                  else ...[
-                                    weR < reqWe,
-                                    datMosiR < reqWdata,
-                                    // A fetch reads a full word; a dport uses its size.
-                                    selR <
-                                        mux(
-                                          isFetchWalk,
-                                          fullSel,
-                                          sizeSel(reqSize),
-                                        ),
-                                  ],
-                                  if (hasTwoStage) gTranslated < 0,
-                                ],
-                              ),
+                              walkArmed < 1,
+                              ...setWalk(leafPa(wbDatMiso, reqAddr, walkLevel)),
+                              if (lateLaunch)
+                                launchKind < 1
+                              else ...[
+                                weR < reqWe,
+                                datMosiR < reqWdata,
+                                // A fetch reads a full word; a dport uses its size.
+                                selR <
+                                    mux(isFetchWalk, fullSel, sizeSel(reqSize)),
+                              ],
+                              if (hasTwoStage) gTranslated < 0,
                             ],
                           ),
                         ]),
@@ -1276,28 +1210,9 @@ class RiverMmu extends Module {
                     ],
                   ),
 
-                // Svadu A/D PTE writeback completed: resume with the access.
-                if (hasPaging)
-                  Iff(busActive & ackLive & adWrite, [
-                    cycR < 0,
-                    stbR < 0,
-                    adWrite < 0,
-                    walkArmed < 1,
-                    walkAddr < adTransPa,
-                    if (narrow) walkHigh! < adTransHigh!,
-                    if (lateLaunch)
-                      launchKind < 1
-                    else ...[
-                      weR < reqWe,
-                      datMosiR < reqWdata,
-                      selR < mux(isFetchWalk, fullSel, sizeSel(reqSize)),
-                    ],
-                    if (hasTwoStage) gTranslated < 0,
-                  ]),
-
                 // ACK received, complete the (non-walk) transaction.
                 if (hasPaging)
-                  Iff(busActive & ackLive & ~walking & ~adWrite, [
+                  Iff(busActive & ackLive & ~walking, [
                     cycR < 0,
                     stbR < 0,
                     busActive < 0,
@@ -1408,21 +1323,12 @@ class RiverMmu extends Module {
                         stbR < 1,
                         adrR < walkAddr,
                         if (narrow) adrHigh! < walkHigh!,
-                        weR <
-                            mux(launchKind[1], Const(1), launchKind[0] & reqWe),
+                        weR < launchKind & reqWe,
                         datMosiR <
-                            mux(
-                              launchKind[1],
-                              adPte,
-                              mux(
-                                launchKind[0],
-                                reqWdata,
-                                Const(0, width: xlen),
-                              ),
-                            ),
+                            mux(launchKind, reqWdata, Const(0, width: xlen)),
                         selR <
                             mux(
-                              launchKind[0] & ~isFetchWalk,
+                              launchKind & ~isFetchWalk,
                               sizeSel(reqSize),
                               fullSel,
                             ),
@@ -1749,7 +1655,7 @@ class RiverMmu extends Module {
         );
         Sequential(clk, [
           If(
-            cycR & ~walking & ~adWrite,
+            cycR & ~walking,
             then: [
               If(arbState.eq(1), then: [dataPage < adrR.getRange(pageBits)]),
               If(arbState.eq(2), then: [fetchPage < adrR.getRange(pageBits)]),
@@ -1789,7 +1695,7 @@ class RiverMmu extends Module {
           ),
         ),
         arbState.eq(2),
-        walking | adWrite,
+        walking,
         cacheFlush == null ? Const(0) : addInput('cache_flush', cacheFlush),
         externalAck,
         externalErr,
@@ -1801,7 +1707,7 @@ class RiverMmu extends Module {
         retryAddr: fastFetch && lateLaunch ? lowOf(walkAddr) : null,
         exclusive: exclusive == null
             ? null
-            : exclusiveIn & arbState.eq(1) & ~walking & ~adWrite,
+            : exclusiveIn & arbState.eq(1) & ~walking,
         pma: mmuConfig.pma,
         target: cacheTarget,
         invalValid: invalValid == null

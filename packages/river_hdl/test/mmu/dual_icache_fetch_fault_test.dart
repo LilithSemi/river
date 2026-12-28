@@ -120,7 +120,7 @@ void main() {
           '@0\n$prog\n'
           '@10000\n${pte(0x4401)}\n'
           '@11000\n${pte(0x4801)}\n'
-          '@12000\n${pte(0x000F)}\n';
+          '@12000\n${pte(0x00CF)}\n';
 
       final clk = SimpleClockGenerator(20).clk;
       final reset = Logic();

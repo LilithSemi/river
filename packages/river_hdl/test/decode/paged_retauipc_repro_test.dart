@@ -15,7 +15,7 @@ import '../core_harness.dart';
 ///
 /// Page tables (identity superpage over virtual 0..2MB-1):
 ///   L2 @ 0x10000 (root, PPN 0x10):  L2[0] = (0x11<<10)|V     = 0x4401
-///   L1 @ 0x11000:                   L1[0] = (0<<10)|V|R|W|X  = 0x000F  (2MB leaf)
+///   L1 @ 0x11000:                   L1[0] = (0<<10)|V|R|W|X|A|D = 0x00CF  (2MB leaf)
 ///
 /// Program:
 ///   @0x00 csrw satp, a0      enable Sv39 + the superpage
@@ -81,7 +81,7 @@ void main() {
       0x00008067, // jalr x0, 0(ra)     ret -> 0x100c  (@0x1018)
     ],
     0x10000: [0x00004401, 0x0], // L2[0]
-    0x11000: [0x0000000F, 0x0], // L1[0] 2MB leaf, PPN 0
+    0x11000: [0x000000CF, 0x0], // L1[0] 2MB leaf, PPN 0
   });
 
   // Control: same paged superpage, but STRAIGHT-LINE (no call/ret redirect).
@@ -97,7 +97,7 @@ void main() {
       0x0000006f, // jal x0, 0     park @ 0x1008
     ],
     0x10000: [0x00004401, 0x0],
-    0x11000: [0x0000000F, 0x0],
+    0x11000: [0x000000CF, 0x0],
   });
 
   test(

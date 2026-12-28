@@ -33,13 +33,10 @@ import 'package:test/test.dart';
 ///
 /// Page tables (Sv39, satp root PPN 0x10):
 ///   0x10000 -> 0x4401       pointer PTE, next table 0x11000
-///   0x11008 -> 0x1000000F   LEAF, 2MB superpage, PPN 0x40000, V|R|W|X, U=0
+///   0x11008 -> 0x100000CF   LEAF, 2MB superpage, PPN 0x40000, V|R|W|X|A|D, U=0
 ///   0x40001000 -> 0xCAFEF00D   the translation of vaddr 0x201000
 ///
-/// The leaf has A=0, so the walk also writes the PTE back with A set (Svadu)
-/// before it runs the translated access. That writeback is the third bus
-/// access of a clean walk, and it consumes an acknowledge through the same
-/// guard, so the trace keeps it.
+/// The leaf has A and D set, so the walk writes nothing back.
 void main() {
   const rootPtePa = 0x10000;
   const leafPtePa = 0x11008;
@@ -125,7 +122,7 @@ void main() {
       Const(0x4401, width: 64),
       mux(
         a.eq(leafPtePa),
-        Const(0x1000000F, width: 64),
+        Const(0x100000CF, width: 64),
         mux(a.eq(translatedPa), Const(payload, width: 64), Const(0, width: 64)),
       ),
     );
@@ -225,12 +222,12 @@ void main() {
     expect(r.rdata, payload);
     expect(
       r.addresses,
-      [rootPtePa, leafPtePa, leafPtePa, translatedPa],
+      [rootPtePa, leafPtePa, translatedPa],
       reason:
-          'the walk must read the root table, read the leaf, write the leaf '
-          'back with A set, then read the data',
+          'the walk must read the root table, read the leaf, then read the '
+          'data',
     );
-    expect(r.writes, [false, false, true, false]);
+    expect(r.writes, [false, false, false]);
     expect(
       r.privileges.every((p) => p == PrivilegeMode.supervisor.id),
       isTrue,
@@ -250,12 +247,12 @@ void main() {
     expect(r.done, isTrue, reason: 'dportDone never asserted');
     expect(
       r.addresses,
-      [rootPtePa, leafPtePa, leafPtePa, translatedPa],
+      [rootPtePa, leafPtePa, translatedPa],
       reason:
           'the stretched acknowledge was consumed a second time, so the walk '
           'left the page table: ${r.trace}',
     );
-    expect(r.writes, [false, false, true, false]);
+    expect(r.writes, [false, false, false]);
     expect(r.fault, isFalse, reason: 'a valid supervisor page must not fault');
     expect(r.rdata, payload);
   });
@@ -279,7 +276,6 @@ void main() {
     expect(r.rdata, payload);
     expect(r.addresses, [
       rootPtePa,
-      leafPtePa,
       leafPtePa,
       translatedPa,
     ], reason: 'the walk must still read the root table and the leaf');
