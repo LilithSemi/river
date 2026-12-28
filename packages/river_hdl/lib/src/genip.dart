@@ -1335,12 +1335,7 @@ class RiverGenIpConfig {
       ],
     ];
 
-    final hasDmaChannel = mmioDevices.any(
-      (dev) =>
-          (dev.type == 'ethernet' ||
-              ((dev.type == 'spi' || dev.type == 'sdio') && _dmaOf(dev))) &&
-          dev.values['dmashared'] != true,
-    );
+    final hasDmaChannel = riverHasDmaChannel(mmioDevices);
     final multiCore = coreConfigs.length > 1;
 
     final soc = HarborSoC(
@@ -1921,7 +1916,12 @@ class RiverGenIpConfig {
         pipeline: true,
         axi4Pipeline: fabricPipeline,
         channelSlaves: {
-          'primary': {for (final p in soc.peripherals) p.name},
+          // A slave that is not a peripheral, such as the geyser pulse
+          // engine, is a submodule.
+          'primary': {
+            for (final p in soc.peripherals) p.name,
+            for (final m in soc.subModules) m.name,
+          },
           'dma': dmaSlaves,
         },
       );

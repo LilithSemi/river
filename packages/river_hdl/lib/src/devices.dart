@@ -1,3 +1,13 @@
+import 'dart:math' show max;
+
+import 'package:geyser/geyser.dart'
+    show
+        GeyserPulse,
+        GeyserPulseByte,
+        GeyserPulseChannelConfig,
+        GeyserPulsePin,
+        addGeyser,
+        geyserDeviceSize;
 import 'package:river/river.dart';
 import 'package:rohd/rohd.dart';
 import 'package:rohd_bridge/rohd_bridge.dart' show PortDirection;
@@ -7,6 +17,15 @@ import 'ctrl_proto.dart';
 /// The base address of the control protocol device when `rcp-addr` is not
 /// given.
 const riverRcpDefaultAddress = 0x10010000;
+
+/// True when a device of [devices] puts its DMA master on the `dma` fabric
+/// channel.
+bool riverHasDmaChannel(Iterable<HarborDeviceSpec> devices) => devices.any(
+  (d) =>
+      (d.type == 'ethernet' ||
+          ((d.type == 'spi' || d.type == 'sdio') && d.values['dma'] == true)) &&
+      d.values['dmashared'] != true,
+);
 
 /// The JTAG debug module. genip connects it to the first core, so the device
 /// adds no parts of its own.
@@ -331,7 +350,10 @@ class RiverDisplayDevice extends HarborDevice {
             busDataWidth: dataWidth,
           );
         }
-        _driveBoardLeds(soc, ctx.board, display.adv7511Ready);
+        // A geyser drives the board LEDs and takes the ready bit.
+        if (!ctx.devices.any((d) => d.type == 'geyser')) {
+          _driveBoardLeds(soc, ctx.board, display.adv7511Ready);
+        }
       },
     );
   }
@@ -493,6 +515,262 @@ class RiverDramDevice extends HarborDevice {
   }
 }
 
+/// The Geyser LED engine on the board LEDs. With no `leds`, it takes the LED
+/// channels of the board catalog. A `leds` list puts each pin on its own
+/// pixel, which sets the duty from the w byte.
+class RiverGeyserDevice extends HarborDevice {
+  @override
+  String get type => 'geyser';
+  @override
+  int? get defaultSize => geyserDeviceSize;
+  @override
+  int interrupts(HarborDeviceSpec spec) => 1;
+  @override
+  List<HarborDeviceParam> get params => const [
+    HarborDeviceParam.string(
+      'leds',
+      doc:
+          'Board LED pins, separated by /. name[a-b] gives the pins name[a] '
+          'to name[b]. The default is the LED channels of the board.',
+    ),
+  ];
+
+  /// The pins of the `leds` text, in order.
+  static List<String> _ledPins(String text) {
+    final range = RegExp(r'^(\w+)\[(\d+)-(\d+)\]$');
+    return [
+      for (final item in text.split('/'))
+        if (range.firstMatch(item) case final m?)
+          for (var i = int.parse(m.group(2)!); i <= int.parse(m.group(3)!); i++)
+            '${m.group(1)}[$i]'
+        else
+          item,
+    ];
+  }
+
+  /// The items of the `leds` text that are a range from a high to a low index.
+  static List<String> _reversedRanges(String text) => [
+    for (final item in text.split('/'))
+      if (RegExp(r'^\w+\[(\d+)-(\d+)\]$').firstMatch(item) case final m?)
+        if (int.parse(m.group(1)!) > int.parse(m.group(2)!)) item,
+  ];
+
+  static GeyserPulseByte _pulseByte(HarborLedByte b) => switch (b) {
+    HarborLedByte.r => GeyserPulseByte.r,
+    HarborLedByte.g => GeyserPulseByte.g,
+    HarborLedByte.b => GeyserPulseByte.b,
+    HarborLedByte.w => GeyserPulseByte.w,
+  };
+
+  /// The pulse channels of [spec], the catalog pin of each channel pin and
+  /// the pixel count of each channel.
+  static List<(GeyserPulseChannelConfig, List<String>, int)> _channels(
+    HarborDeviceSpec spec,
+    HarborBoard? board,
+  ) {
+    final leds = spec.get<String?>('leds');
+    if (leds != null) {
+      final pins = _ledPins(leds);
+      return [
+        (
+          GeyserPulseChannelConfig.pwm([
+            for (var i = 0; i < pins.length; i++)
+              GeyserPulsePin(i, GeyserPulseByte.w),
+          ]),
+          pins,
+          pins.length,
+        ),
+      ];
+    }
+    return [
+      for (final c in board?.ledChannels ?? const <HarborBoardLedChannel>[])
+        (
+          c.config.kind == HarborLedKind.serial
+              ? GeyserPulseChannelConfig.serial(activeLow: c.config.activeLow)
+              : GeyserPulseChannelConfig.pwm([
+                  for (final p in c.config.pwmPins)
+                    GeyserPulsePin(
+                      p.pixel,
+                      _pulseByte(p.byte),
+                      maxDuty: p.maxDuty,
+                    ),
+                ], activeLow: c.config.activeLow),
+          c.pins,
+          c.pixels,
+        ),
+    ];
+  }
+
+  @override
+  List<HarborDeviceIssue> check(
+    HarborDeviceSpec spec,
+    HarborDeviceContext ctx,
+  ) {
+    final board = ctx.board;
+    final leds = spec.get<String?>('leds');
+    final pins = _channels(spec, board).expand((c) => c.$2).toList();
+    final ledPins = <String>{
+      ...?board?.gpioGroups[HarborBoardGpioGroup.leds]?.pins,
+      for (final c in board?.ledChannels ?? const <HarborBoardLedChannel>[])
+        ...c.pins,
+    };
+    final others = <String>{
+      for (final d in ctx.devices)
+        if (d.type == type && d.name != spec.name)
+          for (final c in _channels(d, board)) ...c.$2,
+    };
+    final sizeIssue = [
+      if (spec.size != null && spec.size != geyserDeviceSize)
+        spec.issue(
+          'the size is 0x${geyserDeviceSize.toRadixString(16)}, got '
+          '0x${spec.size!.toRadixString(16)}',
+        ),
+    ];
+    final addr = spec.address;
+    if (addr == null) return sizeIssue;
+    final end = addr + geyserDeviceSize;
+    // The flash device checks its own write port window.
+    final windows = <(String, int, int)>[
+      for (final d in ctx.devices)
+        if (d.type == 'debug-jtag' && d.values['rcp'] == true)
+          (
+            d.name,
+            d.get<int?>('rcp-addr') ?? riverRcpDefaultAddress,
+            RiverCtrlProto.windowBytes,
+          ),
+    ];
+    return [
+      if (addr % geyserDeviceSize != 0)
+        spec.issue(
+          'must be on an 8 KiB boundary, got 0x${addr.toRadixString(16)}',
+          key: 'address',
+        ),
+      for (final (name, start, size) in windows)
+        if (addr < start + size && start < end)
+          spec.issue(
+            'overlaps the control protocol window of $name at '
+            '0x${start.toRadixString(16)}',
+            key: 'address',
+          ),
+      ...sizeIssue,
+      if (ctx.dmaTargetRanges == null)
+        spec.issue('the geyser DMA needs a main memory'),
+      if (leds != null)
+        for (final r in _reversedRanges(leds))
+          spec.issue('$r is a reversed range', key: 'leds'),
+      for (final c in _channels(spec, board))
+        if (c.$2.length > GeyserPulse.maxPwmPins)
+          spec.issue(
+            'a channel has at most ${GeyserPulse.maxPwmPins} pins, got '
+            '${c.$2.length}',
+            key: 'leds',
+          ),
+      if (board != null &&
+          pins.isEmpty &&
+          (leds == null || _reversedRanges(leds).isEmpty))
+        spec.issue(
+          'the board ${board.name} has no LED channels, give leds=',
+          key: 'leds',
+        ),
+      if (board == null) spec.issue('needs a board for the LED pins'),
+      for (final p in pins)
+        if (board != null && !board.pins.containsKey(p))
+          spec.issue('the board ${board.name} has no pin $p', key: 'leds')
+        else if (board != null && leds != null && !ledPins.contains(p))
+          spec.issue('$p is not an LED pin of ${board.name}', key: 'leds'),
+      for (final p in pins)
+        if (others.contains(p))
+          spec.issue('$p is on another geyser', key: 'leds'),
+      if (pins.toSet().length != pins.length)
+        spec.issue('a pin is in the list two times', key: 'leds'),
+    ];
+  }
+
+  @override
+  HarborDeviceParts build(HarborDeviceSpec spec, HarborDeviceContext ctx) {
+    final channels = _channels(spec, ctx.board);
+    final dmaRanges = ctx.dmaTargetRanges;
+    if (dmaRanges == null) {
+      throw StateError('${spec.name}: the geyser DMA needs a main memory');
+    }
+    final display = ctx.devices.where(_isAdv7511).firstOrNull;
+    return HarborDeviceParts(
+      extra: (soc) {
+        // The DMA only reads, so it goes on the fabric and not through
+        // the snoop stage.
+        final geyser = addGeyser(
+          soc,
+          baseAddress: spec.address!,
+          clockHz: ctx.clockHz(null),
+          channels: [for (final c in channels) c.$1],
+          dmaTargetRanges: dmaRanges,
+          pixels: channels.fold(1, (n, c) => c.$3 > n ? c.$3 : n),
+          fabricKind: ctx.fabric,
+          busAddressWidth: ctx.busAddressWidth ?? 32,
+          busDataWidth: ctx.busDataWidth ?? 32,
+          channel: riverHasDmaChannel(ctx.devices) ? 'dma' : 'primary',
+          name: spec.name,
+        );
+        final outs = <String, Logic>{
+          for (final (k, c) in channels.indexed)
+            for (final (i, pin) in c.$2.indexed)
+              pin: geyser.pulse.output(geyser.ledPorts[k][i]),
+        };
+        final ready = display == null
+            ? null
+            : soc.subModules
+                  .whereType<HarborScanoutDisplay>()
+                  .singleWhere((m) => m.name == display.name)
+                  .adv7511Ready;
+        _driveLedPins(soc, ctx.board!, outs, ready);
+      },
+    );
+  }
+
+  /// Drives the board pins of [outs]. A pin such as `led[3]` is bit 3 of a
+  /// vector port `led` as wide as its highest index plus 1, and a gap is 0.
+  /// A pin with no index is a 1-bit port. Bit 0 of `led` is [ready] when no
+  /// pin of [outs] drives it.
+  static void _driveLedPins(
+    HarborSoC soc,
+    HarborBoard board,
+    Map<String, Logic> outs,
+    Logic? ready,
+  ) {
+    final indexed = RegExp(r'^(\w+)\[(\d+)\]$');
+    final vectors = <String, int>{};
+    for (final pin in board.pins.keys) {
+      final m = indexed.firstMatch(pin);
+      if (m == null) continue;
+      final width = int.parse(m.group(2)!) + 1;
+      vectors.update(m.group(1)!, (n) => max(n, width), ifAbsent: () => width);
+    }
+    final used = <String>{
+      for (final pin in outs.keys) indexed.firstMatch(pin)?.group(1) ?? pin,
+      if (ready != null && vectors.containsKey('led')) 'led',
+    };
+    for (final name in used) {
+      if (soc.tryInput(name) != null || soc.tryOutput(name) != null) {
+        throw StateError('the LED pin $name is already a top port');
+      }
+      final width = vectors[name];
+      if (width == null) {
+        soc.createPort(name, PortDirection.output);
+        soc.output(name) <= outs[name]!;
+        continue;
+      }
+      soc.createPort(name, PortDirection.output, width: width);
+      soc.output(name) <=
+          [
+            for (var i = 0; i < width; i++)
+              outs['$name[$i]'] ??
+                  (name == 'led' && i == 0 ? ready : null) ??
+                  Const(0),
+          ].rconcat();
+    }
+  }
+}
+
 /// The Harbor devices and the River devices. The River display and dram
 /// devices take the place of the Harbor ones.
 HarborDeviceSet riverDeviceSet() {
@@ -506,7 +784,8 @@ HarborDeviceSet riverDeviceSet() {
     ..register(RiverDebugJtagDevice())
     ..register(RiverFlashFirmwareDevice())
     ..register(RiverUsbDfuDevice())
-    ..register(RiverPsramDevice());
+    ..register(RiverPsramDevice())
+    ..register(RiverGeyserDevice());
 }
 
 /// Parses each `[name=]type[:addr][:size][:k=v,...]` text. The [board]

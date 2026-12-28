@@ -104,7 +104,7 @@ lib.extendMkDerivation {
       # Memory regions are devices in the genip device grammar
       # [name=]type:addr:size[:key=val,...], passed first and each via --device.
       memoryFlags = lib.concatMapStringsSep " " (m: "--device ${lib.escapeShellArg m}") memories;
-      deviceFlags = lib.concatMapStringsSep " " (d: "--device ${d}") devices;
+      deviceFlags = lib.concatMapStringsSep " " (d: "--device ${lib.escapeShellArg d}") devices;
       targetFlag = lib.optionalString (target != null) "--target ${target}";
       boardFlag = lib.optionalString (board != null) "--board ${board}";
       pdkRootFlag = lib.optionalString (pdkRoot != null) "--pdk-root ${pdkRoot}";
