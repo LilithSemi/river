@@ -20,5 +20,7 @@ prev.lib.optionalAttrs prev.stdenv.hostPlatform.isRiscV (
       postInstall = builtins.replaceStrings [ "$(pkg-config " ] [ "$($PKG_CONFIG " ] old.postInstall;
     });
     mdevd = crossPkgConfig prev.mdevd;
+    # The valgrind configure runs a test program, which a cross build cannot do.
+    libdrm = prev.libdrm.override { withValgrind = false; };
   }
 )

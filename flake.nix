@@ -268,6 +268,7 @@
                     ./nix/module.nix
                     ./nix/finix-sdcard.nix
                     { _module.args.harbor = inputs.harbor; }
+                    inputs.finix.nixosModules.mdevd
                     (import ./nix/finix-etc.nix inputs.finix)
                     (import ./nix/finix-wrappers.nix inputs.finix)
                     {
