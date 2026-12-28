@@ -4,6 +4,7 @@
   river-hdl,
   sky130-pdk ? null,
   gf180mcu-pdk ? null,
+  asix ? null,
 }:
 let
   creek-v1-base = {
@@ -368,6 +369,8 @@ in
     topCell = creek-v1-base.socName;
     clockPeriodNs = 1.0e9 / creek-v1-base.clockFreq;
     pdk = gf180mcu-pdk;
+    fab = asix.fabs.wafer-space.gf180mcuD;
+    fabSlot = "1x1";
   };
 
   # iCESugar v1.5 (iCE40UP5K-SG48, 12MHz). The up5k holds only ~128KB on-chip,
@@ -452,5 +455,7 @@ in
     topCell = stream-v1-base.socName;
     clockPeriodNs = 1.0e9 / stream-v1-base.clockFreq;
     pdk = gf180mcu-pdk;
+    fab = asix.fabs.wafer-space.gf180mcuD;
+    fabSlot = "1x1";
   };
 }

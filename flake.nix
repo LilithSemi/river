@@ -210,6 +210,7 @@
                 inherit (pkgs) river-hdl;
                 sky130-pdk = pkgs.sky130-pdk or null;
                 gf180mcu-pdk = pkgs.gf180mcu-pdk or null;
+                asix = pkgs.asix or null;
               };
 
               fpgaVendors = [
@@ -361,15 +362,12 @@
                   };
                 };
 
+              mkAsic = import ./pkgs/river-asic { inherit (pkgs) asix; };
+
               mkDevicePackages =
                 name: cfg:
                 let
                   inherit (cfg) ip;
-                  tapeout = pkgs.asix.mkTapeout {
-                    name = "${name}-tapeout";
-                    inherit ip;
-                    inherit (cfg) topCell pdk clockPeriodNs;
-                  };
                 in
                 {
                   "${name}" = ip;
@@ -389,11 +387,13 @@
                   "${name}-puredarwin-sdcard" = mkPuredarwinSdcard name ip;
                 }
                 // lib.optionalAttrs (isAsic ip) {
-                  "${name}-tapeout" = tapeout;
-                  "${name}-verify" = pkgs.asix.mkVerify {
-                    name = "${name}-verify";
-                    inherit tapeout;
-                  };
+                  "${name}-asic" = mkAsic (
+                    {
+                      inherit ip;
+                      inherit (cfg) topCell pdk clockPeriodNs;
+                    }
+                    // lib.optionalAttrs (cfg ? fab) { inherit (cfg) fab fabSlot; }
+                  );
                 };
             in
             {
