@@ -173,7 +173,7 @@ in
     ip = river-hdl.mkSoC (
       delta-v1-base
       // {
-        target = "spartan7:xc7s50:csga324:lut6cost=5";
+        target = "spartan7:xc7s50:csga324:lut6cost=5:nofsm";
         board = "arty-s7-50";
         # Match the routed/booted 25 MHz Delta build; DDR stays at its
         # independently generated 75 MHz controller clock.
@@ -216,7 +216,7 @@ in
     ip = river-hdl.mkSoC (
       delta-v1-base
       // {
-        target = "spartan7:xc7a200t:sbg484:speed=1";
+        target = "spartan7:xc7a200t:sbg484:speed=1:nofsm";
         board = "nexys-video";
         clockFreq = 50000000;
         oscFreq = 100000000;
