@@ -209,6 +209,44 @@ in
     );
   };
 
+  # Digilent Nexys Video with the XC7A200T-1 (SBG484, 100 MHz oscillator). The
+  # 512 MiB DDR3 part has no chip select. The SD controller powers the microSD
+  # slot through sd_reset, so the card is on from reset.
+  delta-v1-nexys-video = {
+    ip = river-hdl.mkSoC (
+      delta-v1-base
+      // {
+        target = "spartan7:xc7a200t:sbg484:speed=1";
+        board = "nexys-video";
+        clockFreq = 50000000;
+        oscFreq = 100000000;
+        memories = [
+          "flash_0=flash:0x20000000:32M"
+          "sram_1=sram:0x08000000:64K"
+          "dram_2=dram:0x80000000:512M:train=hw"
+        ];
+        devices = delta-v1-base.devices ++ [
+          "sdio=sdio:0x10001000:dma=true"
+          "debug-jtag:triggers=4,rcp=true"
+        ];
+        bootProgram = "xipboot";
+        pins = [
+          "clk=R4 LVCMOS33"
+          "reset_n=G4 LVCMOS15"
+          "uart_tx=uart@tx:AA19 LVCMOS33"
+          "uart_rx=uart@rx:V18 LVCMOS33"
+          "sdio_sd_clk=W19 LVCMOS33"
+          "sdio_sd_cmd=W20 LVCMOS33"
+          "sdio_sd_dat0=V19 LVCMOS33"
+          "sdio_sd_dat1=T21 LVCMOS33"
+          "sdio_sd_dat2=T20 LVCMOS33"
+          "sdio_sd_dat3=U18 LVCMOS33"
+          "sdio_sd_cd=T18 LVCMOS33"
+        ];
+      }
+    );
+  };
+
   # Radiona ULX3S with the LFE5U-85F (CABGA381, 25 MHz oscillator). The 32 MiB
   # SDR SDRAM runs on the system clock. Linux is on the SD card, whose slot
   # has no card detect line on this board, so the detect input reads a
