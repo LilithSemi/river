@@ -48,6 +48,7 @@ class RiverPipeline extends Module {
   Logic get isReturn => output('isReturn');
   Logic get returnLevel => output('returnLevel');
   Logic get memGuest => output('memGuest');
+  Logic get memExclusive => output('memExclusive');
   Logic get fence => output('fence');
   Logic get dataFence => output('dataFence');
   Logic get xlateFence => output('xlateFence');
@@ -120,6 +121,12 @@ class RiverPipeline extends Module {
     Logic? interruptCause,
     Logic? chainHold,
     Logic? memDoneReg,
+    // The last exclusive bus access had EXOKAY.
+    Logic? memExOkay,
+    // A write of another master hit the line of the last exclusive read.
+    Logic? reservationLost,
+    // AMOs use an exclusive read and write, and run again on a failed write.
+    bool exclusiveAmo = false,
     // Floating-point register ports, owned by the core module next to the
     // integer file. Null on a core without F/D.
     DataPortInterface? fpRs1Port,
@@ -376,6 +383,10 @@ class RiverPipeline extends Module {
     if (memDoneReg != null) {
       memDoneReg = addInput('memDoneReg', memDoneReg);
     }
+    if (memExOkay != null) memExOkay = addInput('memExOkay', memExOkay);
+    if (reservationLost != null) {
+      reservationLost = addInput('reservationLost', reservationLost);
+    }
     if (mepc != null) mepc = addInput('mepc', mepc, width: mxlen.size);
     if (sepc != null) sepc = addInput('sepc', sepc, width: mxlen.size);
     final prfSeedEnIn = prfSeedEn == null
@@ -448,6 +459,7 @@ class RiverPipeline extends Module {
     // so it aligns with the direct exec mem-port -> dport path, holding the
     // guest-translation routing steady across the multi-cycle MMU walk.
     addOutput('memGuest');
+    addOutput('memExclusive');
     addOutput('fence');
     addOutput('dataFence');
     addOutput('xlateFence');
@@ -1033,6 +1045,9 @@ class RiverPipeline extends Module {
               interruptTake: interruptTake,
               interruptCause: interruptCause,
               memDoneReg: memDoneReg,
+              memExOkay: memExOkay,
+              reservationLost: reservationLost,
+              exclusiveAmo: exclusiveAmo,
               virtIn: virt,
               mstateen0Se0: mstateen0Se0,
               hstateen0Se0: hstateen0Se0,
@@ -1101,6 +1116,9 @@ class RiverPipeline extends Module {
               interruptTake: interruptTake,
               interruptCause: interruptCause,
               memDoneReg: memDoneReg,
+              memExOkay: memExOkay,
+              reservationLost: reservationLost,
+              exclusiveAmo: exclusiveAmo,
               virtIn: virt,
               mstateen0Se0: mstateen0Se0,
               hstateen0Se0: hstateen0Se0,
@@ -1359,6 +1377,7 @@ class RiverPipeline extends Module {
       // Combinational passthrough (NOT registered) so it tracks the direct
       // exec mem-port -> dport timing throughout the MMU walk.
       output('memGuest') <= exec.memGuest;
+      output('memExclusive') <= exec.memExclusive;
       output('misalignedLoad') <= exec.misalignedLoad;
       output('loadSize') <= exec.loadSize;
     } else {
@@ -3155,6 +3174,7 @@ class RiverPipeline extends Module {
 
       // OoO does not support HLV/HSV guest accesses yet.
       output('memGuest') <= Const(0);
+      output('memExclusive') <= Const(0);
     } // end useOoO else
   }
 }

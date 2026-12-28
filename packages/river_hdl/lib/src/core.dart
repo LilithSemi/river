@@ -81,8 +81,14 @@ class RiverCore extends BridgeModule {
     Logic? invalValid,
     Logic? invalAddr,
     Logic? invalHold,
+    // Another hart shares memory with this core. On an AXI4 fabric LR and SC
+    // are then exclusive accesses, and each AMO is an exclusive read and
+    // write that runs again until the write gets EXOKAY. Else they are plain.
+    bool sharedMemory = false,
     super.name = 'river_core',
-  }) : super('RiverCore') {
+  }) : // The cores of one SoC differ in the hart ID, so each needs its own
+       // definition name.
+       super('RiverCore', reserveDefinitionName: false) {
     // Lockstep scalar debug entry drains the current instruction rather than
     // cancelling externally visible memory operations. H/OoO and speculative
     // execution retain their existing debug path.
@@ -411,6 +417,18 @@ class RiverCore extends BridgeModule {
         wbConfig.dataWidth == config.mxlen.size &&
         wbConfig.addressWidth <= config.mxlen.size &&
         wbConfig.effectiveSelWidth == config.mxlen.size ~/ 8;
+    // LR, SC and AMO go on the bus as exclusive accesses only when another
+    // hart shares memory, and only behind the AXI4 waist, which gives EXOKAY.
+    final exclusiveBus =
+        sharedMemory && physicalCaches && fabricKind == HarborFabricKind.axi4;
+    if (sharedMemory && !exclusiveBus) {
+      throw ArgumentError(
+        'sharedMemory needs exclusive bus accesses for atomics across harts: '
+        'fabricKind must be axi4 (got ${fabricKind.name}) and the core must '
+        'have physical caches (got $physicalCaches, executionMode '
+        '${config.executionMode.name}). Else the atomics are not atomic.',
+      );
+    }
     // The tags need the 16 identifier bits of an RV64 satp. The caches in
     // front of the MMU have virtual tags and no identifier, so a satp write
     // must empty them.
@@ -638,6 +656,8 @@ class RiverCore extends BridgeModule {
     // it must empty the data cache too: firmware uses it to read new flash
     // contents through the XIP window.
     final physFlush = Logic(name: 'physFlush');
+    // High while the data access of the pipeline is exclusive (LR, SC or AMO).
+    final memExclusive = exclusiveBus ? Logic(name: 'memExclusive') : null;
     // Driven from pipeline.fence below (forward ref); flushes the MMU fetch TLB.
     final mmuTlbFlush = Logic(name: 'mmuTlbFlush');
 
@@ -783,6 +803,7 @@ class RiverCore extends BridgeModule {
       earlyDataDone: physicalCaches && config.postedStores,
       cacheTarget: target,
       cacheFlush: physicalCaches ? physFlush : null,
+      exclusive: memExclusive,
       invalValid: hasDataSnoop ? addInput('inval_valid', invalValid!) : null,
       invalAddr: hasDataSnoop
           ? addInput('inval_addr', invalAddr!, width: wbConfig.addressWidth)
@@ -898,6 +919,10 @@ class RiverCore extends BridgeModule {
 
     final Logic busErr;
     final Logic busDataIn;
+    // The last exclusive access on the bus had EXOKAY.
+    Logic busExOkay = Const(0);
+    // The line of the last exclusive read had a snoop invalidate after it.
+    Logic reservationLost = Const(0);
     if (!physicalCaches) {
       final port = BusMasterPort.create(
         module: this,
@@ -974,6 +999,7 @@ class RiverCore extends BridgeModule {
       final reading = Logic(name: 'busReading');
       final stb = mmu.wbStb;
       final write = stb & mmu.wbWe;
+      final lock = mmu.wbLock;
       waist.reqValid <= stb & ~sent & ~reading;
       waist.reqId <= Const(0, width: waist.config.idWidth);
       waist.reqWrite <= mmu.wbWe;
@@ -989,7 +1015,7 @@ class RiverCore extends BridgeModule {
             HarborMemoryBurst.incr.value,
             width: HarborMemoryWaistConfig.burstWidth,
           );
-      waist.reqExclusive <= Const(0);
+      waist.reqExclusive <= lock;
       waist.wdataValid <= write & ~dataSent & ~reading;
       waist.wdataData <= mmu.wbDatMosi;
       waist.wdataStrb <= mmu.wbSel;
@@ -1018,6 +1044,54 @@ class RiverCore extends BridgeModule {
           ],
         ),
       ]);
+      final exOkay = Logic(name: 'busExOkay');
+      Sequential(clk, [
+        If(
+          resetBranch(),
+          then: [exOkay < 0],
+          orElse: [
+            If(
+              lock & (writeEnd | liveBeat),
+              then: [
+                exOkay <
+                    mux(mmu.wbWe, waist.wrespExOkay, waist.rdataExOkay) &
+                        ~busErr,
+              ],
+            ),
+          ],
+        ),
+      ]);
+      busExOkay = exOkay;
+      if (hasDataSnoop && exclusiveBus) {
+        // A snoop invalidate is a write of another master to the line.
+        final lineBits = (config.l1cache!.d!.lineSize - 1).bitLength;
+        Logic lineOf(Logic a) => a.getRange(lineBits);
+        final reservedLine = Logic(
+          name: 'reservedLine',
+          width: wbConfig.addressWidth - lineBits,
+        );
+        final lost = Logic(name: 'reservationLost');
+        Sequential(clk, [
+          If(
+            resetBranch(),
+            then: [lost < 0, reservedLine < 0],
+            orElse: [
+              If(
+                reqFire & lock & ~mmu.wbWe,
+                then: [lost < 0, reservedLine < lineOf(mmu.wbAdr)],
+                orElse: [
+                  If(
+                    input('inval_valid') &
+                        lineOf(input('inval_addr')).eq(reservedLine),
+                    then: [lost < 1],
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ]);
+        reservationLost = lost;
+      }
     }
     wbAckExt <= busAck;
     wbErrExt <= (handleAccessFaults ? busErr : Const(0));
@@ -2149,6 +2223,9 @@ class RiverCore extends BridgeModule {
       interruptCause: interruptCause,
       chainHold: chainHold,
       memDoneReg: useDCache ? null : mmu.output('dport_done_reg'),
+      memExOkay: exclusiveBus ? busExOkay : null,
+      reservationLost: exclusiveBus ? reservationLost : null,
+      exclusiveAmo: exclusiveBus,
       fpRs1Port: fpRs1Port,
       fpRs2Port: fpRs2Port,
       fpRdPort: fpRdPort,
@@ -2229,6 +2306,7 @@ class RiverCore extends BridgeModule {
     addSubModule(flushControl);
     icFlush <= flushControl.instructionFlush;
     physFlush <= icFlush & ~pipeline.xlateFence;
+    if (memExclusive != null) memExclusive <= pipeline.memExclusive;
     // A trap or a return changes the privilege a buffered word was fetched
     // under, and a CSR write can change translation or protection. The flop
     // keeps the execute cone out of the fetch hit path. The next fetch starts

@@ -98,6 +98,9 @@ class RiverPhysicalL1 extends Module {
     Logic? fetchValid,
     Logic? fetchAddr,
     Logic? retryAddr,
+    // High for an exclusive data access. It goes around the data cache, and
+    // the bus output `lock` is high for it.
+    Logic? exclusive,
   }) {
     // The address can be narrower than a data word. The caches have ports
     // of the data width, so an address is extended for them.
@@ -200,9 +203,14 @@ class RiverPhysicalL1 extends Module {
         ~walk &
         fetch;
     final cacheableD = cacheableLine(config.d!.lineSize, executable: false);
-    final selectD = walkCache
-        ? cacheableD & mux(walk, ~write, ~fetch)
-        : cacheableD & ~walk & ~fetch;
+    final excl = exclusive == null
+        ? Const(0)
+        : addInput('exclusive', exclusive);
+    final selectD =
+        (walkCache
+            ? cacheableD & mux(walk, ~write, ~fetch)
+            : cacheableD & ~walk & ~fetch) &
+        ~excl;
     final bypass = ~selectI & ~selectD;
     Logic? fastValid;
     Logic? fastAddr;
@@ -238,6 +246,7 @@ class RiverPhysicalL1 extends Module {
     final busLen = Logic(name: 'memoryLen', width: harborL1MemLenWidth);
     // The request is a bypassed access to a device region.
     final busDevice = Logic(name: 'memoryDevice');
+    final busLock = Logic(name: 'memoryLock');
     final beat = Logic(name: 'memoryBeat', width: harborL1MemLenWidth);
     final last = Logic(name: 'memoryLast');
     // An earlier beat of this burst had an error, so the bus cycle is over.
@@ -288,10 +297,34 @@ class RiverPhysicalL1 extends Module {
     dcache.input('req_write').srcConnection! <= write;
     dcache.input('req_data').srcConnection! <= data;
     dcache.input('req_size').srcConnection! <= size;
+    // An exclusive store does not go through the data cache, so its line must
+    // leave the cache. With no snoop port the bypass store flushes the cache.
+    // With the snoop port the stage sends the line as an invalidate in a
+    // cycle with no snoop, and the store waits until the line is clear.
+    Logic exclWait = Const(0);
     if (invalValid != null) {
-      dcache.invalValid.srcConnection! <= addInput('inval_valid', invalValid);
-      dcache.invalAddr.srcConnection! <=
-          addInput('inval_addr', invalAddr!, width: aw);
+      final snoopValid = addInput('inval_valid', invalValid);
+      final snoopAddr = addInput('inval_addr', invalAddr!, width: aw);
+      final exclStore = (valid & excl & write).named('exclStore');
+      final exclSent = Logic(name: 'exclInvalSent');
+      final exclAge = Logic(name: 'exclInvalAge', width: 2);
+      final exclInval = (exclStore & ~exclSent & ~snoopValid).named(
+        'exclInval',
+      );
+      Sequential(clk, [
+        If(
+          reset | ~exclStore,
+          then: [exclSent < 0, exclAge < 0],
+          orElse: [
+            If(exclInval, then: [exclSent < 1]),
+            If(exclSent & ~exclAge.eq(2), then: [exclAge < exclAge + 1]),
+          ],
+        ),
+      ]);
+      // The clear of the line comes two cycles after the invalidate.
+      exclWait = (exclStore & ~(exclSent & exclAge.eq(2))).named('exclWait');
+      dcache.invalValid.srcConnection! <= snoopValid | exclInval;
+      dcache.invalAddr.srcConnection! <= mux(snoopValid, snoopAddr, addr);
       dcache.invalHold.srcConnection! <= addInput('inval_hold', invalHold!);
       addOutput('inval_busy') <= dcache.invalBusy;
       addOutput('fill_line', width: aw) <= low(dcache.fillLine);
@@ -379,7 +412,7 @@ class RiverPhysicalL1 extends Module {
         ],
       ),
     ]);
-    final bypassEn = valid & bypass;
+    final bypassEn = valid & bypass & ~exclWait;
     final request = iEn | dEn | bypassEn;
     final requestAddr = mux<Logic>(iEn, iAddr, mux<Logic>(dEn, dAddr, addr));
     final requestWrite = mux<Logic>(iEn, Const(0), mux<Logic>(dEn, dWe, write));
@@ -410,6 +443,7 @@ class RiverPhysicalL1 extends Module {
           busSize < 0,
           busDevice < 0,
           busLen < 0,
+          busLock < 0,
           beat < 0,
           last < 0,
           aborted < 0,
@@ -452,6 +486,7 @@ class RiverPhysicalL1 extends Module {
                   busData < requestData,
                   busSize < requestSize,
                   busDevice < ~iEn & ~dEn & riverDeviceAddress(addr, pma),
+                  busLock < ~iEn & ~dEn & excl,
                   owner <
                       mux<Logic>(
                         iEn,
@@ -550,6 +585,7 @@ class RiverPhysicalL1 extends Module {
         );
 
     addOutput('we') <= busWrite;
+    addOutput('lock') <= busLock;
     addOutput('addr', width: aw) <=
         [busAddr.getRange(laneBits, aw), Const(0, width: laneBits)].swizzle();
     addOutput('data', width: xlen) <=

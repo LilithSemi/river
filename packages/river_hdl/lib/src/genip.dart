@@ -2081,6 +2081,27 @@ class RiverGenIpConfig {
   }
 
   Future<HarborSoC> buildSoC() async {
+    if (cores.length < 2) return _buildSoC();
+    // With more than one core the memories need an exclusive monitor and the
+    // ID width of the finished fabric, but they are built before the last
+    // masters. A first build that stops before the fabric gives both.
+    final probe = await _buildSoC(probe: true);
+    final shape = probe.memoryBusShape();
+    // Without a reservation slot for each core, an SC is a plain write and
+    // is not atomic across the harts.
+    if ((shape.exclusive?.runs.length ?? 0) < cores.length) {
+      throw StateError(
+        'each of the ${cores.length} cores needs an exclusive reservation '
+        'slot, but the memory monitor is ${shape.exclusive}',
+      );
+    }
+    return _buildSoC(memoryShape: shape);
+  }
+
+  Future<HarborSoC> _buildSoC({
+    ({int idWidth, HarborAxi4Exclusive? exclusive})? memoryShape,
+    bool probe = false,
+  }) async {
     _validateClocks();
     _validateDdrClockAgreement();
     _validateResetDevices();
@@ -2160,12 +2181,25 @@ class RiverGenIpConfig {
     // Every board-backed `dram` device provides its own DDR clock tree. The
     // core uses `sys`; `fabric` can use a separate generated clock.
 
+    final hasDmaChannel = mmioDevices.any(
+      (dev) =>
+          (dev.type == 'ethernet' ||
+              ((dev.type == 'spi' || dev.type == 'sdio') &&
+                  (dev.params?.dma ?? false))) &&
+          !(dev.params?.dmaShared ?? false),
+    );
+    final multiCore = coreConfigs.length > 1;
+
     final soc = HarborSoC(
       name: name,
       model: displayName,
       manufacturer: 'Lilith Semiconductor',
       compatible: 'lilith,${name.replaceAll('_', '-')}',
       fabricKind: fabricKind,
+      // Exclusive access needs one fabric, also with a DMA channel.
+      fabricTopology: multiCore && hasDmaChannel
+          ? HarborFabricTopology.crossbar
+          : null,
       fabricClockDomain: 'bus',
       localResetDomains: const {'bus'},
       acpiOemId: 'LILSMI',
@@ -2338,11 +2372,19 @@ class RiverGenIpConfig {
         dev.type == 'ethernet' ||
         (dev.type == 'spi' && (dev.params?.dma ?? false));
     final hasDmaMaster = mmioDevices.any(isDmaMaster);
-    final invalValidNet = hasDmaMaster ? Logic(name: 'dma_inval_valid') : null;
-    final invalAddrNet = hasDmaMaster
-        ? Logic(name: 'dma_inval_addr', width: busConfig.addressWidth)
-        : null;
-    final invalHoldNet = hasDmaMaster ? Logic(name: 'dma_inval_hold') : null;
+    // With more than one core, the writes of each core also go through the
+    // snoop to the data caches of the other cores.
+    ({Logic valid, Logic addr, Logic hold}) invalNetsOf(String prefix) => (
+      valid: Logic(name: '${prefix}_inval_valid'),
+      addr: Logic(name: '${prefix}_inval_addr', width: busConfig.addressWidth),
+      hold: Logic(name: '${prefix}_inval_hold'),
+    );
+    final invalNets = [
+      for (var i = 0; i < coreConfigs.length; i++)
+        multiCore
+            ? invalNetsOf('core$i')
+            : (hasDmaMaster ? invalNetsOf('dma') : null),
+    ];
     final snoopCores = <RiverCore>[];
     // The snoop nets and the debug halt and resume lines have no crossing
     // between the bus clock and the core clock yet.
@@ -2351,6 +2393,13 @@ class RiverGenIpConfig {
         'The core and the bus have different clocks, but the DMA snoop and '
         'the debug module do not cross clocks yet. Give the core and the bus '
         'one source, or remove the DMA devices and debug-jtag.',
+      );
+    }
+    if (clocks.containsKey('fabric') && multiCore) {
+      throw ArgumentError(
+        'The core and the bus have different clocks, but the snoop between '
+        'the cores does not cross clocks. Give the core and the bus one '
+        'source.',
       );
     }
 
@@ -2379,13 +2428,15 @@ class RiverGenIpConfig {
           coreSeiNets[coreConfig.hartId] = seiNet;
         }
       }
+      // The debug module connects to hart 0 only.
+      final coreDebug = enableDebug && hartIndex == 0;
       final core = RiverCore(
         coreConfig,
         busConfig: busConfig,
         target: target,
-        withDebug: enableDebug,
-        debugTriggers: enableDebug ? debugTriggers : 0,
-        userProbe: enableDebug && userModeProbe,
+        withDebug: coreDebug,
+        debugTriggers: coreDebug ? debugTriggers : 0,
+        userProbe: coreDebug && userModeProbe,
         srcIrqs: extNet == null ? const {} : {'extPending': extNet},
         supervisorExternalPending: seiNet,
         timerPending: timerNet,
@@ -2393,12 +2444,26 @@ class RiverGenIpConfig {
         timeIn: timeNet,
         fabricKind: fabricKind,
         crossFabricClock: clocks.containsKey('fabric'),
-        invalValid: invalValidNet,
-        invalAddr: invalAddrNet,
-        invalHold: invalHoldNet,
+        invalValid: invalNets[hartIndex]?.valid,
+        invalAddr: invalNets[hartIndex]?.addr,
+        invalHold: invalNets[hartIndex]?.hold,
+        sharedMemory: multiCore,
       );
       if (core.hasDataSnoop) snoopCores.add(core);
-      soc.addMaster(core, busInterfaceName: 'dataBus', clockDomainName: 'core');
+      if (multiCore) {
+        // The snoop stage is the fabric master of the core, and it is built
+        // after the peripherals.
+        soc.addSubModule(core);
+        core.input('clk').srcConnection! <= soc.clockDomain('core')!.clk;
+        core.input('reset').srcConnection! <=
+            soc.resetCopies('core', 'core${hartIndex}_reset_branch').single;
+      } else {
+        soc.addMaster(
+          core,
+          busInterfaceName: 'dataBus',
+          clockDomainName: 'core',
+        );
+      }
       debugCore ??= core;
       hartIndex++;
     }
@@ -2484,6 +2549,8 @@ class RiverGenIpConfig {
             target: target,
             ckPeriodPs: 1250,
             simExternalMem: true,
+            idWidth: memoryShape?.idWidth ?? 1,
+            exclusive: memoryShape?.exclusive,
             name: '${mem.type}_$i',
           );
           soc.addPeripheral(ddr);
@@ -2547,6 +2614,8 @@ class RiverGenIpConfig {
             busAddressWidth: busConfig.addressWidth,
             busDataWidth: busConfig.dataWidth,
             target: target,
+            idWidth: memoryShape?.idWidth ?? 1,
+            exclusive: memoryShape?.exclusive,
             name: '${mem.type}_$i',
           );
           soc.addPeripheral(ddr);
@@ -2667,6 +2736,8 @@ class RiverGenIpConfig {
           outstanding: fabricKind == HarborFabricKind.wishbone
               ? null
               : mem.ddrParams?.outstanding,
+          idWidth: memoryShape?.idWidth ?? 1,
+          exclusive: memoryShape?.exclusive,
           name: '${mem.type}_$i',
         );
         soc.addPeripheral(ddr);
@@ -2859,6 +2930,8 @@ class RiverGenIpConfig {
                   sdramClockHz: sdramHz ?? clockFrequency,
                 ),
           target: target,
+          idWidth: memoryShape?.idWidth ?? 1,
+          exclusive: memoryShape?.exclusive,
           name: '${mem.type}_$i',
         );
         soc.addPeripheral(sdram);
@@ -2893,6 +2966,8 @@ class RiverGenIpConfig {
             dataWidth: busConfig.dataWidth,
             busAddressWidth: busConfig.addressWidth,
             target: target,
+            idWidth: memoryShape?.idWidth ?? 1,
+            exclusive: memoryShape?.exclusive,
             name: '${mem.type}_$i',
           ),
         );
@@ -3036,33 +3111,83 @@ class RiverGenIpConfig {
     // throughput-bound, so the two extra latency cycles do not matter.
     //
     // With a core that has a snoop port, each DMA master goes through a snoop
-    // stage first, and the stage is the master on the fabric.
-    if (snoopCores.length > 1) {
-      throw ArgumentError(
-        'A DMA master needs a snoop for the data cache of each core, and '
-        'the snoop serves one core only.',
-      );
-    }
-    final snoopCore = snoopCores.firstOrNull;
+    // stage first, and the stage is the master on the fabric. With more than
+    // one core, the bus of each core also goes through the stage, to the data
+    // caches of the other cores.
     final dmaDevices = mmioDevices.where(isDmaMaster).toList();
-    RiverDmaSnoopStage? snoopStage;
-    if (snoopCore != null) {
-      snoopStage = RiverDmaSnoopStage(
+    final dmaPorts = {
+      for (final dev in dmaDevices)
+        dev.name: peripheralsByName[dev.name]!.interface('dma').interface,
+    };
+    final snoopWindow = [
+      for (final m in memories)
+        if (m.type == 'dram' || m.type == 'sdram')
+          BusAddressRange(m.address, m.size),
+    ].nonEmptyOrNull;
+    RiverSnoopStage? snoopStage;
+    if (multiCore) {
+      if (snoopCores.length != coreConfigs.length) {
+        throw StateError('each core of a multi-core SoC needs a snoop port');
+      }
+      final lineSizes = {
+        for (final c in snoopCores) c.config.l1cache!.d!.lineSize,
+      };
+      if (lineSizes.length > 1) {
+        throw ArgumentError(
+          'The data caches of the cores have the line sizes $lineSizes, but '
+          'the snoop takes one line size.',
+        );
+      }
+      final everyCore = {for (var t = 0; t < snoopCores.length; t++) t};
+      snoopStage = RiverSnoopStage(
         ports: {
-          for (final dev in dmaDevices)
-            dev.name: peripheralsByName[dev.name]!.interface('dma').interface,
+          for (final (i, core) in snoopCores.indexed)
+            'core$i': core.interface('dataBus').interface,
+          ...dmaPorts,
         },
+        targets: {
+          for (var i = 0; i < snoopCores.length; i++)
+            'core$i': everyCore.difference({i}),
+          for (final dev in dmaDevices) dev.name: everyCore,
+        },
+        targetCount: snoopCores.length,
+        lineSize: lineSizes.single,
+        addressWidth: busConfig.addressWidth,
+        writeWindow: snoopWindow,
+      );
+      for (final (i, core) in snoopCores.indexed) {
+        // Each core uses ID 0 for its exclusive accesses.
+        soc.addMaster(
+          snoopStage,
+          busInterfaceName: 'core${i}_down',
+          clockDomainName: 'core',
+          exclusiveIds: 1,
+        );
+        connectInterfaces(
+          core.interface('dataBus'),
+          snoopStage.interface('core${i}_up'),
+        );
+        final nets = invalNets[i]!;
+        nets.valid <= snoopStage.output('inval_valid_$i');
+        nets.addr <= snoopStage.output('inval_addr_$i');
+        nets.hold <= snoopStage.output('inval_hold_$i');
+        snoopStage.input('inval_busy_$i').srcConnection! <=
+            core.output('inval_busy');
+        snoopStage.input('fill_line_$i').srcConnection! <=
+            core.output('fill_line');
+      }
+    } else if (snoopCores.isNotEmpty) {
+      final snoopCore = snoopCores.single;
+      snoopStage = RiverDmaSnoopStage(
+        ports: dmaPorts,
         lineSize: snoopCore.config.l1cache!.d!.lineSize,
         addressWidth: busConfig.addressWidth,
-        writeWindow: [
-          for (final m in memories)
-            if (m.type == 'dram' || m.type == 'sdram')
-              BusAddressRange(m.address, m.size),
-        ].nonEmptyOrNull,
+        writeWindow: snoopWindow,
       );
-      invalValidNet! <= snoopStage.output('inval_valid');
-      invalAddrNet! <= snoopStage.output('inval_addr');
-      invalHoldNet! <= snoopStage.output('inval_hold');
+      final nets = invalNets.single!;
+      nets.valid <= snoopStage.output('inval_valid');
+      nets.addr <= snoopStage.output('inval_addr');
+      nets.hold <= snoopStage.output('inval_hold');
       snoopStage.input('inval_busy').srcConnection! <=
           snoopCore.output('inval_busy');
       snoopStage.input('fill_line').srcConnection! <=
@@ -3254,13 +3379,6 @@ class RiverGenIpConfig {
         }
       }
 
-      final hasDmaChannel = mmioDevices.any(
-        (dev) =>
-            (dev.type == 'ethernet' ||
-                ((dev.type == 'spi' || dev.type == 'sdio') &&
-                    (dev.params?.dma ?? false))) &&
-            !(dev.params?.dmaShared ?? false),
-      );
       if (!hasDmaChannel) {
         soc.buildFabric(pipeline: true, axi4Pipeline: fabricPipeline);
         return;
@@ -3307,6 +3425,7 @@ class RiverGenIpConfig {
     if (rcpResetRequest != null) {
       _integrateRcp(soc, busConfig, target, rcpResetRequest);
     }
+    if (probe) return soc;
     finishFabric();
 
     return soc;

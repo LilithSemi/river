@@ -383,6 +383,11 @@ abstract class ExecutionUnit extends Module {
   final MicrocodeRom microcode;
   final RiscVMxlen mxlen;
   final int vlen;
+
+  // LR, SC and AMO are exclusive accesses, and an AMO runs again when its
+  // write gets no EXOKAY. For a core that shares memory with another hart
+  // on a fabric with an exclusive monitor.
+  final bool exclusiveAmo;
   final bool hasSupervisor;
   final bool hasUser;
   final bool enableMisalignedLoads;
@@ -558,6 +563,10 @@ abstract class ExecutionUnit extends Module {
   // A registered read done with a valid answer, for the load chain. Null
   // when the read done has no early part.
   Logic? _memDoneReg;
+  // The last exclusive bus access had EXOKAY. Null with no exclusive bus.
+  Logic? _memExOkay;
+  // A write of another master hit the reserved line. Null with no snoop.
+  Logic? _reservationLost;
   late final Logic _execRun;
 
   // The address each read port had in the cycle before. Null with no early
@@ -653,6 +662,9 @@ abstract class ExecutionUnit extends Module {
   // See test/a/lrsc_reservation_store_test.dart.
   late final Logic reservationValid;
   late final Logic reservationAddr;
+  // The LR read of the reservation had EXOKAY, so the SC is an exclusive
+  // write. Else the bus has no exclusive support and the SC is a plain write.
+  late final Logic reservationExclusive;
   // AMO scratch: holds the loaded ("old") value across the dynamic-microcode
   // read -> modify -> write phases of a single RiscVAtomicMemory micro-op, so
   // the destination register gets the pre-modification value on completion.
@@ -867,6 +879,7 @@ abstract class ExecutionUnit extends Module {
   Logic get isReturn => output('isReturn');
   Logic get returnLevel => output('returnLevel');
   Logic get memGuest => output('memGuest');
+  Logic get memExclusive => output('memExclusive');
   Logic get fence => output('fence');
   Logic get dataFence => output('dataFence');
   Logic get xlateFence => output('xlateFence');
@@ -901,6 +914,7 @@ abstract class ExecutionUnit extends Module {
     required this.microcode,
     required this.mxlen,
     this.vlen = 128,
+    this.exclusiveAmo = false,
     Logic? mideleg,
     Logic? medeleg,
     Logic? mtvec,
@@ -908,6 +922,8 @@ abstract class ExecutionUnit extends Module {
     Logic? interruptTake,
     Logic? interruptCause,
     Logic? memDoneReg,
+    Logic? memExOkay,
+    Logic? reservationLost,
     Logic? virtIn,
     Logic? mstateen0Se0,
     Logic? hstateen0Se0,
@@ -1185,6 +1201,10 @@ abstract class ExecutionUnit extends Module {
     if (memDoneReg != null) {
       _memDoneReg = addInput('memDoneReg', memDoneReg);
     }
+    if (memExOkay != null) _memExOkay = addInput('memExOkay', memExOkay);
+    if (reservationLost != null) {
+      _reservationLost = addInput('reservationLost', reservationLost);
+    }
     if (interruptTake != null) {
       this.interruptTake = addInput('interruptTake', interruptTake);
       this.interruptCause = addInput(
@@ -1411,6 +1431,9 @@ abstract class ExecutionUnit extends Module {
     // HS-mode (virt=0). Held while memRead/memWrite.en is held (same registered
     // timing), so the multi-cycle walk sees it throughout.
     addOutput('memGuest');
+    // High while an LR read or an SC write is an exclusive bus access. Held
+    // with memRead.en or memWrite.en.
+    addOutput('memExclusive');
     addOutput('fence');
     addOutput('dataFence');
     addOutput('xlateFence');
@@ -1749,6 +1772,7 @@ abstract class ExecutionUnit extends Module {
 
     reservationValid = Logic(name: 'reservationValid');
     reservationAddr = Logic(name: 'reservationAddr', width: mxlen.size);
+    reservationExclusive = Logic(name: 'reservationExclusive');
     amoOld = Logic(name: 'amoOld', width: mxlen.size);
 
     // Floating-point register file (F/D). Instantiated only when some handled
@@ -2137,6 +2161,8 @@ abstract class ExecutionUnit extends Module {
           output('returnLevel') < 0,
           output('memGuest') < 0,
           reservationValid < 0,
+          reservationExclusive < 0,
+          output('memExclusive') < 0,
           amoOld < 0,
           if (_fpArithStart != null) _fpArithStart! < 0,
           if (_fpIntCvtStart != null) _fpIntCvtStart! < 0,
@@ -2338,6 +2364,9 @@ abstract class ExecutionUnit extends Module {
               memWrite.en < 0,
               memWrite.addr < 0,
               memWrite.data < 0,
+              // A drop of enable stops an LR or SC access, so the next access
+              // must not be exclusive.
+              output('memExclusive') < 0,
               if (romPort != null) ...[romPort.en < 0, romPort.addr < 0],
               if (this.csrRead != null) ...[
                 this.csrRead!.en < 0,
@@ -2687,6 +2716,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     required super.microcode,
     required super.mxlen,
     super.vlen = 128,
+    super.exclusiveAmo,
     super.mideleg,
     super.medeleg,
     super.mtvec,
@@ -2694,6 +2724,8 @@ class DynamicExecutionUnit extends ExecutionUnit {
     super.interruptTake,
     super.interruptCause,
     super.memDoneReg,
+    super.memExOkay,
+    super.reservationLost,
     super.virtIn,
     super.mstateen0Se0,
     super.hstateen0Se0,
@@ -3293,10 +3325,12 @@ class DynamicExecutionUnit extends ExecutionUnit {
     );
     // AMO writes the old memory value, SC writes zero (LR uses the loaded value,
     // handled at its own site since the width/extension differs).
+    // An SC whose exclusive write did not get EXOKAY failed, so rd is 1.
+    final scFailed = output('memExclusive') & ~(_memExOkay ?? Const(0));
     final scAmoVal = mux<Logic>(
       funct.eq(Const(AtomicMemoryMicroOp.funct, width: funct.width)),
       amoOld,
-      Const(0, width: mxlen.size),
+      scFailed.zeroExtend(mxlen.size),
     );
 
     // With a copy of x2 outside the register file, a read of x2 takes the
@@ -3310,6 +3344,21 @@ class DynamicExecutionUnit extends ExecutionUnit {
           then: [nextSp < value],
         ),
     ];
+
+    // AMO write done: commit rd = old value, or advance when rd == x0.
+    Conditional amoCommit() => If(
+      readField(commitDest, register: false).slice(4, 0).gt(0),
+      then: [
+        ...mirrorSp(
+          readField(commitDest, register: false).slice(4, 0),
+          scAmoVal,
+        ),
+        rdWrite.addr < readField(commitDest, register: false).slice(4, 0),
+        rdWrite.data < scAmoVal,
+        rdWrite.en < 1,
+      ],
+      orElse: [_stepNext(mopStep), microcodeRead.en < 0],
+    );
 
     // Floating-point compute result, selected at RUN TIME from the ROM's
     // function and precision fields. The arithmetic units are already wired to
@@ -4513,6 +4562,8 @@ class DynamicExecutionUnit extends ExecutionUnit {
                   reservationValid < 1,
                   reservationAddr < memRead.addr,
                   memRead.en < 0,
+                  reservationExclusive < (_memExOkay ?? Const(0)),
+                  output('memExclusive') < 0,
                   Case(mop['LoadReserved']!['size']!, [
                     for (final size in MicroOpMemSize.values.where(atomicSize))
                       CaseItem(Const(size.value, width: MicroOpMemSize.width), [
@@ -4552,6 +4603,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                 memRead.done & ~memRead.valid,
                 then: [
                   memRead.en < 0,
+                  output('memExclusive') < 0,
                   ...doTrap(Trap.loadPageFault, memTval(false)),
                 ],
               ),
@@ -4571,6 +4623,9 @@ class DynamicExecutionUnit extends ExecutionUnit {
                   memWrite.en < 1,
                   memWrite.addr < memRead.addr,
                   memWrite.data < [amoBytes, amoStoreVal].swizzle(),
+                  // A read with no EXOKAY means no monitor, so a plain write.
+                  if (exclusiveAmo)
+                    output('memExclusive') < (_memExOkay ?? Const(0)),
                   memRead.en < 0,
                 ],
               ),
@@ -4579,6 +4634,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                 // Both halves belong to the original store/AMO instruction.
                 then: [
                   memRead.en < 0,
+                  if (exclusiveAmo) output('memExclusive') < 0,
                   ...doTrap(Trap.storePageFault, memTval(false)),
                 ],
               ),
@@ -4605,42 +4661,40 @@ class DynamicExecutionUnit extends ExecutionUnit {
               ),
             ]),
             // AMO write phase: commit rd = old value, then advance (rdWrite
-            // wrapper, or directly when rd == x0).
+            // wrapper, or directly when rd == x0). With exclusive AMOs, a
+            // write with no EXOKAY did not change memory, so read again.
             CaseItem(Const(AtomicMemoryMicroOp.funct, width: funct.width), [
               If(
                 memWrite.done & memWrite.valid,
                 then: [
                   memWrite.en < 0,
-                  If(
-                    readField(commitDest, register: false).slice(4, 0).gt(0),
-                    then: [
-                      ...mirrorSp(
-                        readField(commitDest, register: false).slice(4, 0),
-                        scAmoVal,
-                      ),
-                      rdWrite.addr <
-                          readField(commitDest, register: false).slice(4, 0),
-                      rdWrite.data < scAmoVal,
-                      rdWrite.en < 1,
-                    ],
-                    orElse: [_stepNext(mopStep), microcodeRead.en < 0],
-                  ),
+                  if (exclusiveAmo)
+                    If(
+                      scFailed,
+                      then: [memRead.en < 1, memRead.addr < memWrite.addr],
+                      orElse: [output('memExclusive') < 0, amoCommit()],
+                    )
+                  else
+                    amoCommit(),
                 ],
               ),
               If(
                 memWrite.done & ~memWrite.valid,
                 then: [
                   memWrite.en < 0,
+                  if (exclusiveAmo) output('memExclusive') < 0,
                   ...doTrap(Trap.storePageFault, memTval(false)),
                 ],
               ),
             ]),
-            // SC hit: the store succeeded -> rd = 0, then advance.
+            // SC hit: rd = 0 when the store succeeded, then advance. An
+            // exclusive store with no EXOKAY did not change memory, so rd = 1.
             CaseItem(Const(StoreConditionalMicroOp.funct, width: funct.width), [
               If(
                 memWrite.done & memWrite.valid,
                 then: [
                   memWrite.en < 0,
+                  output('memExclusive') < 0,
                   If(
                     readField(commitDest, register: false).slice(4, 0).gt(0),
                     then: [
@@ -4661,6 +4715,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                 memWrite.done & ~memWrite.valid,
                 then: [
                   memWrite.en < 0,
+                  output('memExclusive') < 0,
                   ...doTrap(Trap.storePageFault, memTval(false)),
                 ],
               ),
@@ -5131,6 +5186,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                                         ),
                                   memRead.en < 1,
                                   memRead.addr < opBase,
+                                  if (exclusiveAmo) output('memExclusive') < 1,
                                 ],
                               ),
                             ],
@@ -5167,9 +5223,12 @@ class DynamicExecutionUnit extends ExecutionUnit {
                                   reservationValid < 0,
                                   If(
                                     reservationValid &
+                                        ~(_reservationLost ?? Const(0)) &
                                         reservationAddr.eq(opBase),
                                     then: [
                                       memWrite.en < 1,
+                                      output('memExclusive') <
+                                          reservationExclusive,
                                       // opBase IS readField(SC base) here (funct
                                       // selects StoreConditional), so reuse the
                                       // shared base read instead of two more.
@@ -5251,6 +5310,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
                                         ),
                                   memRead.en < 1,
                                   memRead.addr < opBase,
+                                  if (exclusiveAmo) output('memExclusive') < 1,
                                 ],
                               ),
                             ],
@@ -5837,6 +5897,7 @@ class StaticExecutionUnit extends ExecutionUnit {
     required super.microcode,
     required super.mxlen,
     super.vlen = 128,
+    super.exclusiveAmo,
     super.mideleg,
     super.medeleg,
     super.mtvec,
@@ -5844,6 +5905,8 @@ class StaticExecutionUnit extends ExecutionUnit {
     super.interruptTake,
     super.interruptCause,
     super.memDoneReg,
+    super.memExOkay,
+    super.reservationLost,
     super.virtIn,
     super.mstateen0Se0,
     super.hstateen0Se0,
@@ -7559,6 +7622,17 @@ class StaticExecutionUnit extends ExecutionUnit {
               }).named('amo_${mop.funct.name}');
               final unaligned =
                   (addr & Const(mop.size.bytes - 1, width: mxlen.size)).neq(0);
+              List<Conditional> commit() => [
+                mirrorSp(
+                  readField(mop.dest, register: false).slice(4, 0),
+                  amoOld,
+                ),
+                rdWrite.addr < readField(mop.dest, register: false).slice(4, 0),
+                rdWrite.data < amoOld,
+                rdWrite.en <
+                    readField(mop.dest, register: false).slice(4, 0).gt(0),
+                mopStep < mopStep + 1,
+              ];
 
               steps.add(
                 CaseItem(Const(i, width: maxLen.bitLength), [
@@ -7571,6 +7645,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                             Const(mop.size.bytes.bitLength - 1, width: 3),
                       memRead.en < 1,
                       memRead.addr < addr,
+                      if (exclusiveAmo) output('memExclusive') < 1,
                       // cas needs rd's VALUE as the compare operand: read it
                       // over the idle rs1 port (held through the compute step
                       // below). Harmless for other AMOs, so gate on cas.
@@ -7604,6 +7679,10 @@ class StaticExecutionUnit extends ExecutionUnit {
                             Const(mop.size.bytes, width: 7),
                             newVal.zeroExtend(mxlen.size),
                           ].swizzle(),
+                      // A read with no EXOKAY means no monitor, so a plain
+                      // write.
+                      if (exclusiveAmo)
+                        output('memExclusive') < (_memExOkay ?? Const(0)),
                       mopStep < mopStep + 1,
                     ],
                   ),
@@ -7611,6 +7690,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                     memRead.en & memRead.done & ~memRead.valid,
                     then: [
                       memRead.en < 0,
+                      if (exclusiveAmo) output('memExclusive') < 0,
                       // A failed AMO read is still a store/AMO fault.
                       If(
                         memFaultGuest ?? Const(0),
@@ -7636,25 +7716,35 @@ class StaticExecutionUnit extends ExecutionUnit {
                     memWrite.done & memWrite.valid,
                     then: [
                       memWrite.en < 0,
-                      mirrorSp(
-                        readField(mop.dest, register: false).slice(4, 0),
-                        amoOld,
-                      ),
-                      rdWrite.addr <
-                          readField(mop.dest, register: false).slice(4, 0),
-                      rdWrite.data < amoOld,
-                      rdWrite.en <
-                          readField(
-                            mop.dest,
-                            register: false,
-                          ).slice(4, 0).gt(0),
-                      mopStep < mopStep + 1,
+                      // An exclusive write with no EXOKAY did not change
+                      // memory, so read again.
+                      if (!exclusiveAmo)
+                        ...commit()
+                      else
+                        If(
+                          output('memExclusive') & ~(_memExOkay ?? Const(0)),
+                          then: [
+                            memRead.en < 1,
+                            memRead.addr < addr,
+                            if (mop.funct == RiscVAtomicFunct.cas) ...[
+                              rs1Read.en < 1,
+                              rs1Read.addr <
+                                  readField(
+                                    mop.dest,
+                                    register: false,
+                                  ).slice(4, 0),
+                            ],
+                            mopStep < mopStep - 1,
+                          ],
+                          orElse: [output('memExclusive') < 0, ...commit()],
+                        ),
                     ],
                   ),
                   If(
                     memWrite.done & ~memWrite.valid,
                     then: [
                       memWrite.en < 0,
+                      if (exclusiveAmo) output('memExclusive') < 0,
                       // G-stage walk fault -> guest store page fault (23);
                       // VS/single-stage -> regular store page fault (15).
                       If(
@@ -7693,6 +7783,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                             Const(mop.size.bytes.bitLength - 1, width: 3),
                       memRead.en < 1,
                       memRead.addr < addr,
+                      if (exclusiveAmo) output('memExclusive') < 1,
                       mopStep < mopStep + 1,
                     ],
                   ),
@@ -7704,12 +7795,14 @@ class StaticExecutionUnit extends ExecutionUnit {
                     memRead.en & memRead.done & memRead.valid,
                     then: [
                       memRead.en < 0,
+                      output('memExclusive') < 0,
                       mirrorSp(rdIdx, raw.signExtend(mxlen.size)),
                       rdWrite.addr < rdIdx,
                       rdWrite.data < raw.signExtend(mxlen.size),
                       rdWrite.en < rdIdx.gt(0),
                       reservationValid < 1,
                       reservationAddr < addr,
+                      reservationExclusive < (_memExOkay ?? Const(0)),
                       mopStep < mopStep + 1,
                     ],
                   ),
@@ -7717,6 +7810,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                     memRead.en & memRead.done & ~memRead.valid,
                     then: [
                       memRead.en < 0,
+                      output('memExclusive') < 0,
                       // G-stage walk fault -> guest load page fault (21);
                       // VS/single-stage -> regular load page fault (13).
                       If(
@@ -7744,7 +7838,12 @@ class StaticExecutionUnit extends ExecutionUnit {
               final rdIdx = readField(mop.dest, register: false).slice(4, 0);
               final unaligned =
                   (addr & Const(mop.size.bytes - 1, width: mxlen.size)).neq(0);
-              final hit = reservationValid & reservationAddr.eq(addr);
+              final hit =
+                  reservationValid &
+                  ~(_reservationLost ?? Const(0)) &
+                  reservationAddr.eq(addr);
+              // An exclusive store with no EXOKAY did not change memory.
+              final failed = output('memExclusive') & ~(_memExOkay ?? Const(0));
               steps.add(
                 CaseItem(Const(i, width: maxLen.bitLength), [
                   If(
@@ -7757,6 +7856,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                         then: [
                           memWrite.en < 1,
                           memWrite.addr < addr,
+                          output('memExclusive') < reservationExclusive,
                           // Byte-count size prefix (see RiscVMemStore).
                           memWrite.data <
                               [
@@ -7783,9 +7883,10 @@ class StaticExecutionUnit extends ExecutionUnit {
                     memWrite.done & memWrite.valid,
                     then: [
                       memWrite.en < 0,
-                      mirrorSp(rdIdx, Const(0, width: mxlen.size)),
+                      output('memExclusive') < 0,
+                      mirrorSp(rdIdx, failed.zeroExtend(mxlen.size)),
                       rdWrite.addr < rdIdx,
-                      rdWrite.data < Const(0, width: mxlen.size),
+                      rdWrite.data < failed.zeroExtend(mxlen.size),
                       rdWrite.en < rdIdx.gt(0),
                       mopStep < mopStep + 1,
                     ],
@@ -7794,6 +7895,7 @@ class StaticExecutionUnit extends ExecutionUnit {
                     memWrite.done & ~memWrite.valid,
                     then: [
                       memWrite.en < 0,
+                      output('memExclusive') < 0,
                       // G-stage walk fault -> guest store page fault (23);
                       // VS/single-stage -> regular store page fault (15).
                       If(

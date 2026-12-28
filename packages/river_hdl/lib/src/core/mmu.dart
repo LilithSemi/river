@@ -57,6 +57,9 @@ class RiverMmu extends Module {
   /// High when the beat on the bus is the last of the request.
   Logic get wbLast => output('dataBus_LAST');
 
+  /// High for an exclusive access on the bus. Only a physical L1 sends one.
+  Logic get wbLock => output('dataBus_LOCK');
+
   /// The byte offset of the access in the word at [wbAdr], for an access to
   /// a device region of the PMA. It is 0 for every other access. A bus with
   /// no read strobes needs it in the address. See [riverDeviceAddress].
@@ -126,6 +129,8 @@ class RiverMmu extends Module {
     bool earlyDataDone = false,
     HarborDeviceTarget? cacheTarget,
     Logic? cacheFlush,
+    // High for an exclusive data access, held with the request.
+    Logic? exclusive,
     // Line invalidates for the physical data cache from a DMA snoop. With
     // them the MMU has the outputs `inval_busy` and `fill_line`.
     Logic? invalValid,
@@ -274,6 +279,7 @@ class RiverMmu extends Module {
     addOutput('dataBus_SEL', width: busConfig.effectiveSelWidth);
     addOutput('dataBus_LEN', width: harborL1MemLenWidth);
     addOutput('dataBus_LAST');
+    addOutput('dataBus_LOCK');
     final laneWidth = (busConfig.effectiveSelWidth - 1).bitLength;
     addOutput('dataBus_LANE', width: laneWidth == 0 ? 1 : laneWidth);
 
@@ -676,6 +682,10 @@ class RiverMmu extends Module {
     // the bus. A bus error of such a store is lost.
     final posted = Logic(name: 'posted');
     final storeTaken = Logic(name: 'storeTaken');
+    // An exclusive store needs its write response, so it is never posted.
+    final exclusiveIn = exclusive == null
+        ? Const(0)
+        : addInput('exclusive', exclusive);
     Logic postNow = Const(0);
     Logic inMemoryOf(Logic a) {
       Logic hit = Const(0);
@@ -702,6 +712,7 @@ class RiverMmu extends Module {
                   ~posted &
                   ~wbAck &
                   ~wbErr &
+                  ~exclusiveIn &
                   (narrow ? ~adrHigh! : Const(1)) &
                   inMemory)
               .named('postNow');
@@ -717,6 +728,7 @@ class RiverMmu extends Module {
                   ~walking &
                   ~adWrite &
                   ~posted &
+                  ~exclusiveIn &
                   (narrow ? ~adrHigh! : Const(1)) &
                   inMemoryOf(adrR))
               .named('dataNow')
@@ -1787,6 +1799,9 @@ class RiverMmu extends Module {
         fetchValid: fastFetch ? fastWant : null,
         fetchAddr: fastFetch ? lowOf(fastPa) : null,
         retryAddr: fastFetch && lateLaunch ? lowOf(walkAddr) : null,
+        exclusive: exclusive == null
+            ? null
+            : exclusiveIn & arbState.eq(1) & ~walking & ~adWrite,
         pma: mmuConfig.pma,
         target: cacheTarget,
         invalValid: invalValid == null
@@ -1825,6 +1840,7 @@ class RiverMmu extends Module {
       wbSel <= physical.output('sel');
       output('dataBus_LEN') <= physical.output('len');
       output('dataBus_LAST') <= physical.output('last');
+      output('dataBus_LOCK') <= physical.output('lock');
       output('dataBus_LANE') <= physical.output('lane');
       for (final name in _perfEventNames) {
         output(name) <= physical.output(name);
@@ -1840,6 +1856,7 @@ class RiverMmu extends Module {
       // retains the existing translation path and fault handling.
       output('dataBus_LEN') <= Const(0, width: harborL1MemLenWidth);
       output('dataBus_LAST') <= Const(1);
+      output('dataBus_LOCK') <= Const(0);
       final offBus = narrow ? blockedRead | adrHigh! : blockedRead;
       wbCyc <= cycR & ~offBus;
       wbStb <= stbR & ~offBus;
