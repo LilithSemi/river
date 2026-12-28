@@ -320,6 +320,9 @@ in
           "debug-jtag:triggers=4,rcp=true"
           "eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx,ref-clock=eth_ref"
           "display=display:0x10006000:out=adv7511"
+          # led[0] shows the adv7511 ready bit. 0x10008000 overlaps the flash
+          # write port at 0x10009000, so the window is the next 8 KiB slot.
+          "geyser=geyser:0x1000a000:leds=led[1-7]"
         ];
         bootProgram = "xipboot";
         pins = [
