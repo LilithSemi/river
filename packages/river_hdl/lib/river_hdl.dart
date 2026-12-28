@@ -30,6 +30,7 @@ export 'src/core/rob.dart';
 export 'src/core/stages.dart';
 export 'src/core.dart';
 export 'src/ctrl_proto.dart';
+export 'src/devices.dart';
 export 'src/dma_snoop_stage.dart';
 export 'src/formal/rvfi.dart';
 export 'src/genip.dart';
