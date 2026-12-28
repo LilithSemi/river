@@ -76,7 +76,7 @@ typedef _Result = ({
 /// UART and the CLINT are on a `periph` clock of that period.
 Future<_Result> _run({int? periphPeriod}) async {
   final periphHz = periphPeriod == null ? null : 1000000000 ~/ periphPeriod;
-  final px = periphHz == null ? '' : ',clock=periph';
+  final px = periphHz == null ? '' : ':clock=periph';
   final config = RiverGenIpConfig(
     name: 'periph_soc',
     cores: const ['rc1-s'],
@@ -85,12 +85,12 @@ Future<_Result> _run({int? periphPeriod}) async {
     clocks: {'periph': ?periphHz},
     target: const SimTarget(),
     bootImage: const [0],
-    devices: [
-      Device.parse('sram:0x80000000:4K'),
-      Device.parse('clint:0x02000000$px'),
-      Device.parse('plic:0x0C000000'),
-      Device.parse('uart:0x10000000:ns16550a$px'),
-    ],
+    devices: parseRiverDevices([
+      'sram:0x80000000:4K',
+      'clint=clint:0x02000000$px',
+      'plic=plic:0x0C000000',
+      'uart=uart:0x10000000$px',
+    ]),
   );
 
   // The numbers that software takes from the generated configuration.

@@ -12,14 +12,14 @@ RiverGenIpConfig _config({
   cores: [core],
   clockFrequency: 48000000,
   oscFrequencyOverride: 48000000,
-  devices: [
+  devices: parseRiverDevices([
     // 4K = 1024 words, the most HarborSram builds without a `target`.
-    Device.parse('sram:0x80000000:4K'),
-    Device.parse('uart:0x10000000:ns16550a'),
-    Device.parse('clint:0x02000000'),
-    Device.parse('plic:0x0C000000'),
-    for (final d in extraDevices) Device.parse(d),
-  ],
+    'sram:0x80000000:4K',
+    'uart=uart:0x10000000',
+    'clint=clint:0x02000000',
+    'plic=plic:0x0C000000',
+    ...extraDevices,
+  ]),
 );
 
 void main() {
@@ -88,7 +88,7 @@ void main() {
     test('a gpio device becomes real hardware', () async {
       final soc = await _config(
         core: 'rc1-n',
-        extraDevices: const ['gpio:0x10002000:pins=4'],
+        extraDevices: const ['gpio=gpio:0x10002000:pins=4'],
       ).buildSoC();
       final dts = soc.generateDts();
 
@@ -104,14 +104,11 @@ void main() {
       );
     });
 
-    test('an unimplemented device type fails loudly', () async {
+    test('an unimplemented device type fails loudly', () {
       // Silent loss is the fault class that left every PLIC source dangling.
-      await expectLater(
-        _config(
-          core: 'rc1-n',
-          extraDevices: const ['i2c:0x10003000'],
-        ).buildSoC(),
-        throwsArgumentError,
+      expect(
+        () => _config(core: 'rc1-n', extraDevices: const ['i2c:0x10003000']),
+        throwsFormatException,
       );
     });
   });

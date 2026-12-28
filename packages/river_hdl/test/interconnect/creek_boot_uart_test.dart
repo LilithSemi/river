@@ -35,13 +35,13 @@ void main() {
         cores: const ['rc1-s'],
         clockFrequency: clockHz,
         oscFrequencyOverride: clockHz, // equal -> passthrough clock in sim
-        devices: [
-          Device.parse('flash:0x20000000:16M'),
-          Device.parse('sram:0x80000000:32K'),
-          Device.parse('clint:0x02000000'),
-          Device.parse('plic:0x04000000'),
-          Device.parse('uart:0x10000000:ns16550a'),
-        ],
+        devices: parseRiverDevices([
+          'flash:0x20000000:16M',
+          'sram:0x80000000:32K',
+          'clint=clint:0x02000000',
+          'plic=plic:0x04000000',
+          'uart=uart:0x10000000',
+        ]),
         // Expose uart tx/rx at the top so the testbench can read them. The
         // FPGA pin names are irrelevant with no target.
         pins: [

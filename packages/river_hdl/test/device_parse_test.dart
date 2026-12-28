@@ -131,184 +131,123 @@ void main() {
     });
   });
 
-  group('Device.parse - legacy device forms', () {
-    test('type:addr', () {
-      final d = Device.parse('uart:0x10000000');
-      expect(d.type, 'uart');
-      expect(d.name, 'uart');
-      expect(d.address, 0x10000000);
-      expect(d.size, isNull);
-      expect(d.effectiveSize, 0x1000); // uart class default
+  group('River devices', () {
+    test('the device set has the Harbor and the River types', () {
+      final set = riverDeviceSet();
+      for (final t in const [
+        'uart',
+        'dram',
+        'debug-jtag',
+        'flash-firmware',
+        'usb-dfu',
+        'psram',
+      ]) {
+        expect(set.devices.map((d) => d.type), contains(t));
+      }
     });
 
-    test('type:addr:compat', () {
-      final d = Device.parse('uart:0x10000000:ns16550a');
-      expect(d.type, 'uart');
-      expect(d.address, 0x10000000);
-      expect(d.compatible, 'ns16550a');
-      expect(d.board, isNull);
+    test('debug-jtag takes no address and defaults to no triggers', () {
+      final d = parseRiverDevices(['debug-jtag']).single;
+      expect(d.type, 'debug-jtag');
+      expect(d.address, isNull);
+      expect(d.get<int>('triggers'), 0);
+      expect(d.get<bool>('rcp'), isFalse);
     });
 
-    test('name=type:addr:compat', () {
-      final d = Device.parse('myuart=uart:0x10000000:ns16550a');
-      expect(d.name, 'myuart');
-      expect(d.type, 'uart');
-      expect(d.address, 0x10000000);
-      expect(d.compatible, 'ns16550a');
+    test('debug-jtag params', () {
+      final d = parseRiverDevices([
+        'debug-jtag:triggers=4,rcp=true,rcp-addr=0x10020000',
+      ]).single;
+      expect(d.get<int>('triggers'), 4);
+      expect(d.get<bool>('rcp'), isTrue);
+      expect(d.get<int>('rcp-addr'), 0x10020000);
     });
 
-    test('clint with class-default size', () {
-      final d = Device.parse('clint:0x02000000');
-      expect(d.type, 'clint');
-      expect(d.effectiveSize, 0x10000);
-    });
-  });
-
-  group('Device.parse - memory-backed forms', () {
-    test('sram addr:size', () {
-      final d = Device.parse('sram:0x08000000:64K');
-      expect(d.type, 'sram');
-      expect(d.address, 0x08000000);
-      expect(d.size, 64 * 1024);
-      expect(d.isMemoryBacked, isTrue);
-    });
-
-    test('flash addr:size:board', () {
-      final d = Device.parse('flash:0x20000000:16M:arty-s7');
-      expect(d.type, 'flash');
-      expect(d.address, 0x20000000);
-      expect(d.size, 16 * 1024 * 1024);
-      expect(d.board, 'arty-s7');
-      expect(d.flashBoard, isNotNull);
-    });
-
-    test('second bare number becomes size', () {
-      final d = Device.parse('sram:0x08000000:65536');
-      expect(d.address, 0x08000000);
-      expect(d.size, 65536);
-    });
-
-    test('dram addr:size:board (no params)', () {
-      final d = Device.parse('dram:0x80000000:256M:arty-s7');
-      expect(d.type, 'dram');
-      expect(d.address, 0x80000000);
-      expect(d.size, 256 * 1024 * 1024);
-      expect(d.board, 'arty-s7');
-      expect(d.ddrBoard, isNotNull);
-      expect(d.params, isNull);
-    });
-  });
-
-  group('Device.parse - params', () {
-    test('dram with ddr clock params', () {
-      final d = Device.parse(
-        'dram:0x80000000:256M:arty-s7:clockfreq=200000000',
-      );
-      expect(d.board, 'arty-s7');
-      expect(d.params, isNotNull);
-      expect(d.params!.clockFreq, 200000000);
-    });
-
-    test('sdram with and without a clock param', () {
-      final fast = Device.parse('sdram:0x80000000:32M:clockfreq=100000000');
-      expect(fast.board, isNull);
-      expect(fast.params!.clockFreq, 100000000);
-      expect(Device.parse('sdram:0x80000000:32M').params, isNull);
-    });
-
-    test('train=hw|runtime is the only training-related key', () {
-      final hw = Device.parse('dram:0x80000000:256M:arty-s7:train=hw');
-      expect(hw.params!.runtimeTrain, isFalse);
-      final runtime = Device.parse(
-        'dram:0x80000000:256M:arty-s7:train=runtime',
-      );
-      expect(runtime.params!.runtimeTrain, isTrue);
-    });
-
-    test('train only accepts hw or runtime', () {
+    test('usb-dfu with mode', () {
+      final d = parseRiverDevices(['usb-dfu:0x0C000000:mode=software']).single;
+      expect(d.address, 0x0C000000);
+      expect(d.get<String>('mode'), 'software');
       expect(
-        () => Device.parse('dram:0x80000000:256M:arty-s7:train=bogus'),
-        throwsA(isA<FormatException>()),
+        parseRiverDevices(['usb-dfu:0x0C000000']).single.get<String>('mode'),
+        'hardware',
       );
     });
 
-    test('every key the deleted old DDR stack read is now rejected, not '
-        'silently ignored', () {
-      for (final key in const [
-        'trainable=true',
-        'cmdslot=2',
-        'wrshift=-1',
-        'wrbeat=0',
-        'readtap=40',
-        'readslack=1',
-        'readretry=6',
-        'window=5',
-        'writeverify=true',
-        'readlevel=true',
-        'selftest=true',
-        'laprobe=true',
-        'mpr=true',
-        'ddr3fast=true',
-        'ddr3v2=true',
-        'dqsgate=true',
-        'readclextra=1',
+    test('flash-firmware offset and path (addr is the flash offset)', () {
+      final d = parseRiverDevices([
+        'flash-firmware:0x100000:path=weir-fsbl.bin',
+      ]).single;
+      expect(d.address, 0x100000);
+      expect(d.get<String?>('path'), 'weir-fsbl.bin');
+    });
+
+    test('names default to the type and a count', () {
+      final d = parseRiverDevices([
+        'uart:0x10000000',
+        'uart:0x10001000',
+        'console=uart:0x10002000',
+      ]);
+      expect(d.map((s) => s.name), ['uart0', 'uart1', 'console']);
+    });
+
+    test('bad values throw a FormatException', () {
+      for (final text in const [
+        'usb-dfu:0x0C000000:mode=bogus',
+        'dram:0x80000000:256M:train=bogus',
+        'dram:0x80000000:256M:nonsense=1',
+        'uart:0x10000000:ns16550a',
+        'uart:0x10000000:iface=pmod@ja',
+        'no-such-type:0x1000',
       ]) {
         expect(
-          () => Device.parse('dram:0x80000000:256M:arty-s7:$key'),
-          throwsA(isA<FormatException>()),
-          reason: '"$key" must be rejected, not parsed-and-ignored',
+          () => parseRiverDevices([text]),
+          throwsFormatException,
+          reason: text,
         );
       }
     });
 
-    test('ctrlgear=2 selects the CK/8 gearbox controller', () {
-      final d = Device.parse('dram:0x80000000:256M:arty-s7:ctrlgear=2');
-      expect(d.params!.ctrlGear, 2);
+    test('the board gives the dram and flash part', () {
+      final d = parseRiverDevices([
+        'flash:0x20000000:16M',
+        'dram:0x80000000:256M',
+      ], board: 'arty-s7-50');
+      expect(d[0].get<String?>('part'), 's25fl128s');
+      expect(d[1].get<String?>('part'), 'arty-s7');
+    });
+  });
+
+  group('River device checks', () {
+    List<HarborDeviceIssue> check(List<String> texts, {HarborDeviceTarget? t}) {
+      final ctx = HarborDeviceContext.fromValues(fabricHz: 1, target: t);
+      return riverDeviceSet().check(parseRiverDevices(texts), ctx);
+    }
+
+    test('rcp-addr needs rcp', () {
+      expect(check(['debug-jtag:rcp-addr=0x10020000']), isNotEmpty);
     });
 
-    test(
-      'ctrlgear absent defaults to null (= gearRatio 1, byte-identical)',
-      () {
-        final d = Device.parse('dram:0x80000000:256M:arty-s7');
-        expect(d.params, isNull);
-      },
-    );
+    test('rcp-addr must be on a 4 KiB boundary', () {
+      expect(check(['debug-jtag:rcp=true,rcp-addr=0x10020010']), isNotEmpty);
+    });
 
-    test('ctrlgear only accepts 1 or 2', () {
+    test('rcp needs a Xilinx target', () {
       expect(
-        () => Device.parse('dram:0x80000000:256M:arty-s7:ctrlgear=3'),
-        throwsA(isA<FormatException>()),
+        check(
+          ['debug-jtag:rcp=true'],
+          t: const HarborFpgaTarget.ecp5(
+            device: 'lfe5u-25f',
+            package: 'CSFBGA285',
+          ),
+        ),
+        isNotEmpty,
       );
+      expect(check(['debug-jtag:rcp=true']), isEmpty);
     });
 
-    test('usb-dfu with mode', () {
-      final d = Device.parse('usb-dfu:0x0C000000:mode=software');
-      expect(d.type, 'usb-dfu');
-      expect(d.address, 0x0C000000);
-      expect(d.params!.mode, 'software');
-    });
-
-    test('flash-firmware offset + path (addr is the flash offset)', () {
-      final d = Device.parse('flash-firmware:0x100000:path=weir-fsbl.bin');
-      expect(d.type, 'flash-firmware');
-      expect(d.address, 0x100000);
-      expect(d.params!.path, 'weir-fsbl.bin');
-    });
-
-    test('flash with a write port and read-only partitions', () {
-      final d = Device.parse(
-        'flash:0x20000000:16M:ulx3s:ctrl=0x10002000,ro=fpga-bitstream+fsbl',
-      );
-      expect(d.board, 'ulx3s');
-      expect(d.params!.ctrl, 0x10002000);
-      expect(d.params!.readOnly, ['fpga-bitstream', 'fsbl']);
-    });
-
-    test('ro=none is an empty list and no ro is null', () {
-      expect(Device.parse('flash:0:16M:ro=none').params!.readOnly, isEmpty);
-      final d = Device.parse('flash:0:16M:ctrl=0x1000');
-      expect(d.params!.readOnly, isNull);
-      expect(Device.parse('flash:0:16M').params, isNull);
+    test('psram needs a size', () {
+      expect(check(['psram:0x30000000']), isNotEmpty);
+      expect(check(['psram:0x30000000:8M']), isEmpty);
     });
   });
 
@@ -316,11 +255,11 @@ void main() {
     RiverGenIpConfig cfg(String flash) => RiverGenIpConfig(
       name: 'f',
       cores: const ['rc1-s'],
-      devices: [
-        Device.parse(flash),
-        Device.parse('sram:0x08000000:64K'),
-        Device.parse('uart:0x10000000:ns16550a'),
-      ],
+      devices: parseRiverDevices([
+        flash,
+        'sram:0x08000000:64K',
+        'uart=uart:0x10000000',
+      ]),
     );
 
     List<String> roLabels(List<String>? readOnly) => [
@@ -415,21 +354,13 @@ void main() {
       clockFrequency: 48000000,
       oscFrequencyOverride: 48000000,
       target: Target.parse(target),
-      devices: [
-        Device.parse('sram:0x80000000:4K'),
-        Device.parse('plic:0x04000000'),
-        Device.parse('uart:0x10000000:ns16550a'),
-        Device.parse('unit-id:0x10003000'),
-      ],
+      devices: parseRiverDevices([
+        'sram:0x80000000:4K',
+        'plic=plic:0x04000000',
+        'uart=uart:0x10000000',
+        'unit-id:0x10003000',
+      ]),
     );
-
-    test('parses as an MMIO device with a 4 KiB window', () {
-      final d = Device.parse('unit-id:0x10003000');
-      expect(d.type, 'unit-id');
-      expect(d.address, 0x10003000);
-      expect(d.isMemoryBacked, isFalse);
-      expect(d.effectiveSize, 0x1000);
-    });
 
     test('the window is an io region of the PMA', () {
       final pma = cfg('spartan7:xc7s50:csga324').buildPmaConfig();
@@ -444,8 +375,8 @@ void main() {
       expect(unit.baseAddress, 0x10003000);
       expect(unit.source, HarborUnitIdSource.dna57);
       expect(unit.clockDivide, 4);
-      // The block has no interrupt, so it adds no PLIC source.
-      expect(soc.peripherals.whereType<HarborPlic>().single.sources, 3);
+      // The block has no interrupt, so the PLIC has source 0 and the uart.
+      expect(soc.peripherals.whereType<HarborPlic>().single.sources, 2);
       final dts = soc.generateDts();
       expect(dts, contains('unit-id'));
       expect(dts, contains('harbor,id-source = "dna57";'));
@@ -455,7 +386,7 @@ void main() {
       expect(
         cfg('ecp5:lfe5u-85f:CABGA381').buildSoC(),
         throwsA(
-          isA<ArgumentError>().having(
+          isA<Error>().having(
             (e) => e.toString(),
             'message',
             contains('the target has no unit ID source'),
@@ -465,92 +396,19 @@ void main() {
     });
   });
 
-  group('Device.parse - addressless', () {
-    test('debug-jtag is type only', () {
-      final d = Device.parse('debug-jtag');
-      expect(d.type, 'debug-jtag');
-      expect(d.address, isNull);
-      expect(d.size, isNull);
-      expect(d.board, isNull);
-      expect(d.params, isNull);
-    });
-  });
-
-  group('Device.parse - validation', () {
-    test('memory-backed type without size throws', () {
-      expect(() => Device.parse('sram:0x08000000'), throwsFormatException);
-    });
-
-    test('memory-backed type without address throws', () {
-      expect(() => Device.parse('dram'), throwsFormatException);
-    });
-
-    test('unknown dram board throws', () {
-      expect(
-        () => Device.parse('dram:0x80000000:128M:no-such-board'),
-        throwsA(isA<ArgumentError>()),
-      );
-    });
-
-    test('dram size mismatch against the part throws', () {
-      expect(
-        () => Device.parse('dram:0x80000000:64M:arty-s7'),
-        throwsA(isA<ArgumentError>()),
-      );
-    });
-
-    test('bad usb-dfu mode throws', () {
-      expect(
-        () => Device.parse('usb-dfu:0x0C000000:mode=bogus'),
-        throwsFormatException,
-      );
-    });
-
-    test('unknown param key throws', () {
-      expect(
-        () => Device.parse('dram:0x80000000:256M:arty-s7:nonsense=1'),
-        throwsFormatException,
-      );
-    });
-
-    test('a bare word in the board slot is treated as a board name', () {
-      // `mode` (no '=') is not a param; on a dram it is read as a board name,
-      // which is unknown -> ArgumentError. This is why params always need '='.
-      expect(
-        () => Device.parse('dram:0x80000000:128M:mode'),
-        throwsA(isA<ArgumentError>()),
-      );
-    });
-  });
-
-  group('DDR clock-tree agreement (buildSoC validation)', () {
-    test('two dram controllers disagreeing on clockfreq throws', () {
-      final config = RiverGenIpConfig(
-        name: 'two_dram',
-        cores: const ['rc1-s'],
-        devices: [
-          Device.parse('dram:0x80000000:256M:arty-s7:clockfreq=200000000'),
-          Device.parse('dram:0x90000000:256M:arty-s7:clockfreq=333333333'),
-          Device.parse('uart:0x10000000:ns16550a'),
-        ],
-      );
-      expect(config.buildSoC(), throwsA(isA<ArgumentError>()));
-    });
-  });
-
   group('--board (HarborBoard wiring)', () {
     RiverGenIpConfig cfg() => RiverGenIpConfig(
       name: 'b',
       cores: const ['rc1-s'],
       boardName: 'arty-s7-50',
-      devices: [Device.parse('uart:0x10000000:ns16550a')],
+      devices: parseRiverDevices(['uart=uart:0x10000000']),
     );
 
     test('board synthesises the target when --target is unset', () {
       final t = cfg().effectiveTarget;
       expect(t, isA<FpgaTarget>());
       final f = t as FpgaTarget;
-      expect(f.vendor, 'spartan7'); // openXc7 board -> spartan7 target path
+      expect(f.vendor, 'spartan7');
       expect(f.device, 'xc7s50');
       expect(f.package, 'csga324');
     });
@@ -561,18 +419,13 @@ void main() {
         cores: const ['rc1-s'],
         boardName: 'arty-s7-50',
         target: Target.parse('ecp5:lfe5u-25f:CSFBGA285'),
-        devices: [Device.parse('uart:0x10000000:ns16550a')],
+        devices: parseRiverDevices(['uart=uart:0x10000000']),
       );
       expect((config.effectiveTarget as FpgaTarget).vendor, 'ecp5');
     });
 
-    test('board catalog uart_tx binds to the uart device port', () {
-      final tx = cfg().effectivePins.firstWhere(
-        (p) => p.externalName == 'uart_tx',
-      );
-      expect(tx.isDevicePin, isTrue);
-      expect(tx.deviceName, 'uart');
-      expect(tx.portName, 'tx');
+    test('board catalog uart_tx is in the pin map', () {
+      expect(cfg().fpgaPinMap, contains('uart_tx'));
     });
 
     test('board catalog clk is a simple (non-device) pin in fpgaPinMap', () {
@@ -590,7 +443,7 @@ void main() {
         cores: const ['rc1-s'],
         boardName: 'arty-s7-50',
         pins: [PinAssignment.parse('clk=Z99')],
-        devices: [Device.parse('uart:0x10000000:ns16550a')],
+        devices: parseRiverDevices(['uart=uart:0x10000000']),
       );
       expect(config.fpgaPinMap['clk'], 'Z99');
     });
@@ -601,7 +454,7 @@ void main() {
         cores: const ['rc1-s'],
         boardName: 'ulx3s-85f',
         pins: [PinAssignment.parse('wifi_en=F1')],
-        devices: [Device.parse('uart:0x10000000:ns16550a')],
+        devices: parseRiverDevices(['uart=uart:0x10000000']),
       );
       final soc = await config.buildSoC();
       expect(soc.outputs, contains('wifi_en'));
@@ -613,10 +466,12 @@ void main() {
         name: 'b',
         cores: const ['rc1-s'],
         boardName: 'arty-s7-50',
-        devices: [Device.parse('spi:0x10001000:iface=pmod@ja')],
+        devices: parseRiverDevices([
+          'spi=spi:0x10001000:iface=pmod@ja',
+        ], board: 'arty-s7-50'),
       );
-      // Each SPI pad is a device pin on the spi controller, at the Digilent
-      // Pmod-SPI JA sites (JA1=L17 cs, JA2=L18 mosi, JA3=M14 miso, JA4=N14 sck).
+      // The Digilent Pmod-SPI JA sites: JA1=L17 cs, JA2=L18 mosi,
+      // JA3=M14 miso, JA4=N14 sck.
       final byName = {for (final p in config.effectivePins) p.externalName: p};
       expect(byName['spi_cs']?.deviceName, 'spi');
       expect(byName['spi_cs']?.portName, 'spi_cs_n');
@@ -626,58 +481,59 @@ void main() {
       expect(config.fpgaPinMap['spi_sck'], startsWith('N14'));
     });
 
-    test('sdio cd-inverted reaches Harbor config and defaults off', () async {
+    test('sdio cd reaches the Harbor config and defaults to high', () async {
       Future<HarborSdioConfig?> sdioConfig(String options) async {
         final config = RiverGenIpConfig(
           name: 'sdio_cd_test',
           cores: const ['rc1-n'],
           clockFrequency: 48000000,
           oscFrequencyOverride: 48000000,
-          devices: [
-            Device.parse('sram:0x80000000:4K'),
-            Device.parse('uart:0x10000000:ns16550a'),
-            Device.parse('sdio:0x10001000:dma=true,dmashared=true$options'),
-          ],
+          devices: parseRiverDevices([
+            'sram:0x80000000:4K',
+            'uart=uart:0x10000000',
+            'sdio=sdio:0x10001000:dma=true,dmashared=true$options',
+          ]),
         );
-        expect(config.devices.last.params?.dmaShared, isTrue);
+        expect(config.devices.last.values['dmashared'], isTrue);
         final soc = await config.buildSoC();
         return soc.peripherals.whereType<HarborSdioController>().single.config;
       }
 
-      final inverted = await sdioConfig(',cd-inverted=true');
-      expect(inverted?.cardDetectActiveLow, isTrue);
+      final low = await sdioConfig(',cd=low');
+      expect(low?.cardDetectActiveLow, isTrue);
+      expect(low?.cardDetectBroken, isFalse);
+
+      final broken = await sdioConfig(',cd=broken');
+      expect(broken?.cardDetectBroken, isTrue);
 
       final standard = await sdioConfig('');
       expect(standard?.cardDetectActiveLow, isFalse);
+      expect(standard?.cardDetectBroken, isFalse);
     });
 
-    test('spi dma=true adds a second fabric master + harbor,dma DT prop', () async {
-      final config = RiverGenIpConfig(
-        name: 'dma_spi_soc',
-        cores: const ['rc1-n'],
-        clockFrequency: 48000000,
-        oscFrequencyOverride: 48000000,
-        devices: [
+    test(
+      'spi dma=true adds a second fabric master + harbor,dma DT prop',
+      () async {
+        final config = RiverGenIpConfig(
+          name: 'dma_spi_soc',
+          cores: const ['rc1-n'],
+          clockFrequency: 48000000,
+          oscFrequencyOverride: 48000000,
           // 4K = 1024 words on this 32-bit bus, the most HarborSram builds
           // without a `target`. These tests assert fabric wiring, not capacity.
-          Device.parse('sram:0x80000000:4K'),
-          Device.parse('uart:0x10000000:ns16550a'),
-          Device.parse('spi:0x10001000:sdcard=true,dma=true'),
-        ],
-      );
-      // The dma param parses off the device string.
-      final spiDev = config.devices.firstWhere((d) => d.type == 'spi');
-      expect(spiDev.params?.dma, isTrue);
+          devices: parseRiverDevices([
+            'sram:0x80000000:4K',
+            'uart=uart:0x10000000',
+            'spi=spi:0x10001000:sdcard=true,dma=true',
+          ]),
+        );
+        final soc = await config.buildSoC();
+        expect(soc.masters.length, equals(2), reason: 'core + spi dma master');
 
-      final soc = await config.buildSoC();
-      // Core + the SPI's integrated DMA engine = two bus masters on the fabric.
-      expect(soc.masters.length, equals(2), reason: 'core + spi dma master');
-
-      await soc.build();
-      // The device tree advertises the integrated DMA so firmware uses the fast
-      // DMA_ADDR/LEN/CTRL path instead of byte-by-byte PIO.
-      expect(soc.generateDts(), contains('harbor,dma'));
-    });
+        await soc.build();
+        expect(soc.generateDts(), contains('harbor,dma'));
+      },
+    );
 
     test('spi without dma stays a single-master, no harbor,dma prop', () async {
       final config = RiverGenIpConfig(
@@ -685,28 +541,16 @@ void main() {
         cores: const ['rc1-n'],
         clockFrequency: 48000000,
         oscFrequencyOverride: 48000000,
-        devices: [
-          // 4K = 1024 words on this 32-bit bus, the most HarborSram builds
-          // without a `target`. These tests assert fabric wiring, not capacity.
-          Device.parse('sram:0x80000000:4K'),
-          Device.parse('uart:0x10000000:ns16550a'),
-          Device.parse('spi:0x10001000:sdcard=true'),
-        ],
+        devices: parseRiverDevices([
+          'sram:0x80000000:4K',
+          'uart=uart:0x10000000',
+          'spi=spi:0x10001000:sdcard=true',
+        ]),
       );
       final soc = await config.buildSoC();
       expect(soc.masters.length, equals(1), reason: 'core only');
       await soc.build();
       expect(soc.generateDts(), isNot(contains('harbor,dma')));
-    });
-
-    test('iface= on a non-spi device throws', () {
-      final config = RiverGenIpConfig(
-        name: 'b',
-        cores: const ['rc1-s'],
-        boardName: 'arty-s7-50',
-        devices: [Device.parse('uart:0x10000000:iface=pmod@ja')],
-      );
-      expect(() => config.effectivePins, throwsArgumentError);
     });
   });
 }

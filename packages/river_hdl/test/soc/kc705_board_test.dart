@@ -4,19 +4,19 @@ import 'package:river_hdl/src/boards.dart';
 import 'package:rohd/rohd.dart';
 import 'package:test/test.dart';
 
-RiverGenIpConfig _kc705({List<Device> extra = const []}) => RiverGenIpConfig(
+RiverGenIpConfig _kc705({List<String> extra = const []}) => RiverGenIpConfig(
   name: 'estuary_v1',
   cores: const ['rc1-f'],
   interconnect: 'axi',
   clockFrequency: 75000000,
   boardName: 'kc705',
-  devices: [
-    Device.parse('sram:0x08000000:64K'),
-    Device.parse('clint:0x02000000'),
-    Device.parse('plic:0x04000000'),
-    Device.parse('uart:0x10000000:ns16550a'),
+  devices: parseRiverDevices([
+    'sram:0x08000000:64K',
+    'clint=clint:0x02000000',
+    'plic=plic:0x04000000',
+    'uart=uart:0x10000000',
     ...extra,
-  ],
+  ], board: 'kc705'),
 );
 
 void main() {
@@ -40,7 +40,7 @@ void main() {
     clockFrequency: 75000000,
     target: Target.parse(target),
     boardName: board,
-    devices: [Device.parse('sram:0x08000000:64K')],
+    devices: parseRiverDevices(['sram:0x08000000:64K']),
   );
 
   test(
@@ -164,9 +164,7 @@ void main() {
   });
 
   test('a kc705 SoC with DRAM builds the IBUFDS and the SPD pads', () async {
-    final cfg = _kc705(
-      extra: [Device.parse('dram:0x80000000:1G:kc705:train=hw')],
-    );
+    final cfg = _kc705(extra: ['dram:0x80000000:1G:train=hw']);
     final soc = await cfg.buildSoC();
     await soc.build();
     final sv = soc.dumpSystemVerilog();
@@ -183,10 +181,7 @@ void main() {
 
   test('the dram register page is io and not memory or a dma target', () async {
     final cfg = _kc705(
-      extra: [
-        Device.parse('dram:0x80000000:1G:kc705:train=hw'),
-        Device.parse('sdio:0x10001000:dma=true'),
-      ],
+      extra: ['dram:0x80000000:1G:train=hw', 'sdio:0x10001000:dma=true'],
     );
     const gib = 0x40000000;
     final pma = cfg.buildPmaConfig();
@@ -199,9 +194,9 @@ void main() {
     await soc.build();
   }, timeout: const Timeout(Duration(minutes: 30)));
 
-  test('a dram without an spd source keeps its full size', () {
+  test('a dram part without an spd source keeps its full size', () {
     final cfg = _kc705();
-    final m = MemoryRegion.parse('0x80000000:256M:dram');
+    final m = parseRiverDevices(['dram:0x80000000:256M:part=arty-s7']).single;
     expect(cfg.usableSize(m), m.size);
   });
 
@@ -213,10 +208,10 @@ void main() {
       clockFrequency: 75000000,
       boardName: 'kc705',
       target: const SimTarget(),
-      devices: [
-        Device.parse('sram:0x08000000:64K'),
-        Device.parse('dram:0x80000000:1G:kc705:train=hw'),
-      ],
+      devices: parseRiverDevices([
+        'sram:0x08000000:64K',
+        'dram:0x80000000:1G:train=hw',
+      ], board: 'kc705'),
     );
     const gib = 0x40000000;
     final pma = cfg.buildPmaConfig();
@@ -227,13 +222,14 @@ void main() {
     );
   });
 
-  test('a runtime trained dram with no board keeps its full size', () {
+  test('a runtime trained dram keeps a register page', () {
     final cfg = _kc705(
-      extra: [Device.parse('dram:0x80000000:256M:train=runtime')],
+      extra: ['dram:0x80000000:256M:part=arty-s7,train=runtime'],
     );
     const size = 0x10000000;
     final pma = cfg.buildPmaConfig();
-    expect(pma.lookup(0x80000000)!.size, size);
-    expect(pma.lookup(0x80000000 + size - 4096)!.size, size);
+    expect(pma.lookup(0x80000000)!.size, size - 4096);
+    final page = pma.lookup(0x80000000 + size - 4096)!;
+    expect(page.memoryType, HarborPmaMemoryType.io);
   });
 }

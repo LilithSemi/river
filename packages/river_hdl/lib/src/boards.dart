@@ -3,10 +3,10 @@ import 'package:harbor/harbor.dart';
 /// Board-level DDR definitions: the pad constraint table and part
 /// configuration for each supported board.
 ///
-/// A `dram` memory region names its board (`addr:size:dram:board`), and
-/// genip merges that board's pad sites into the FPGA pin map and picks the
-/// matching [HarborDdrConfig]. Pin map values are `SITE [IO_TYPE]
-/// [ATTR=VAL...]`, the format [HarborFpgaTarget] renders into constraints.
+/// A `dram` device names its part (`part=arty-s7`, or the default of the
+/// board), and genip merges the pad sites of that part into the FPGA pin map.
+/// Pin map values are `SITE [IO_TYPE] [ATTR=VAL...]`, the format
+/// [HarborFpgaTarget] renders into constraints.
 class DdrBoard {
   /// The DRAM part/geometry configuration.
   final HarborDdrConfig config;
@@ -65,7 +65,7 @@ class DdrBoard {
     return out;
   }
 
-  /// Boards by name. `dram` memory regions must reference one of these.
+  /// Boards by dram part name.
   /// The OrangeCrab revisions differ materially: r0.1 moves CKE (D6) and
   /// RESET# (B1) and shuffles the address lines, so an r0.2 map on an r0.1
   /// board leaves the part's CKE/RESET# floating (eternally silent DRAM).
@@ -466,7 +466,7 @@ class DdrBoard {
   ];
 }
 
-/// On-board SPI NOR flash pin table for a `flash:<board>` memory region. The
+/// On-board SPI NOR flash pin table of a board, for a `flash` device. The
 /// flash CLOCK is intentionally absent: on the ECP5 it is driven through the
 /// USRMCLK macro (no I/O pad), so genip wires spi_clk into USRMCLK and only the
 /// chip-select and data lines are real pads.
@@ -477,12 +477,12 @@ class FlashBoard {
 
   const FlashBoard({required this.pins});
 
+  /// Tables by Harbor board preset.
   static const byName = <String, FlashBoard>{
-    'orangecrab': _orangeCrab,
-    'orangecrab-r01': _orangeCrab, // identical quad-SPI pinout on both revs
-    'arty-s7': _artyS7,
+    'orangecrab-25f': _orangeCrab,
+    'arty-s7-50': _artyS7,
     'kc705': _kc705,
-    'ulx3s': _ulx3s,
+    'ulx3s-85f': _ulx3s,
   };
 
   /// KC705 N25Q128 (16MB) quad SPI flash, sites from the Harbor kc705 board.

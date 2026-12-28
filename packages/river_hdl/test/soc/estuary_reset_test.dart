@@ -5,17 +5,17 @@ import 'package:rohd/rohd.dart';
 import 'package:test/test.dart';
 
 const _devices = [
-  'flash:0x20000000:16M:kc705',
-  'sram:0x08000000:64K',
-  'dram:0x80000000:1G:kc705:train=hw',
-  'clint:0x02000000',
-  'plic:0x04000000',
-  'uart:0x10000000:ns16550a',
-  'reset:0x10003000',
-  'watchdog:0x10004000',
-  'sdio:0x10001000:dma=true,samplefall=false,cd-inverted=true',
+  'flash_0=flash:0x20000000:16M',
+  'sram_1=sram:0x08000000:64K',
+  'dram_2=dram:0x80000000:1G:train=hw',
+  'clint=clint:0x02000000',
+  'plic=plic:0x04000000',
+  'uart=uart:0x10000000',
+  'reset=reset:0x10003000',
+  'watchdog=watchdog:0x10004000',
+  'sdio=sdio:0x10001000:dma=true,samplefall=false',
   'debug-jtag:triggers=4,rcp=true',
-  'ethernet:0x10002000:phy=gmii',
+  'eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx,ref-clock=eth_ref',
 ];
 
 // The estuary-v1-kc705 build of devices.nix with the reset devices.
@@ -29,7 +29,7 @@ RiverGenIpConfig _estuary([List<String> devices = _devices]) =>
       target: Target.parse('spartan7:xc7k325t:ffg900:speed=2'),
       boardName: 'kc705',
       bootProgram: 'xipboot',
-      devices: [for (final spec in devices) Device.parse(spec)],
+      devices: parseRiverDevices(devices, board: 'kc705'),
       pins: [
         for (final spec in const [
           'clk=AD12 DIFF_SSTL15',
@@ -48,8 +48,8 @@ RiverGenIpConfig _estuary([List<String> devices = _devices]) =>
       ],
     );
 
-Matcher _argError(String text) => throwsA(
-  isA<ArgumentError>().having((e) => '${e.message}', 'message', contains(text)),
+Matcher _issue(String text) => throwsA(
+  isA<StateError>().having((e) => e.message, 'message', contains(text)),
 );
 
 void main() {
@@ -57,12 +57,12 @@ void main() {
     test('need an address', () {
       for (final type in const ['reset', 'watchdog']) {
         expect(
-          () => Device.parse(type),
+          () => parseRiverDevices([type]),
           throwsA(
             isA<FormatException>().having(
               (e) => e.message,
               'message',
-              contains('$type:addr'),
+              contains('needs an address'),
             ),
           ),
           reason: type,
@@ -73,9 +73,9 @@ void main() {
     test('a watchdog needs a reset device', () {
       final cfg = _estuary([
         for (final d in _devices)
-          if (!d.startsWith('reset:')) d,
+          if (!d.startsWith('reset=')) d,
       ]);
-      expect(cfg.buildSoC, _argError('needs a reset device'));
+      expect(cfg.buildSoC, _issue('needs a reset device'));
     });
 
     test('a board reset_n pin stays the SoC reset pin', () async {
@@ -84,13 +84,10 @@ void main() {
         name: 'ax7203_reset',
         cores: const ['rc1-s'],
         boardName: 'ax7203',
-        devices: [
-          for (final spec in const [
-            'uart:0x10000000:ns16550a',
-            'reset:0x10003000',
-          ])
-            Device.parse(spec),
-        ],
+        devices: parseRiverDevices([
+          'uart=uart:0x10000000',
+          'reset=reset:0x10003000',
+        ]),
       );
       final pin = cfg.effectivePins.firstWhere(
         (p) => p.externalName == 'reset_n',
@@ -103,7 +100,7 @@ void main() {
 
     test('a SoC takes one reset device', () {
       final cfg = _estuary([..._devices, 'reset2=reset:0x10005000']);
-      expect(cfg.buildSoC, _argError('one reset device'));
+      expect(cfg.buildSoC, _issue('one reset device'));
     });
   });
 

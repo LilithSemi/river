@@ -16,22 +16,19 @@ RiverGenIpConfig _estuary(List<String> cores) => RiverGenIpConfig(
   target: Target.parse('spartan7:xc7k325t:ffg900:speed=2'),
   boardName: 'kc705',
   bootProgram: 'xipboot',
-  devices: [
-    for (final spec in const [
-      'flash:0x20000000:16M:kc705',
-      'sram:0x08000000:64K',
-      'dram:0x80000000:1G:kc705:train=hw',
-      'clint:0x02000000',
-      'plic:0x04000000',
-      'uart:0x10000000:ns16550a',
-      'reset:0x10003000',
-      'watchdog:0x10004000',
-      'sdio:0x10001000:dma=true,samplefall=false,cd-inverted=true',
-      'debug-jtag:triggers=4,rcp=true',
-      'ethernet:0x10002000:phy=gmii',
-    ])
-      Device.parse(spec),
-  ],
+  devices: parseRiverDevices([
+    'flash_0=flash:0x20000000:16M',
+    'sram_1=sram:0x08000000:64K',
+    'dram_2=dram:0x80000000:1G:train=hw',
+    'clint=clint:0x02000000',
+    'plic=plic:0x04000000',
+    'uart=uart:0x10000000',
+    'reset=reset:0x10003000',
+    'watchdog=watchdog:0x10004000',
+    'sdio=sdio:0x10001000:dma=true,samplefall=false',
+    'debug-jtag:triggers=4,rcp=true',
+    'eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx,ref-clock=eth_ref',
+  ], board: 'kc705'),
   pins: [
     for (final spec in const [
       'clk=AD12 DIFF_SSTL15',

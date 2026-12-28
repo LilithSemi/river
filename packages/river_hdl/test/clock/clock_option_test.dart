@@ -14,13 +14,13 @@ RiverGenIpConfig _config({
   clockFrequency: 50000000,
   oscFrequencyOverride: 50000000,
   clocks: clocks,
-  devices: [
-    Device.parse('sram:0x80000000:4K'),
-    Device.parse('clint:0x02000000$clint'),
-    Device.parse('plic:0x0C000000$plic'),
-    Device.parse('uart:0x10000000:ns16550a$uart'),
-    Device.parse('sdio:0x10001000:dma=true$sdio'),
-  ],
+  devices: parseRiverDevices([
+    'sram:0x80000000:4K',
+    'clint=clint:0x02000000$clint',
+    'plic=plic:0x0C000000$plic',
+    'uart=uart:0x10000000$uart',
+    'sdio=sdio:0x10001000$sdio',
+  ]),
 );
 
 /// The text of the device tree node that starts with [name].
@@ -36,52 +36,29 @@ void main() {
 
   group('clock= device param', () {
     test('parses in the params part', () {
-      final d = Device.parse('uart:0x10000000:ns16550a:clock=periph');
-      expect(d.compatible, 'ns16550a');
-      expect(d.params?.clock, 'periph');
-    });
-
-    test('parses after a comma that follows the compatible word', () {
-      final d = Device.parse('uart:0x10000000:ns16550a,clock=periph');
-      expect(d.type, 'uart');
-      expect(d.address, 0x10000000);
-      expect(d.compatible, 'ns16550a');
-      expect(d.params?.clock, 'periph');
-    });
-
-    test('keeps a compatible word that has a comma', () {
-      final d = Device.parse('clint:0x02000000:riscv,clint0,clock=periph');
-      expect(d.compatible, 'riscv,clint0');
-      expect(d.params?.clock, 'periph');
-      expect(
-        Device.parse('clint:0x02000000:riscv,clint0').compatible,
-        'riscv,clint0',
-      );
+      final d = parseRiverDevices(['uart:0x10000000:clock=periph']).single;
+      expect(d.clock, 'periph');
     });
 
     test('parses with other params', () {
-      final d = Device.parse('sdio:0x10001000:dma=true,clock=periph');
-      expect(d.params?.dma, isTrue);
-      expect(d.params?.clock, 'periph');
-    });
-
-    test('a params part with no leading word is not split', () {
-      final d = Device.parse('dram:0x80000000:256M:train=hw,ctrlgear=1');
-      expect(d.board, isNull);
-      expect(d.params?.ctrlGear, 1);
+      final d = parseRiverDevices([
+        'sdio:0x10001000:dma=true,clock=periph',
+      ]).single;
+      expect(d.get<bool>('dma'), isTrue);
+      expect(d.clock, 'periph');
     });
 
     test('rejects a name that is not a clock name', () {
       expect(
-        () => Device.parse('uart:0x10000000:clock=Per iph'),
+        () => parseRiverDevices(['uart:0x10000000:clock=Per iph']),
         throwsFormatException,
       );
     });
 
     test('is null with no param, and sys is the fabric clock', () {
-      final config = _config(uart: ',clock=sys');
-      expect(Device.parse('uart:0x10000000').params?.clock, isNull);
-      expect(config.clockDomainOf(config.devices[3].params), isNull);
+      final config = _config(uart: ':clock=sys');
+      expect(parseRiverDevices(['uart:0x10000000']).single.clock, isNull);
+      expect(config.clockDomainOf(config.devices[3]), isNull);
       expect(config.uartClockFrequency, 50000000);
     });
   });
@@ -89,7 +66,7 @@ void main() {
   group('device clocks in the SoC', () {
     test('a clock that is not defined is an error with the names', () async {
       await expectLater(
-        _config(uart: ',clock=periph').buildSoC(),
+        _config(uart: ':clock=periph').buildSoC(),
         throwsA(
           isA<ArgumentError>().having(
             (e) => e.message,
@@ -134,6 +111,22 @@ void main() {
       );
     });
 
+    test('a DMA master on a clock other than the fabric is an error', () async {
+      await expectLater(
+        _config(
+          clocks: const {'periph': 25000000},
+          sdio: ':dma=true,clock=periph',
+        ).buildSoC(),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('runs on clock domain "periph"'),
+          ),
+        ),
+      );
+    });
+
     test('a reserved clock name in the config is an error', () async {
       await expectLater(
         _config(clocks: const {'sys': 25000000}).buildSoC(),
@@ -157,9 +150,9 @@ void main() {
     test('each device reports the rate of its own clock', () async {
       final config = _config(
         clocks: const {'periph': 25000000},
-        uart: ',clock=periph',
+        uart: ':clock=periph',
         clint: ':clock=periph',
-        sdio: ',clock=periph',
+        sdio: ':clock=periph',
       );
       expect(config.usedClocks, ['periph']);
       expect(config.uartClockFrequency, 25000000);
@@ -192,7 +185,7 @@ void main() {
     test('devices can use different clocks', () async {
       final config = _config(
         clocks: const {'periph': 25000000, 'tick': 10000000},
-        uart: ',clock=periph',
+        uart: ':clock=periph',
         clint: ':clock=tick',
       );
       expect(config.usedClocks, ['periph', 'tick']);
@@ -211,9 +204,9 @@ void main() {
     test('a level from another clock goes through a synchroniser', () async {
       final soc = await _config(
         clocks: const {'periph': 25000000},
-        uart: ',clock=periph',
+        uart: ':clock=periph',
         clint: ':clock=periph',
-        sdio: ',clock=periph',
+        sdio: ':clock=periph',
       ).buildSoC();
       final names = soc.subModules.map((m) => m.name).toSet();
       expect(

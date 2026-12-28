@@ -1,3 +1,5 @@
+import 'package:river/river.dart';
+
 import 'genip.dart';
 
 /// One clock domain, from `--clock` or the `clocks` attribute of devices.nix.
@@ -214,10 +216,12 @@ class RiverClockPlan {
 
   /// Maps the plan onto the clocks genip builds: `sys` for the core,
   /// `fabric` when the bus runs from another source, and one domain for each
-  /// other clock a device uses. [coreClock] is the clock of the cores.
+  /// other clock a device uses. [coreClock] is the clock of the cores. A
+  /// device on a clock of the bus source gets no clock, which is the fabric
+  /// clock.
   RiverLoweredClocks lower({
     required String coreClock,
-    required List<Device> devices,
+    required List<HarborDeviceSpec> devices,
   }) {
     if (!specs.containsKey(coreClock)) {
       throw ArgumentError(
@@ -240,38 +244,24 @@ class RiverClockPlan {
         );
       }
     }
-    final out = <Device>[];
+    final out = <HarborDeviceSpec>[];
     for (final d in devices) {
-      final named = d.params?.clock;
-      if (d.isMemoryBacked) {
-        if (named == null) {
-          out.add(d);
-          continue;
-        }
-        if (d.params?.clockFreq != null) {
-          throw ArgumentError(
-            'Device "${d.name}": give clock= or clockfreq=, not both',
-          );
-        }
-        if (!specs.containsKey(named)) {
-          throw ArgumentError(
-            'Device "${d.name}": clock "$named" is not defined',
-          );
-        }
-        out.add(_withParams(d, d.params!.withClock(clockFreq: hz(named))));
-        continue;
-      }
-      if (!RiverGenIpConfig.clockedTypes.contains(d.type)) {
-        if (named != null) {
-          throw ArgumentError(
-            'Device "${d.name}": type "${d.type}" does not take clock=. '
-            'Types that take it: ${RiverGenIpConfig.clockedTypes.join(', ')}.',
-          );
-        }
+      if (!d.values.containsKey('clock')) {
         out.add(d);
         continue;
       }
-      final clock = named ?? defaultClockOf(d.type);
+      final clocked = RiverGenIpConfig.clockedTypes.contains(d.type);
+      if (!clocked && d.clock != null) {
+        throw ArgumentError(
+          'Device "${d.name}": type "${d.type}" does not take clock=. '
+          'Types that take it: ${RiverGenIpConfig.clockedTypes.join(', ')}.',
+        );
+      }
+      final clock = d.clock ?? (clocked ? defaultClockOf(d.type) : null);
+      if (clock == null) {
+        out.add(d);
+        continue;
+      }
       if (!specs.containsKey(clock)) {
         throw ArgumentError(
           'Device "${d.name}": clock "$clock" is not defined',
@@ -279,7 +269,7 @@ class RiverClockPlan {
       }
       String? domain;
       if (sameSource(clock, 'bus')) {
-        domain = split ? 'fabric' : null;
+        domain = null;
       } else if (split && sameSource(clock, coreClock)) {
         throw ArgumentError(
           'Device "${d.name}": a device cannot run on the core clock when the '
@@ -302,11 +292,7 @@ class RiverClockPlan {
           );
         }
       }
-      final params = (d.params ?? const DeviceParams()).withClock(
-        clock: domain,
-        clockFreq: d.params?.clockFreq,
-      );
-      out.add(_withParams(d, params));
+      out.add(d.withValues({...d.values, 'clock': domain}));
     }
     return RiverLoweredClocks(
       coreHz: hz(coreClock),
@@ -316,16 +302,6 @@ class RiverClockPlan {
       notes: notes,
     );
   }
-
-  static Device _withParams(Device d, DeviceParams params) => Device(
-    name: d.name,
-    type: d.type,
-    address: d.address,
-    size: d.size,
-    board: d.board,
-    compatible: d.compatible,
-    params: params,
-  );
 }
 
 /// The result of [RiverClockPlan.lower].
@@ -333,7 +309,7 @@ class RiverLoweredClocks {
   final int coreHz;
   final Map<String, int> clocks;
   final Set<String> gated;
-  final List<Device> devices;
+  final List<HarborDeviceSpec> devices;
   final List<String> notes;
 
   const RiverLoweredClocks({

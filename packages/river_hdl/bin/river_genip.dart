@@ -45,8 +45,7 @@ Future<void> main(List<String> arguments) async {
           'scale=1/2/4. "bus" is required. Cores use "core" and devices use '
           '"periph" when these exist, else "bus". A device picks another with '
           'clock=<name>, for example --clock periph:freq=25000000 and '
-          '-d uart:0x10000000:ns16550a,clock=periph. A memory takes its rate '
-          'from its clock=<name>.',
+          '-d uart=uart:0x10000000:clock=periph.',
     )
     ..addOption(
       'osc-freq',
@@ -61,12 +60,13 @@ Future<void> main(List<String> arguments) async {
       // each device is its own -d flag.
       splitCommas: false,
       help:
-          'A device in the SoC: [name=]type:addr[:size][:board|compat][:key=val,...]. '
-          'Memory-backed regions (sram/flash/dram) need addr+size and may carry a '
-          'board + tuning params; MMIO peripherals (uart/clint/plic/gpio) need an '
-          'addr; pseudo-devices (usb-dfu/debug-jtag/flash-firmware) drive a '
-          'subsystem. Examples: sram:0x08000000:64K | uart:0x10000000:ns16550a | '
-          'dram:0x80000000:256M:arty-s7:clockfreq=200000000,train=hw | '
+          'A device in the SoC: [name=]type[:addr][:size][:key=val,...]. '
+          'Without a name, the name is the type and a count, such as uart0. '
+          'Memory types (sram/flash/dram/sdram/psram) need addr+size. MMIO '
+          'peripherals (uart/clint/plic/gpio/...) need an addr. usb-dfu, '
+          'debug-jtag and flash-firmware drive a subsystem. Examples: '
+          'sram:0x08000000:64K | uart=uart:0x10000000 | '
+          'dram:0x80000000:256M:part=arty-s7,train=hw | '
           'usb-dfu:0x0C000000:mode=software | debug-jtag | '
           'flash-firmware:0x100000:path=weir-fsbl.bin',
     )
@@ -221,7 +221,10 @@ Future<void> main(List<String> arguments) async {
   }
   final clocks = plan.lower(
     coreClock: coreClocks.single,
-    devices: args.multiOption('device').map(Device.parse).toList(),
+    devices: parseRiverDevices(
+      args.multiOption('device'),
+      board: args.option('board'),
+    ),
   );
   for (final note in clocks.notes) {
     print('note: $note');

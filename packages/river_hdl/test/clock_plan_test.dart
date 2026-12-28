@@ -1,10 +1,11 @@
+import 'package:harbor/harbor.dart';
 import 'package:river_hdl/river_hdl.dart';
 import 'package:test/test.dart';
 
 RiverClockPlan plan(List<String> specs) =>
     RiverClockPlan(specs.map(RiverClockSpec.parse));
 
-List<Device> devices(List<String> specs) => specs.map(Device.parse).toList();
+List<HarborDeviceSpec> devices(List<String> specs) => parseRiverDevices(specs);
 
 void main() {
   group('RiverClockSpec.parse', () {
@@ -96,7 +97,7 @@ void main() {
       ]).lower(coreClock: 'core', devices: devices(['uart:0x10000000']));
       expect(l.coreHz, 60000000);
       expect(l.clocks, isEmpty);
-      expect(l.devices.single.params?.clock, isNull);
+      expect(l.devices.single.clock, isNull);
     });
 
     test('a core on its own clock splits the fabric', () {
@@ -122,7 +123,7 @@ void main() {
               'plic:0x04000000',
             ]),
           );
-      final byType = {for (final d in l.devices) d.type: d.params?.clock};
+      final byType = {for (final d in l.devices) d.type: d.clock};
       expect(byType['uart'], 'periph');
       expect(byType['clint'], 'aon');
       expect(byType['plic'], isNull);
@@ -134,7 +135,7 @@ void main() {
         'bus:freq=60000000',
         'periph:from=bus',
       ]).lower(coreClock: 'bus', devices: devices(['uart:0x10000000']));
-      expect(l.devices.single.params?.clock, isNull);
+      expect(l.devices.single.clock, isNull);
       expect(l.clocks, isEmpty);
     });
 
@@ -154,16 +155,6 @@ void main() {
       expect(l.gated, {'sd'});
     });
 
-    test('a memory takes its rate from its clock', () {
-      final l = plan(['bus:freq=60000000', 'mem:freq=333333333']).lower(
-        coreClock: 'bus',
-        devices: devices(['dram:0x80000000:256M:arty-s7:clock=mem']),
-      );
-      expect(l.devices.single.params?.clockFreq, 333333333);
-      expect(l.devices.single.params?.clock, isNull);
-      expect(l.clocks, isEmpty);
-    });
-
     test('a device on the core clock in a split is rejected', () {
       expect(
         () => plan(['bus:freq=50000000', 'core:freq=60000000']).lower(
@@ -181,6 +172,10 @@ void main() {
           devices: devices(['plic:0x04000000:clock=x']),
         ),
         throwsArgumentError,
+      );
+      expect(
+        () => devices(['dram:0x80000000:256M:clock=mem']),
+        throwsFormatException,
       );
     });
   });

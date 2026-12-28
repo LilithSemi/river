@@ -7,9 +7,11 @@ import 'package:rohd_bridge/rohd_bridge.dart';
 import 'package:test/test.dart';
 
 // The estuary-v1-kc705 build of devices.nix with the ADV7511 display.
-// [dram] replaces the SPD DDR. [extra] adds device specs.
+// [dram] replaces the SPD DDR and [display] the display spec. [extra] adds
+// device specs.
 RiverGenIpConfig _estuary({
-  String dram = 'dram:0x80000000:1G:kc705:train=hw',
+  String dram = 'dram_2=dram:0x80000000:1G:train=hw',
+  String display = 'display=display:0x10006000:out=adv7511',
   List<String> extra = const [],
 }) => RiverGenIpConfig(
   name: 'estuary_v1',
@@ -20,24 +22,21 @@ RiverGenIpConfig _estuary({
   target: Target.parse('spartan7:xc7k325t:ffg900:speed=2'),
   boardName: 'kc705',
   bootProgram: 'xipboot',
-  devices: [
-    for (final spec in [
-      'flash:0x20000000:16M:kc705',
-      'sram:0x08000000:64K',
-      dram,
-      'clint:0x02000000',
-      'plic:0x04000000',
-      'uart:0x10000000:ns16550a',
-      'reset:0x10003000',
-      'watchdog:0x10004000',
-      'sdio:0x10001000:dma=true,samplefall=false,cd-inverted=true',
-      'debug-jtag:triggers=4,rcp=true',
-      'ethernet:0x10002000:phy=gmii',
-      'display:0x10006000:out=adv7511',
-      ...extra,
-    ])
-      Device.parse(spec),
-  ],
+  devices: parseRiverDevices([
+    'flash_0=flash:0x20000000:16M',
+    'sram_1=sram:0x08000000:64K',
+    dram,
+    'clint=clint:0x02000000',
+    'plic=plic:0x04000000',
+    'uart=uart:0x10000000',
+    'reset=reset:0x10003000',
+    'watchdog=watchdog:0x10004000',
+    'sdio=sdio:0x10001000:dma=true,samplefall=false',
+    'debug-jtag:triggers=4,rcp=true',
+    'eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx,ref-clock=eth_ref',
+    display,
+    ...extra,
+  ], board: 'kc705'),
   pins: [
     for (final spec in const [
       'clk=AD12 DIFF_SSTL15',
@@ -61,15 +60,15 @@ void main() {
 
   group('the display device spec', () {
     test('takes out=adv7511', () {
-      final d = Device.parse('display:0x10006000:out=adv7511');
+      final d = parseRiverDevices(['display:0x10006000:out=adv7511']).single;
       expect(d.type, 'display');
       expect(d.address, 0x10006000);
-      expect(d.params?.out, 'adv7511');
+      expect(d.get<String>('out'), 'adv7511');
     });
 
     test('rejects another output', () {
       expect(
-        () => Device.parse('display:0x10006000:out=bad'),
+        () => parseRiverDevices(['display:0x10006000:out=bad']),
         throwsA(
           isA<FormatException>().having(
             (e) => e.message,
@@ -82,27 +81,15 @@ void main() {
 
     test('rejects out= on another device type', () {
       expect(
-        () => Device.parse('uart:0x10000000:out=adv7511'),
-        throwsA(
-          isA<FormatException>().having(
-            (e) => e.message,
-            'message',
-            contains('Only display'),
-          ),
-        ),
+        () => parseRiverDevices(['uart:0x10000000:out=adv7511']),
+        throwsFormatException,
       );
     });
 
     test('rejects out=adv7511 with no address', () {
       expect(
-        () => Device.parse('display:out=adv7511'),
-        throwsA(
-          isA<FormatException>().having(
-            (e) => e.message,
-            'message',
-            contains('with out=adv7511 needs an address'),
-          ),
-        ),
+        () => parseRiverDevices(['display:out=adv7511']),
+        throwsFormatException,
       );
     });
   });
@@ -192,9 +179,9 @@ void main() {
 
   test('a device on the shared i2c controller window throws', () async {
     await expectLater(
-      _estuary(extra: ['gpio:0x10007800']).buildSoC(),
+      _estuary(extra: ['gpio=gpio:0x10007800']).buildSoC(),
       throwsA(
-        isA<ArgumentError>().having(
+        isA<StateError>().having(
           (e) => e.message.toString(),
           'message',
           allOf(contains('gpio'), contains('0x10007000')),
@@ -264,8 +251,11 @@ void main() {
 
     setUpAll(() async {
       dir = Directory.systemTemp.createTempSync('river_kc705_display_');
-      // A small on-chip dram, so the build does not need the SPD DDR.
-      soc = await _estuary(dram: 'dram:0x80000000:64K').buildSoC();
+      // A small on-chip sram, so the build does not need the SPD DDR.
+      soc = await _estuary(
+        dram: 'sram_2=sram:0x80000000:64K',
+        display: 'display=display:0x10006000:out=adv7511,memory=sram_2',
+      ).buildSoC();
       await soc.generateAll(dir);
       xdc = File('${dir.path}/estuary_v1.xdc').readAsStringSync();
       dts = File('${dir.path}/estuary_v1.dts').readAsStringSync();

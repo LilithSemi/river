@@ -13,13 +13,13 @@ RiverGenIpConfig _kc705(
   clockFrequency: 75000000,
   boardName: board,
   target: target,
-  devices: [
-    Device.parse('sram:0x08000000:64K'),
-    Device.parse('clint:0x02000000'),
-    Device.parse('plic:0x04000000'),
-    Device.parse('uart:0x10000000:ns16550a'),
-    Device.parse(debug),
-  ],
+  devices: parseRiverDevices([
+    'sram:0x08000000:64K',
+    'clint=clint:0x02000000',
+    'plic=plic:0x04000000',
+    'uart=uart:0x10000000',
+    debug,
+  ]),
 );
 
 String _node(String dts, String name) {
@@ -81,12 +81,12 @@ void main() {
 
   test('rcp=maybe throws and names rcp=true', () {
     expect(
-      () => Device.parse('debug-jtag:rcp=maybe'),
+      () => parseRiverDevices(['debug-jtag:rcp=maybe']),
       throwsA(
         isA<FormatException>().having(
           (e) => e.message,
           'message',
-          contains('rcp=true'),
+          contains('rcp'),
         ),
       ),
     );
@@ -96,8 +96,8 @@ void main() {
     await expectLater(
       _kc705('debug-jtag:rcp-addr=0x10020000').buildSoC(),
       throwsA(
-        isA<ArgumentError>().having(
-          (e) => e.message.toString(),
+        isA<Error>().having(
+          (e) => e.toString(),
           'message',
           contains('rcp=true'),
         ),
@@ -112,25 +112,21 @@ void main() {
         target: Target.parse('ecp5:lfe5u-85f:CABGA381:speed=8'),
       ).buildSoC(),
       throwsA(
-        isA<ArgumentError>().having(
-          (e) => e.message.toString(),
+        isA<Error>().having(
+          (e) => e.toString(),
           'message',
-          allOf(contains('rcp=true'), contains('Xilinx')),
+          allOf(contains('rcp'), contains('Xilinx')),
         ),
       ),
     );
   });
 
-  test('rcp-addr without a 0x prefix throws', () {
+  test('rcp-addr without a 0x prefix is a decimal number', () {
     expect(
-      () => Device.parse('debug-jtag:rcp=true,rcp-addr=10020000'),
-      throwsA(
-        isA<FormatException>().having(
-          (e) => e.message,
-          'message',
-          contains('0x prefix'),
-        ),
-      ),
+      parseRiverDevices([
+        'debug-jtag:rcp=true,rcp-addr=10020000',
+      ]).single.get<int>('rcp-addr'),
+      10020000,
     );
   });
 
@@ -138,11 +134,7 @@ void main() {
     await expectLater(
       _kc705('debug-jtag:rcp=true,rcp-addr=0x10020800').buildSoC(),
       throwsA(
-        isA<ArgumentError>().having(
-          (e) => e.message.toString(),
-          'message',
-          contains('4 KiB'),
-        ),
+        isA<Error>().having((e) => e.toString(), 'message', contains('4 KiB')),
       ),
     );
   });
@@ -151,8 +143,8 @@ void main() {
     await expectLater(
       _kc705('debug-jtag:rcp=true,rcp-addr=0x10000000').buildSoC(),
       throwsA(
-        isA<ArgumentError>().having(
-          (e) => e.message.toString(),
+        isA<Error>().having(
+          (e) => e.toString(),
           'message',
           contains('Overlapping'),
         ),

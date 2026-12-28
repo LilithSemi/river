@@ -128,13 +128,13 @@ void main() {
           cores: const ['rc1-n'],
           clockFrequency: 48000000,
           oscFrequencyOverride: 48000000,
-          devices: [
-            Device.parse('flash:0x20000000:16M'),
+          devices: parseRiverDevices([
+            'flash:0x20000000:16M',
             // 4K = 1024 words on this 32-bit bus, the most HarborSram builds
             // without a `target`. These tests assert fabric wiring, not capacity.
-            Device.parse('sram:0x80000000:4K'),
-            Device.parse('uart:0x10000000:ns16550a'),
-          ],
+            'sram:0x80000000:4K',
+            'uart=uart:0x10000000',
+          ]),
         );
         final soc = await config.buildSoC();
         await soc.build();
@@ -157,10 +157,10 @@ void main() {
         interconnect: 'axi',
         clockFrequency: 48000000,
         oscFrequencyOverride: 48000000,
-        devices: [
-          Device.parse('sram:0x80000000:4K'),
-          Device.parse('uart:0x10000000:ns16550a'),
-        ],
+        devices: parseRiverDevices([
+          'sram:0x80000000:4K',
+          'uart=uart:0x10000000',
+        ]),
       );
       final soc = await config.buildSoC();
       await soc.build();
