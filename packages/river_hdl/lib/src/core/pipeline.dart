@@ -163,6 +163,7 @@ class RiverPipeline extends Module {
     Logic? tvm,
     Logic? microcodeInvalidate,
     Logic? tw,
+    Logic? seipSoftware,
     Logic? fpEnabled,
     DataPortInterface? rdWrite1,
     DataPortInterface? memFetchRead1,
@@ -449,6 +450,9 @@ class RiverPipeline extends Module {
         ? null
         : addInput('microcodeInvalidate', microcodeInvalidate);
     final twIn = tw == null ? null : addInput('tw', tw);
+    final seipSoftwareIn = seipSoftware == null
+        ? null
+        : addInput('seipSoftware', seipSoftware);
     final fpEnabledIn = fpEnabled == null
         ? null
         : addInput('fpEnabled', fpEnabled);
@@ -1064,6 +1068,7 @@ class RiverPipeline extends Module {
               tsr: tsrIn,
               tvm: tvmIn,
               tw: twIn,
+              seipSoftware: seipSoftwareIn,
               fpEnabled: fpEnabledIn,
               staticInstructions: staticInstructions,
               fpRs1Port: fpRs1Port,
@@ -1137,6 +1142,7 @@ class RiverPipeline extends Module {
               tsr: tsrIn,
               tvm: tvmIn,
               tw: twIn,
+              seipSoftware: seipSoftwareIn,
               fpEnabled: fpEnabledIn,
               staticInstructions: staticInstructions,
               fpRs1Port: fpRs1Port,
@@ -2468,6 +2474,7 @@ class RiverPipeline extends Module {
           issueOp: iq.dispatchCsrOp,
           issueCsrAddr: iq.dispatchCsrAddr,
           flush: flushOrRedirect,
+          seipSoftware: seipSoftwareIn,
           xlen: mxlen.size,
           robTagBits: robTagBits,
         );

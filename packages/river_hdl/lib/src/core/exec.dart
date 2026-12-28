@@ -857,6 +857,21 @@ abstract class ExecutionUnit extends Module {
   }
 
   late final Logic _csrNoWrite;
+  late final Logic? _seipSoftware;
+
+  // mip.SEIP reads as the PLIC line OR the software bit, but a CSR write must
+  // use only the software bit. For csrrw, csrrs and csrrc the correct bit is
+  // the computed bit AND (rs1 bit 9 OR the software bit).
+  Logic _mipWriteData(Logic addr, Logic data, Logic src) {
+    final soft = _seipSoftware;
+    if (soft == null) return data;
+    return mux<Logic>(
+      addr.eq(Const(CsrAddress.mip.address, width: addr.width)),
+      data.withSet(9, data[9] & (src[9] | soft)),
+      data,
+    );
+  }
+
   Logic get fpFlags => output('fpFlags');
   Logic get done => output('done');
   Logic get valid => output('valid');
@@ -960,6 +975,8 @@ abstract class ExecutionUnit extends Module {
     Logic? chainOk,
     Logic? tw,
     Logic? fpEnabled,
+    // The software-writable mip.SEIP bit, without the PLIC line.
+    Logic? seipSoftware,
     // Floating-point register ports. The FP register file belongs in the core
     // module next to the integer file, which is where the device target is
     // known and where a BRAM backend can be selected. When these are supplied
@@ -1243,6 +1260,9 @@ abstract class ExecutionUnit extends Module {
       microcodeInvalidate ?? Const(0),
     );
     final twIn = addInput('tw', tw ?? Const(0));
+    _seipSoftware = seipSoftware == null
+        ? null
+        : addInput('seipSoftware', seipSoftware);
     final fpEnabledIn = addInput('fpEnabled', fpEnabled ?? Const(1));
     final instructionRm = fields['funct3'] ?? Const(0, width: 3);
     _csrNoWrite =
@@ -2746,6 +2766,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     super.readGuess2,
     super.chainOk,
     super.tw,
+    super.seipSoftware,
     super.fpEnabled,
     super.fpRs1Port,
     super.fpRs2Port,
@@ -5669,7 +5690,8 @@ class DynamicExecutionUnit extends ExecutionUnit {
                             then: [_stepNext(mopStep), microcodeRead.en < 0],
                           ),
                           csrWrite.addr < csrAddr!,
-                          csrWrite.data < csrSource,
+                          csrWrite.data <
+                              _mipWriteData(csrAddr, csrSource, rs1),
                           // A satp write switches the address space. Both L1
                           // caches are tagged by VIRTUAL address, so every line
                           // they hold now names different memory. Pulse the same
@@ -5919,6 +5941,7 @@ class StaticExecutionUnit extends ExecutionUnit {
     super.tsr,
     super.tvm,
     super.tw,
+    super.seipSoftware,
     super.fpEnabled,
     super.fpRs1Port,
     super.fpRs2Port,
@@ -8324,7 +8347,12 @@ class StaticExecutionUnit extends ExecutionUnit {
                         orElse: [
                           csrWrite.en < ~csrNoWrite,
                           csrWrite.addr < wrCsrAddr,
-                          csrWrite.data < readSource(mop.source),
+                          csrWrite.data <
+                              _mipWriteData(
+                                wrCsrAddr,
+                                readSource(mop.source),
+                                rs1,
+                              ),
                           mopStep <
                               mopStep +
                                   mux<Logic>(

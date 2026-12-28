@@ -591,6 +591,9 @@ class RiscVCsrFile extends Module {
     // path) carries the OR while the register itself keeps only the software
     // bit. The backdoor writer below therefore starts from the RAW value.
     mip <= _mipWithSei(_mipRaw);
+    if (_seiPendingIn != null) {
+      addOutput('seipSoftware') <= _mipRaw[9];
+    }
     mideleg <=
         _csrTop.getBackdoorPortsByAddr(0, CsrAddress.mideleg.address).rdData!;
     medeleg <=
@@ -2336,6 +2339,10 @@ class RiscVCsrFile extends Module {
   Logic get mstatus => output('mstatus');
   Logic get mie => output('mie');
   Logic get mip => output('mip');
+
+  /// The software-writable mip.SEIP bit, without the PLIC line. Null when the
+  /// core has no PLIC supervisor line, as SEIP then reads as the register.
+  Logic? get seipSoftware => tryOutput('seipSoftware');
   Logic get mtvec => output('mtvec');
   Logic get mscratch =>
       _csrTop.getBackdoorPortsByAddr(0, CsrAddress.mscratch.address).rdData!;

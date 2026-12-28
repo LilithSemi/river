@@ -1,4 +1,5 @@
 import 'package:rohd/rohd.dart';
+import 'package:river/river.dart' show CsrAddress;
 import '../data_port.dart';
 
 /// CSR functional unit.
@@ -28,6 +29,8 @@ class CsrUnit extends Module {
     required Logic issueOp,
     required Logic issueCsrAddr,
     required Logic flush,
+    // The software-writable mip.SEIP bit, without the PLIC line.
+    Logic? seipSoftware,
     this.xlen = 64,
     int robTagBits = 7,
     super.name = 'csr_unit',
@@ -112,6 +115,19 @@ class CsrUnit extends Module {
       'csrWriteNoOp',
     );
 
+    // mip.SEIP reads as the PLIC line OR the software bit, but the write must use
+    // only the software bit. The correct bit is the computed bit AND (rs1 bit 9
+    // OR the software bit).
+    var writeVal = newCsrVal;
+    if (seipSoftware != null) {
+      seipSoftware = addInput('seip_software', seipSoftware);
+      writeVal = mux<Logic>(
+        savedAddr.eq(Const(CsrAddress.mip.address, width: 12)),
+        newCsrVal.withSet(9, newCsrVal[9] & (savedSrc[9] | seipSoftware)),
+        newCsrVal,
+      );
+    }
+
     Sequential(clk, [
       If(
         reset | flush,
@@ -192,7 +208,7 @@ class CsrUnit extends Module {
                             state < stateWrite,
                             csrWrite.en < 1,
                             csrWrite.addr < savedAddr,
-                            csrWrite.data < newCsrVal,
+                            csrWrite.data < writeVal,
                           ],
                         ),
                       ],

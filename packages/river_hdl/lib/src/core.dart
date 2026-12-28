@@ -2212,6 +2212,7 @@ class RiverCore extends BridgeModule {
       tsr: csrs != null && config.hasSupervisor ? csrs.mstatus[22] : null,
       tvm: csrs != null && config.hasSupervisor ? csrs.mstatus[20] : null,
       tw: csrs != null && config.hasSupervisor ? csrs.mstatus[21] : null,
+      seipSoftware: csrs?.seipSoftware,
       fpEnabled: csrs?.hasFcsr == true
           ? csrs!.mstatus.slice(14, 13).or()
           : null,
