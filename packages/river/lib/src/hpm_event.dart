@@ -46,7 +46,46 @@ enum RiscVHpmEvent {
   branchTaken(9),
 
   /// Traps taken, which includes interrupts.
-  trapTaken(10);
+  trapTaken(10),
+
+  /// Cycles where ID waits for a result that EX gives only in MEM.
+  loadUseStall(11),
+
+  /// Cycles where the access of the op in MEM is not complete.
+  memoryWaitCycle(12),
+
+  /// Cycles where ID gets no op from IF and does not stall.
+  fetchBubbleCycle(13),
+
+  /// Conditional branches that EX sends to a new pc.
+  branchRedirect(14),
+
+  /// jal and jalr that EX sends to a new pc.
+  jumpRedirect(15),
+
+  /// Cycles of the long-op unit for a multiply or a divide.
+  longOpMulDivCycle(16),
+
+  /// Cycles of the long-op unit for a CSR access.
+  longOpCsrCycle(17),
+
+  /// Cycles of the long-op unit for an atomic.
+  longOpAmoCycle(18),
+
+  /// Cycles of the long-op unit for a floating-point op.
+  longOpFpCycle(19),
+
+  /// Cycles of the long-op unit for a trap or an interrupt.
+  longOpTrapCycle(20),
+
+  /// Cycles of the long-op unit for all other ops.
+  longOpOtherCycle(21),
+
+  /// Cycles where a store waits in MEM because the store buffer is full.
+  storeBufferFullCycle(22),
+
+  /// Load-use stalls where the only use is the data of a store.
+  loadUseStoreDataStall(23);
 
   const RiscVHpmEvent(this.selector);
 

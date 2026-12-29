@@ -32,6 +32,23 @@ class InOrderPipeline extends RiverCommitPipeline {
   late final InOrderHazard hazard;
   late final InOrderLongOp longOp;
 
+  /// The counter events of this pipeline and the output that gives each.
+  static const perfEvents = <RiscVHpmEvent, String>{
+    RiscVHpmEvent.loadUseStall: 'perf_load_use',
+    RiscVHpmEvent.memoryWaitCycle: 'perf_mem_wait',
+    RiscVHpmEvent.fetchBubbleCycle: 'perf_fetch_bubble',
+    RiscVHpmEvent.branchRedirect: 'perf_branch_redirect',
+    RiscVHpmEvent.jumpRedirect: 'perf_jump_redirect',
+    RiscVHpmEvent.longOpMulDivCycle: 'perf_long_muldiv',
+    RiscVHpmEvent.longOpCsrCycle: 'perf_long_csr',
+    RiscVHpmEvent.longOpAmoCycle: 'perf_long_amo',
+    RiscVHpmEvent.longOpFpCycle: 'perf_long_fp',
+    RiscVHpmEvent.longOpTrapCycle: 'perf_long_trap',
+    RiscVHpmEvent.longOpOtherCycle: 'perf_long_other',
+    RiscVHpmEvent.storeBufferFullCycle: 'perf_sb_full',
+    RiscVHpmEvent.loadUseStoreDataStall: 'perf_load_use_sd',
+  };
+
   /// The owner of the MEM data port: 0 none, 1 the read side, 2 the store
   /// buffer.
   late final Logic portOwner;
@@ -436,6 +453,7 @@ class InOrderPipeline extends RiverCommitPipeline {
       idFetchFault: id.fetchFault,
       idFetchAccessFault: id.fetchAccessFault,
       idFetchFaultTval: id.fetchFaultTval,
+      idLongClass: id.longClass,
       exValid: ex.valid,
       memValid: mem.valid,
       wbValid: wb.valid,
@@ -523,6 +541,7 @@ class InOrderPipeline extends RiverCommitPipeline {
       longOpInId: lo.longOpInId,
       olderInFlight: lo.olderInFlight,
       redirect: ex.redirect,
+      idIsStore: id.isStore,
     );
     holdEx <= hazard.holdEx;
     stallId <= hazard.stallId;
@@ -581,6 +600,20 @@ class InOrderPipeline extends RiverCommitPipeline {
     if (csrIntent) {
       addOutput('csrWriteKind', width: 2) <= lo.output('csr_write_kind');
       addOutput('csrOperand', width: w) <= lo.output('csr_operand');
+    }
+
+    final running = lo.state.eq(Const(InOrderLongOp.stateRun, width: 2));
+    final pureLoadUse =
+        hazard.loadUse & ~hazard.memWait & ~hazard.drainForLongOp;
+    addOutput('perf_load_use') <= pureLoadUse;
+    addOutput('perf_load_use_sd') <= pureLoadUse & hazard.loadUseStoreData;
+    addOutput('perf_mem_wait') <= hazard.memWait;
+    addOutput('perf_fetch_bubble') <= ~fetch.valid & ~stallId & running;
+    addOutput('perf_branch_redirect') <= redirectGo & ex.isBranch;
+    addOutput('perf_jump_redirect') <= redirectGo & ex.isJump;
+    addOutput('perf_sb_full') <= mem.sbFullWait;
+    for (final n in ['muldiv', 'csr', 'amo', 'fp', 'trap', 'other']) {
+      addOutput('perf_long_$n') <= lo.output('perf_long_$n');
     }
   }
 }

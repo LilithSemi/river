@@ -61,6 +61,9 @@ class InOrderMemStage extends Module {
 
   Logic get sbEmpty => output('sb_empty');
   Logic get sbFull => output('sb_full');
+
+  /// A store waits in MEM because the store buffer is full.
+  Logic get sbFullWait => output('sb_full_wait');
   Logic get drainBusError => output('drain_bus_error');
   Logic get drainBusErrorAddr => output('drain_bus_error_addr');
 
@@ -283,6 +286,7 @@ class InOrderMemStage extends Module {
     addOutput('read_size', width: 3) <= size.zeroExtend(3);
     addOutput('sb_empty') <= sb.empty;
     addOutput('sb_full') <= sb.full;
+    addOutput('sb_full_wait') <= storeOp & ~storeFault & sb.full;
     addOutput('drain_bus_error') <= sb.drainBusError;
     addOutput('drain_bus_error_addr', width: w) <= sb.drainBusErrorAddr;
   }

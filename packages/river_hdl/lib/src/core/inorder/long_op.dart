@@ -5,6 +5,7 @@ import '../../data_port.dart';
 import '../../microcode_rom.dart';
 import '../decoder.dart';
 import '../exec.dart';
+import 'id_stage.dart';
 
 /// The long-op unit of the in-order pipeline. It drains the pipeline, then
 /// gives the register file, CSR and data ports to the microcode engine for an
@@ -80,6 +81,7 @@ class InOrderLongOp extends Module {
     required Logic idFetchFault,
     required Logic idFetchAccessFault,
     required Logic idFetchFaultTval,
+    Logic? idLongClass,
     required Logic exValid,
     required Logic memValid,
     required Logic wbValid,
@@ -170,6 +172,10 @@ class InOrderLongOp extends Module {
     idFetchFault = inp('id_fetch_fault', idFetchFault);
     idFetchAccessFault = inp('id_fetch_access_fault', idFetchAccessFault);
     idFetchFaultTval = inp('id_fetch_fault_tval', idFetchFaultTval, w);
+    final idClass = idLongClass == null
+        ? Const(InOrderLongClass.other, width: InOrderLongClass.width)
+        : inp('id_long_class', idLongClass, InOrderLongClass.width);
+    final cls = Logic(name: 'long_class_r', width: InOrderLongClass.width);
     exValid = inp('ex_valid', exValid);
     memValid = inp('mem_valid', memValid);
     wbValid = inp('wb_valid', wbValid);
@@ -508,6 +514,19 @@ class InOrderLongOp extends Module {
 
     addOutput('state', width: 2) <= state;
     addOutput('grant') <= sel;
+    // The unit is busy from the drain to the commit of its op.
+    final busy = (isDrain | isGrant).named('long_busy');
+    for (final (n, c) in [
+      ('muldiv', InOrderLongClass.mulDiv),
+      ('csr', InOrderLongClass.csr),
+      ('amo', InOrderLongClass.amo),
+      ('fp', InOrderLongClass.fp),
+      ('trap', InOrderLongClass.trap),
+      ('other', InOrderLongClass.other),
+    ]) {
+      addOutput('perf_long_$n') <=
+          busy & cls.eq(Const(c, width: InOrderLongClass.width));
+    }
     addOutput('drain_req') <= ~isRun;
     addOutput('halted') <= isHalted;
     addOutput('halt_take') <= takeHalt;
@@ -532,6 +551,7 @@ class InOrderLongOp extends Module {
           pendTval < 0,
           pendPc < 0,
           dpcR < 0,
+          cls < 0,
         ],
         orElse: [
           If(
@@ -545,6 +565,17 @@ class InOrderLongOp extends Module {
           ),
           If(commit, then: [trapPend < 0]),
           If(isRun & want, then: [state < stateDrain]),
+          If(
+            isRun & want,
+            then: [
+              cls <
+                  mux<Logic>(
+                    wbTrapReq | irq | idTrapTag,
+                    Const(InOrderLongClass.trap, width: InOrderLongClass.width),
+                    idClass,
+                  ),
+            ],
+          ),
           If(takeGrant, then: [state < stateGrant, sel < 1]),
           If(takeHalt, then: [state < stateHalted, dpcR < idPc]),
           If(commit | idle | resumeGo, then: [state < stateRun, sel < 0]),

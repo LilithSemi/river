@@ -9,6 +9,44 @@ import 'stage_reg.dart';
 /// The ways the in-order pipeline runs an operation.
 enum InOrderOpKind { alu, lui, auipc, branch, jal, jalr, load, store }
 
+/// The classes of long op that the performance counters count apart.
+abstract final class InOrderLongClass {
+  static const other = 0, mulDiv = 1, csr = 2, amo = 3, fp = 4, trap = 5;
+  static const width = 3;
+
+  static const _mulDivOps = {
+    'mul',
+    'mulh',
+    'mulhsu',
+    'mulhu',
+    'mulw',
+    'div',
+    'divu',
+    'rem',
+    'remu',
+    'divw',
+    'divuw',
+    'remw',
+    'remuw',
+  };
+
+  /// The class of the op [mnemonic] when it runs as a long op.
+  static int of(String mnemonic) {
+    if (_mulDivOps.contains(mnemonic)) return mulDiv;
+    if (mnemonic.startsWith('csr')) return csr;
+    if (mnemonic.startsWith('amo') ||
+        mnemonic.startsWith('lr.') ||
+        mnemonic.startsWith('sc.')) {
+      return amo;
+    }
+    if ((mnemonic.startsWith('f') && !mnemonic.startsWith('fence')) ||
+        mnemonic.startsWith('c.f')) {
+      return fp;
+    }
+    return other;
+  }
+}
+
 /// The decode stage of the in-order pipeline. It holds the IF/ID register,
 /// decodes the instruction and reads the register file.
 ///
@@ -158,6 +196,9 @@ class InOrderIdStage extends Module {
   /// A fetch fault or an illegal word. The op must drain the pipeline like
   /// a long op before its trap, so OR this into the hazard longOpInId.
   Logic get trapTag => output('trap_tag');
+
+  /// The [InOrderLongClass] of the decoded op. It is not valid-qualified.
+  Logic get longClass => output('long_class');
 
   /// The register file data, 0 when the operation does not read it.
   Logic get rs1Data => output('rs1_data');
@@ -355,6 +396,28 @@ class InOrderIdStage extends Module {
     addOutput('is_long_op') <= good & ~pipe;
     addOutput('illegal') <= ok & ~dec.valid;
     addOutput('trap_tag') <= v & (fault | access | ~dec.valid);
+
+    final kClass = Logic(name: 'k_long_class', width: InOrderLongClass.width);
+    final classItems = <CaseItem>[];
+    for (final opIndex in {
+      for (final p in microcode.decodeLookup.values) p.opIndex,
+    }) {
+      final c = InOrderLongClass.of(microcode.execLookup[opIndex]!.mnemonic);
+      if (c == InOrderLongClass.other) continue;
+      classItems.add(
+        CaseItem(Const(opIndex, width: dec.index.width), [
+          kClass < Const(c, width: InOrderLongClass.width),
+        ]),
+      );
+    }
+    Combinational([
+      Case(
+        dec.index,
+        classItems,
+        defaultItem: [kClass < Const(0, width: InOrderLongClass.width)],
+      ),
+    ]);
+    addOutput('long_class', width: InOrderLongClass.width) <= kClass;
 
     r1.en <= uses1;
     r2.en <= uses2;

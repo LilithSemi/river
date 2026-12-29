@@ -46,6 +46,15 @@ class InOrderHazard extends Module {
   /// A long op is in ID and waits for the older instructions to retire.
   Logic get drainForLongOp => output('drain_for_long_op');
 
+  /// ID waits for a result that EX gives only in MEM.
+  Logic get loadUse => output('load_use');
+
+  /// The MEM access holds the pipeline.
+  Logic get memWait => output('mem_wait');
+
+  /// A load-use stall where the only use is the data of a store in ID.
+  Logic get loadUseStoreData => output('load_use_store_data');
+
   InOrderHazard({
     required Logic idRs1,
     required Logic idRs2,
@@ -63,6 +72,7 @@ class InOrderHazard extends Module {
     required Logic longOpInId,
     required Logic olderInFlight,
     required Logic redirect,
+    Logic? idIsStore,
     super.name = 'inorder_hazard',
   }) : super(definitionName: 'InOrderHazard') {
     idRs1 = addInput('id_rs1', idRs1, width: 5);
@@ -120,6 +130,11 @@ class InOrderHazard extends Module {
                 exRd.neq(0) &
                 ((idUsesRs1 & idRs1.eq(exRd)) | (idUsesRs2 & idRs2.eq(exRd))))
             .named('load_use');
+    final storeIn = idIsStore == null
+        ? Const(0)
+        : addInput('id_is_store', idIsStore);
+    final useAddr = (idUsesRs1 & idRs1.eq(exRd)).named('use_addr');
+    final useData = (idUsesRs2 & idRs2.eq(exRd)).named('use_data');
     final memWait = (memAccessWait & ~memTrap).named('mem_wait');
     final drain = (longOpInId & olderInFlight).named('drain');
     final stall = (loadUse | drain | memWait).named('stall');
@@ -137,5 +152,8 @@ class InOrderHazard extends Module {
     flushMem <= memTrap;
     bubbleWb <= memWait;
     drainForLongOp <= drain;
+    addOutput('load_use') <= loadUse;
+    addOutput('mem_wait') <= memWait;
+    addOutput('load_use_store_data') <= loadUse & storeIn & useData & ~useAddr;
   }
 }

@@ -74,6 +74,12 @@ class InOrderExStage extends Module {
   Logic get writesRd => output('writes_rd');
   Logic get isLoad => output('is_load');
   Logic get isStore => output('is_store');
+
+  /// A conditional branch.
+  Logic get isBranch => output('is_branch');
+
+  /// jal or jalr.
+  Logic get isJump => output('is_jump');
   Logic get memSize => output('mem_size');
   Logic get memUnsigned => output('mem_unsigned');
   Logic get illegal => output('illegal');
@@ -255,6 +261,8 @@ class InOrderExStage extends Module {
     addOutput('writes_rd') <= v & f('writes_rd');
     addOutput('is_load') <= v & f('is_load');
     addOutput('is_store') <= v & f('is_store');
+    addOutput('is_branch') <= v & f('is_branch');
+    addOutput('is_jump') <= v & (jal | jalr);
     addOutput('mem_size', width: 2) <= size;
     addOutput('mem_unsigned') <= f('mem_unsigned');
     addOutput('illegal') <= v & f('illegal');

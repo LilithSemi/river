@@ -1705,6 +1705,13 @@ class RiverCore extends BridgeModule {
     final csrOperand = csrIntent
         ? Logic(name: 'csrOperand', width: xlen)
         : null;
+    // The five stage events. They exist only on the five stage build, so the
+    // single stage CSR file keeps its ports.
+    final fivePerf = <RiscVHpmEvent, Logic>{
+      if (five)
+        for (final e in InOrderPipeline.perfEvents.keys)
+          e: Logic(name: 'fivePerf_${e.name}'),
+    };
 
     final csrs = config.hasCsrs
         ? RiscVCsrFile(
@@ -1783,6 +1790,7 @@ class RiverCore extends BridgeModule {
                       RiscVHpmEvent.trapTaken: csrTrapActive,
                     RiscVHpmEvent.decodeCycle: perfDecode,
                     RiscVHpmEvent.executeCycle: perfExecute,
+                    ...fivePerf,
                   },
             hasPaging: config.mmu.hasPaging,
             hasMxr: config.mmu.hasMakeExecutableReadable,
@@ -2589,6 +2597,9 @@ class RiverCore extends BridgeModule {
             mux<Logic>(dbgCsrSel, input('debug_reg_write').zeroExtend(2), kind);
         csrOperand! <= mux<Logic>(dbgCsrSel, dbgRegWdata!, operand);
       }
+    }
+    for (final e in fivePerf.entries) {
+      e.value <= pipeline.output(InOrderPipeline.perfEvents[e.key]!);
     }
 
     // Legacy L1 caches sit in FRONT of the MMU, so they are indexed and tagged by
