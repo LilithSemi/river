@@ -103,6 +103,10 @@ class RiverPhysicalL1 extends Module {
     // High for an exclusive data access. It goes around the data cache and
     // the store slot, and the bus output `lock` is high for it.
     Logic? exclusive,
+    // A second data port for loads, straight to the data cache. The MMU
+    // uses it only while the main port is idle.
+    Logic? loadValid,
+    Logic? loadAddr,
   }) {
     // The address can be narrower than a data word. The caches have ports
     // of the data width, so an address is extended for them.
@@ -205,6 +209,14 @@ class RiverPhysicalL1 extends Module {
         ~walk &
         fetch;
     final cacheableD = cacheableLine(config.d!.lineSize, executable: false);
+    final loadV = loadValid == null ? null : addInput('load_valid', loadValid);
+    final loadA = loadValid == null
+        ? null
+        : addInput('load_addr', loadAddr!, width: aw);
+    if (loadA != null) {
+      addOutput('load_cacheable') <=
+          cacheableLine(config.d!.lineSize, executable: false, at: loadA);
+    }
     final excl = exclusive == null
         ? Const(0)
         : addInput('exclusive', exclusive);
@@ -294,11 +306,15 @@ class RiverPhysicalL1 extends Module {
     );
     dcache.input('clk').srcConnection! <= clk;
     dcache.input('reset').srcConnection! <= reset;
-    dcache.input('req_addr').srcConnection! <= addr;
-    dcache.input('req_valid').srcConnection! <= valid & selectD;
-    dcache.input('req_write').srcConnection! <= write;
+    dcache.input('req_addr').srcConnection! <=
+        (loadV == null ? addr : mux<Logic>(loadV, loadA!, addr));
+    dcache.input('req_valid').srcConnection! <=
+        (loadV == null ? valid & selectD : loadV | (valid & selectD));
+    dcache.input('req_write').srcConnection! <=
+        (loadV == null ? write : write & ~loadV);
     dcache.input('req_data').srcConnection! <= data;
-    dcache.input('req_size').srcConnection! <= size;
+    dcache.input('req_size').srcConnection! <=
+        (loadV == null ? size : mux<Logic>(loadV, Const(3, width: 3), size));
     // An exclusive store does not go through the data cache, so its line must
     // leave the cache. With no snoop port the bypass store flushes the cache.
     // With the snoop port the stage sends the line as an invalidate in a
@@ -666,6 +682,12 @@ class RiverPhysicalL1 extends Module {
     addOutput('stores_idle') <= ~storeLive & ~slotValid & ~(active & busWrite);
     final dOk = dcache.respValid & ~orphan;
     final dErr = dcache.respFault & ~orphan;
+    if (loadV != null) {
+      addOutput('load_ack') <= loadV & dOk;
+      addOutput('load_error') <= loadV & dErr;
+      // The data cache gives the addressed bytes at bit 0.
+      addOutput('load_data', width: xlen) <= dcache.respData;
+    }
     final bypassDone = done & owner.eq(0);
     final answered = Logic(name: 'memoryAnswered');
     addOutput('response_ack') <=
@@ -704,7 +726,11 @@ class RiverPhysicalL1 extends Module {
     addOutput('perf_i_stall') <= fetchWait;
     addOutput('perf_d_access') <= dcache.perfAccess;
     addOutput('perf_d_miss') <= dcache.perfMiss;
-    addOutput('perf_d_stall') <= valid & ~(fetch & ~walk) & ~answered;
+    var dataWait = valid & ~(fetch & ~walk) & ~answered;
+    if (loadV != null) {
+      dataWait |= loadV & ~(dcache.respValid | dcache.respFault);
+    }
+    addOutput('perf_d_stall') <= dataWait;
 
     addOutput('cyc') <= active & ~aborted;
     addOutput('len', width: harborL1MemLenWidth) <= busLen;

@@ -190,6 +190,7 @@ void main() {
         final withUse = await block(true);
         final noUse = await block(false);
         print('load-use cost ${withUse - noUse}');
+        expect(noUse, lessThanOrEqualTo(2.1));
         expect(withUse - noUse, closeTo(1, 0.1));
       }, timeout: slow);
 

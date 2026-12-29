@@ -624,5 +624,8 @@ class InOrderPipeline extends RiverCommitPipeline {
     for (final n in ['muldiv', 'csr', 'amo', 'fp', 'trap', 'other']) {
       addOutput('perf_long_$n') <= lo.output('perf_long_$n');
     }
+    // The address of the load in EX, for an early read of the data cache.
+    addOutput('early_load_valid') <= ex.isLoad;
+    addOutput('early_load_addr', width: w) <= ex.memAddr;
   }
 }

@@ -142,6 +142,10 @@ class RiverMmu extends Module {
     // High with a dport write request that only checks the store. The
     // answer comes with no bus access.
     Logic? dportProbe,
+    // The address of a load in the stage before the data request. The
+    // caches read their RAMs at it, so a hit can answer in its request cycle.
+    Logic? earlyLoadValid,
+    Logic? earlyLoadAddr,
     super.name = 'river_mmu',
   }) {
     final xlen = mmuConfig.mxlen.size;
@@ -905,6 +909,58 @@ class RiverMmu extends Module {
                 fastOk)
             .named('fastFetchWant');
 
+    // A cacheable load that needs no walk goes to the data cache on its own
+    // port. The arbiter takes a data read only when this port could not take
+    // it in the cycle before. It needs the fetch port, see l1Addr below.
+    final fastLoadOn = earlyLoadValid != null && fastFetch && earlyDataDone;
+    final earlyValidIn = fastLoadOn
+        ? addInput('early_load_valid', earlyLoadValid)
+        : null;
+    final earlyAddrIn = fastLoadOn
+        ? addInput('early_load_addr', earlyLoadAddr!, width: xlen)
+        : null;
+    final fastLoadCacheable = Logic(name: 'fastLoadCacheable');
+    final fastLoadAck = Logic(name: 'fastLoadAck');
+    final fastLoadErr = Logic(name: 'fastLoadErr');
+    final fastLoadData = Logic(name: 'fastLoadData', width: xlen);
+    Logic? fastLoadPa;
+    Logic? fastLoadTry;
+    Logic? slowDataEligR;
+    if (fastLoadOn) {
+      Logic xlate = Const(1);
+      fastLoadPa = dportAddr;
+      if (hasPaging) {
+        xlate = mux(dataPagingOn, dtlbHit & ~dtlbPermFault, Const(1));
+        fastLoadPa = mux(dataPagingOn & dtlbHit, dtlbPa, dportAddr);
+      }
+      if (narrow) xlate = xlate & ~highOf(fastLoadPa);
+      fastLoadTry = Logic(name: 'fastLoadTry');
+      slowDataEligR = flop(
+        clk,
+        dportEn & ~dportWe & ~fastLoadTry,
+        reset: reset,
+      ).named('slowDataEligR');
+      final slowRead =
+          (~busActive & ~dpDoneR & dportEn & ~privStale & slowDataEligR).named(
+            'slowDataGrant',
+          );
+      fastLoadTry <=
+          (dportEn &
+              ~dportWe &
+              ~dpDoneR &
+              ~busActive &
+              ~privStale &
+              ~exclusiveIn &
+              (probeIn == null ? Const(1) : ~probeIn) &
+              (checkMisaligned ? ~restrictedIn : Const(1)) &
+              ~slowRead &
+              xlate &
+              fastLoadCacheable);
+    }
+    // A write never uses the fast port, so it does not wait for it.
+    Logic dataGrant(Logic c) =>
+        slowDataEligR == null ? c : c & (slowDataEligR | dportWe);
+
     Sequential(clk, [
       If(
         reset,
@@ -1400,16 +1456,18 @@ class RiverMmu extends Module {
                 // address first. The other requester can start in that cycle.
                 if (checkMisaligned && hasPaging)
                   Iff(
-                    ~busActive &
-                        ~dpDoneR &
-                        dportEn &
-                        ~privStale &
-                        restrictedIn &
-                        dataPagingOn &
-                        invalidLoadVa,
+                    dataGrant(
+                      ~busActive &
+                          ~dpDoneR &
+                          dportEn &
+                          ~privStale &
+                          restrictedIn &
+                          dataPagingOn &
+                          invalidLoadVa,
+                    ),
                     [dpDoneR < 1, dpValidR < 0, dpFaultR < 1, arbState < 0],
                   ),
-                Iff(~busActive & ~dpDoneR & dportEn & ~privStale, [
+                Iff(dataGrant(~busActive & ~dpDoneR & dportEn & ~privStale), [
                   if (checkMisaligned) restrictedR < restrictedIn,
                   if (reqProbe != null) reqProbe < probeIn!,
                   arbState < 1,
@@ -1671,12 +1729,20 @@ class RiverMmu extends Module {
     ifetchDone <= ifDoneR;
     ifetchValid <= ifValidR;
     ifetchRdata <= ifRdataR;
-    dportDone <= dpDoneR | dataNow;
-    dportValid <= dpValidR | dataNow;
+    // A fast load error is done with valid low and no page fault, so the
+    // requester sees an access fault.
+    if (fastLoadOn) {
+      dportDone <= dpDoneR | dataNow | fastLoadAck | fastLoadErr;
+      dportValid <= dpValidR | dataNow | fastLoadAck;
+      dportRdata <= mux(fastLoadTry!, fastLoadData, dpRdataR);
+    } else {
+      dportDone <= dpDoneR | dataNow;
+      dportValid <= dpValidR | dataNow;
+      dportRdata <= dpRdataR;
+    }
     // The registered part of the done, for a requester that must not wait
     // on the early store done.
     addOutput('dport_done_reg') <= dpDoneR & dpValidR;
-    dportRdata <= dpRdataR;
     dportFault <= dpFaultR;
     ifetchFault <= ifFaultR;
     dportFaultGuest <= dpFaultGuestR;
@@ -1704,19 +1770,35 @@ class RiverMmu extends Module {
               If(arbState.eq(2), then: [fetchPage < adrR.getRange(pageBits)]),
             ],
           ),
+          if (fastLoadOn)
+            If(
+              fastLoadTry!,
+              then: [dataPage < lowOf(fastLoadPa!).getRange(pageBits)],
+            ),
         ], reset: reset);
         Logic guess(Logic paging, Logic page, Logic va) =>
             mux(paging, [page, va.getRange(0, pageBits)].swizzle(), lowOf(va));
         final dataNext = hasPaging
             ? guess(dataPagingOn, dataPage, dportAddr)
             : lowOf(dportAddr);
-        final fetchNext = hasPaging && translateFetch
+        Logic fetchNext() => hasPaging && translateFetch
             ? guess(fetchPagingOn, fetchPage, ifetchAddr)
             : lowOf(ifetchAddr);
+        final earlyNext = fastLoadOn
+            ? (hasPaging
+                  ? guess(dataPagingOn, dataPage, earlyAddrIn!)
+                  : lowOf(earlyAddrIn!))
+            : null;
+        // A fast load answers in its request cycle, and the fetch address can
+        // depend on that answer. So the fetch address must not get to the
+        // data cache. With the fetch port it has no use here.
+        final idleNext = earlyNext == null
+            ? fetchNext()
+            : mux(earlyValidIn!, earlyNext, dataNext);
         l1Addr = mux(
           cycR,
           adrR,
-          mux(dportEn & ~dpDoneR, dataNext, fetchNext),
+          mux(dportEn & ~dpDoneR, dataNext, idleNext),
         ).named('l1Addr');
       }
       final physical = RiverPhysicalL1(
@@ -1748,6 +1830,8 @@ class RiverMmu extends Module {
         fetchValid: fastFetch ? fastWant : null,
         fetchAddr: fastFetch ? lowOf(fastPa) : null,
         retryAddr: fastFetch && lateLaunch ? lowOf(walkAddr) : null,
+        loadValid: fastLoadTry,
+        loadAddr: fastLoadOn ? lowOf(fastLoadPa!) : null,
         storeDrain: storeDrain == null
             ? null
             : addInput('store_drain', storeDrain),
@@ -1771,6 +1855,12 @@ class RiverMmu extends Module {
         addOutput('fill_line', width: busBits) <= physical.output('fill_line');
       }
 
+      if (fastLoadOn) {
+        fastLoadCacheable <= physical.output('load_cacheable');
+        fastLoadAck <= physical.output('load_ack');
+        fastLoadErr <= physical.output('load_error');
+        fastLoadData <= physical.output('load_data');
+      }
       storeTaken <= physical.output('store_taken');
       addOutput('stores_idle') <= physical.output('stores_idle');
       if (fastFetch) {

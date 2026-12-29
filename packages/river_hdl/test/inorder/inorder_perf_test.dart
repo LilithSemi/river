@@ -56,10 +56,11 @@ void main() {
         o(RiscVHpmEvent.fetchBubbleCycle),
       ],
     );
-    // The loop branch goes to pc 4, in the middle of an 8 byte fetch block.
-    // IF restarts there with a bubble, so the add reaches ID with the load
-    // in MEM, and the first pair of the second pass is a memory wait.
-    expect(r.counts[o(RiscVHpmEvent.loadUseStall)], 31);
+    // A pair has no stall when the add reaches ID after the load left EX. In
+    // the first pass that occurs at the four instruction line misses. The
+    // loop branch goes to pc 4 and IF restarts with a bubble, so it also
+    // occurs for the first pair of the second pass.
+    expect(r.counts[o(RiscVHpmEvent.loadUseStall)], 27);
     expect(r.counts[o(RiscVHpmEvent.memoryWaitCycle)], greaterThan(0));
     expect(r.counts[o(RiscVHpmEvent.fetchBubbleCycle)], greaterThan(0));
     expect(r.counts[o(RiscVHpmEvent.loadUseStoreDataStall)], 0);
