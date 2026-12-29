@@ -5,7 +5,7 @@ import 'package:rohd/rohd.dart';
 import '../core_harness.dart';
 import '../matrix_encoders.dart';
 
-/// Configs and run helpers for core tests of the five stage pipeline.
+// Configs and run helpers for core tests of the five stage pipeline.
 
 HarborMmuConfig fiveMmu() => HarborMmuConfig(
   mxlen: RiscVMxlen.rv64,

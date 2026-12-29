@@ -197,7 +197,7 @@ class InOrderIdStage extends Module {
   /// a long op before its trap, so OR this into the hazard longOpInId.
   Logic get trapTag => output('trap_tag');
 
-  /// The [InOrderLongClass] of the decoded op. It is not valid-qualified.
+  /// The [InOrderLongClass] of the decoded op, or other while valid is 0.
   Logic get longClass => output('long_class');
 
   /// The register file data, 0 when the operation does not read it.
@@ -417,7 +417,8 @@ class InOrderIdStage extends Module {
         defaultItem: [kClass < Const(0, width: InOrderLongClass.width)],
       ),
     ]);
-    addOutput('long_class', width: InOrderLongClass.width) <= kClass;
+    addOutput('long_class', width: InOrderLongClass.width) <=
+        mux<Logic>(v, kClass, Const(0, width: InOrderLongClass.width));
 
     r1.en <= uses1;
     r2.en <= uses2;

@@ -514,8 +514,19 @@ class InOrderLongOp extends Module {
 
     addOutput('state', width: 2) <= state;
     addOutput('grant') <= sel;
-    // The unit is busy from the drain to the commit of its op.
+    // The unit is busy from the drain to the commit of its op. A drain counts
+    // as a trap when the unit takes a trap or an interrupt at its end.
     final busy = (isDrain | isGrant).named('long_busy');
+    final drainClass = mux<Logic>(
+      trapPend | wbTrapReq | irq | idTrapTag,
+      Const(InOrderLongClass.trap, width: InOrderLongClass.width),
+      idClass,
+    );
+    final busyClass = mux<Logic>(
+      isDrain,
+      drainClass,
+      cls,
+    ).named('long_busy_class');
     for (final (n, c) in [
       ('muldiv', InOrderLongClass.mulDiv),
       ('csr', InOrderLongClass.csr),
@@ -525,7 +536,7 @@ class InOrderLongOp extends Module {
       ('other', InOrderLongClass.other),
     ]) {
       addOutput('perf_long_$n') <=
-          busy & cls.eq(Const(c, width: InOrderLongClass.width));
+          busy & busyClass.eq(Const(c, width: InOrderLongClass.width));
     }
     addOutput('drain_req') <= ~isRun;
     addOutput('halted') <= isHalted;
@@ -565,17 +576,7 @@ class InOrderLongOp extends Module {
           ),
           If(commit, then: [trapPend < 0]),
           If(isRun & want, then: [state < stateDrain]),
-          If(
-            isRun & want,
-            then: [
-              cls <
-                  mux<Logic>(
-                    wbTrapReq | irq | idTrapTag,
-                    Const(InOrderLongClass.trap, width: InOrderLongClass.width),
-                    idClass,
-                  ),
-            ],
-          ),
+          If(takeGrant, then: [cls < idClass]),
           If(takeGrant, then: [state < stateGrant, sel < 1]),
           If(takeHalt, then: [state < stateHalted, dpcR < idPc]),
           If(commit | idle | resumeGo, then: [state < stateRun, sel < 0]),

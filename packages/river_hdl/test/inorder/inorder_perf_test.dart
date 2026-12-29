@@ -5,7 +5,12 @@ import 'package:test/test.dart';
 import '../matrix_encoders.dart';
 import 'five_harness.dart';
 
-/// The five stage events for the performance counters.
+// The five stage events for the performance counters.
+
+/// The pipeline output of [e]. The tests count through it, so they also
+/// check the event map.
+String o(RiscVHpmEvent e) => InOrderPipeline.perfEvents[e]!;
+
 void main() {
   const slow = Timeout(Duration(hours: 1));
 
@@ -43,12 +48,20 @@ void main() {
       b.end,
       init: {Register.x10: fiveDataBase},
       expect: {Register.x6: 42},
-      count: ['perf_load_use', 'perf_load_use_sd'],
+      count: [
+        o(RiscVHpmEvent.loadUseStall),
+        o(RiscVHpmEvent.loadUseStoreDataStall),
+        o(RiscVHpmEvent.memoryWaitCycle),
+        o(RiscVHpmEvent.fetchBubbleCycle),
+      ],
     );
-    // After the loop branch the use reaches ID late, so the load is in MEM
-    // and the first pair of the second pass is a memory wait.
-    expect(r.counts['perf_load_use'], 31);
-    expect(r.counts['perf_load_use_sd'], 0);
+    // The loop branch goes to pc 4, in the middle of an 8 byte fetch block.
+    // IF restarts there with a bubble, so the add reaches ID with the load
+    // in MEM, and the first pair of the second pass is a memory wait.
+    expect(r.counts[o(RiscVHpmEvent.loadUseStall)], 31);
+    expect(r.counts[o(RiscVHpmEvent.memoryWaitCycle)], greaterThan(0));
+    expect(r.counts[o(RiscVHpmEvent.fetchBubbleCycle)], greaterThan(0));
+    expect(r.counts[o(RiscVHpmEvent.loadUseStoreDataStall)], 0);
   }, timeout: slow);
 
   test('a store of a loaded value counts as a store data stall', () async {
@@ -63,11 +76,16 @@ void main() {
       b.p,
       b.end,
       init: {Register.x10: fiveDataBase},
-      count: ['perf_load_use', 'perf_load_use_sd', 'perf_sb_full'],
+      count: [
+        o(RiscVHpmEvent.loadUseStall),
+        o(RiscVHpmEvent.loadUseStoreDataStall),
+        o(RiscVHpmEvent.storeBufferFullCycle),
+      ],
     );
     // The first pair of the second pass is a memory wait, as above.
-    expect(r.counts['perf_load_use_sd'], 15);
-    expect(r.counts['perf_load_use'], 15);
+    expect(r.counts[o(RiscVHpmEvent.loadUseStoreDataStall)], 15);
+    expect(r.counts[o(RiscVHpmEvent.loadUseStall)], 15);
+    expect(r.counts[o(RiscVHpmEvent.storeBufferFullCycle)], 0);
   }, timeout: slow);
 
   test('jalr redirects count as jumps and a loop exit as a branch', () async {
@@ -84,24 +102,38 @@ void main() {
       p,
       end,
       expect: {Register.x6: 10},
-      count: ['perf_jump_redirect', 'perf_branch_redirect'],
+      count: [o(RiscVHpmEvent.jumpRedirect), o(RiscVHpmEvent.branchRedirect)],
     );
-    expect(r.counts['perf_jump_redirect'], 10);
-    expect(r.counts['perf_branch_redirect'], 1);
+    expect(r.counts[o(RiscVHpmEvent.jumpRedirect)], 10);
+    expect(r.counts[o(RiscVHpmEvent.branchRedirect)], 1);
   }, timeout: slow);
 
-  test('a csr read counts long op csr cycles', () async {
+  test('each long op class counts its own cycles', () async {
     final p = FiveProg();
+    final setTvec = p.emit(nop);
+    p.emit(csr(0x305, 9, 1, 0)); // csrw mtvec, x9
     p.emit(csr(0x340, 0, 2, 7)); // csrrs x7, mscratch, x0
+    p.emit(rtype(1, 10, 10, 0, 8)); // mul x8, x10, x10
+    p.emit(amo(0, 0, 10, 3, 11)); // amoadd.d x11, x0, (x10)
+    p.emit(0); // illegal, traps to mtvec
     final end = p.emit(nop);
+    p.words[setTvec] = iimm(end, 0, 0, 9); // addi x9, x0, end
+    p.dword(fiveDataBase, 5);
     final r = await runFive(
       p,
       end,
-      count: ['perf_long_csr', 'perf_long_other', 'perf_long_trap'],
+      init: {Register.x10: fiveDataBase},
+      count: [
+        for (final e in InOrderPipeline.perfEvents.keys)
+          if (e.name.startsWith('longOp')) o(e),
+      ],
     );
-    expect(r.counts['perf_long_csr'], greaterThan(0));
-    expect(r.counts['perf_long_other'], 0);
-    expect(r.counts['perf_long_trap'], 0);
+    expect(r.counts[o(RiscVHpmEvent.longOpCsrCycle)], greaterThan(0));
+    expect(r.counts[o(RiscVHpmEvent.longOpMulDivCycle)], greaterThan(0));
+    expect(r.counts[o(RiscVHpmEvent.longOpAmoCycle)], greaterThan(0));
+    expect(r.counts[o(RiscVHpmEvent.longOpTrapCycle)], greaterThan(0));
+    expect(r.counts[o(RiscVHpmEvent.longOpFpCycle)], 0);
+    expect(r.counts[o(RiscVHpmEvent.longOpOtherCycle)], 0);
   }, timeout: slow);
 
   test(
@@ -132,14 +164,18 @@ void main() {
     final p = FiveProg();
     p.emit(iimm(RiscVHpmEvent.loadUseStall.selector, 0, 0, 5));
     p.emit(csr(0x32A, 5, 1, 0)); // csrw mhpmevent10, x5
+    p.emit(iimm(RiscVHpmEvent.memoryWaitCycle.selector, 0, 0, 5));
+    p.emit(csr(0x324, 5, 1, 0)); // csrw mhpmevent4, x5
     for (var i = 0; i < 8; i++) {
       p.emit(load(0, 10, 3, 6)); // ld x6, 0(x10)
       p.emit(rtype(0, 6, 6, 0, 7)); // add x7, x6, x6
     }
     p.emit(csr(0xB0A, 0, 2, 20)); // csrr x20, mhpmcounter10
+    p.emit(csr(0xB04, 0, 2, 21)); // csrr x21, mhpmcounter4
     final end = p.emit(nop);
     p.dword(fiveDataBase, 3);
     final r = await runFive(p, end, init: {Register.x10: fiveDataBase});
     expect(regOf(r.core, 20), 8);
+    expect(regOf(r.core, 21), greaterThan(0));
   }, timeout: slow);
 }

@@ -604,7 +604,10 @@ class InOrderPipeline extends RiverCommitPipeline {
 
     final running = lo.state.eq(Const(InOrderLongOp.stateRun, width: 2));
     final pureLoadUse =
-        hazard.loadUse & ~hazard.memWait & ~hazard.drainForLongOp;
+        hazard.loadUse &
+        ~hazard.memWait &
+        ~hazard.drainForLongOp &
+        ~hazard.flushMem;
     addOutput('perf_load_use') <= pureLoadUse;
     addOutput('perf_load_use_sd') <= pureLoadUse & hazard.loadUseStoreData;
     addOutput('perf_mem_wait') <= hazard.memWait;
