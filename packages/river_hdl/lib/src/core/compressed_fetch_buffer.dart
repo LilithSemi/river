@@ -56,6 +56,15 @@ class CompressedFetchBuffer extends Module {
     // from a register. The redirect then has no path to the port address.
     bool launchOnRedirect = false,
     int? cacheLineBytes,
+    // A predictor gives a taken jump for the word at lookup_pc. The word
+    // keeps it, the next read goes to the target, and the head moves to the
+    // target after the jump.
+    bool predictedJumps = false,
+    int jumpTagBits = 1,
+    Logic? jumpHit,
+    Logic? jumpEnd,
+    Logic? jumpTarget,
+    Logic? jumpTag,
     this.depth = 4,
     super.name = 'compressed_fetch_buffer',
   }) : super(definitionName: 'CompressedFetchBuffer') {
@@ -65,6 +74,9 @@ class CompressedFetchBuffer extends Module {
         'launchOnRedirect',
         'needs preciseInOrder',
       );
+    }
+    if (predictedJumps && (!preciseInOrder || consume1 != null)) {
+      throw ArgumentError('predictedJumps needs preciseInOrder and one lane');
     }
     final minDepth = preciseInOrder && memRead.data.width == 64 ? 2 : 4;
     assert(
@@ -146,6 +158,36 @@ class CompressedFetchBuffer extends Module {
     final faultAddress = Logic(name: 'faultAddress', width: w);
     final faultIsAccess = Logic(name: 'faultIsAccess');
 
+    final hb = offW + 1;
+    final hitIn = predictedJumps ? addInput('jump_hit', jumpHit!) : null;
+    final endIn = predictedJumps
+        ? addInput('jump_end', jumpEnd!, width: hb)
+        : null;
+    final targetIn = predictedJumps
+        ? addInput('jump_target', jumpTarget!, width: w)
+        : null;
+    final tagIn = predictedJumps
+        ? addInput('jump_tag', jumpTag!, width: jumpTagBits)
+        : null;
+    List<Logic> perWord(String n, int width) => [
+      for (var i = 0; i < depth; i++) Logic(name: '$n$i', width: width),
+    ];
+    final wCut = predictedJumps ? perWord('cut_', 1) : null;
+    final wEnd = predictedJumps ? perWord('cut_end_', hb) : null;
+    final wTarget = predictedJumps ? perWord('cut_target_', w) : null;
+    final wTag = predictedJumps ? perWord('tag_', jumpTagBits) : null;
+    // The halfword where the next word that comes in is entered.
+    final enterOff = predictedJumps
+        ? Logic(name: 'enter_off', width: offW)
+        : null;
+    Logic atHead(List<Logic> xs) {
+      Logic r = xs[0];
+      for (var i = 1; i < depth; i++) {
+        r = mux(headIdx.eq(Const(i, width: ptrBits)), xs[i], r);
+      }
+      return r;
+    }
+
     Logic wordAtRel(int rel) {
       // wordArr[(head + rel) mod depth]
       final idx = (head + Const(rel, width: ptrBits + 1)).slice(ptrBits - 1, 0);
@@ -180,11 +222,22 @@ class CompressedFetchBuffer extends Module {
     final totalHalves = (wordCount.zeroExtend(8) << log2WHb).named(
       'total_halves',
     );
-    final availHalves = mux(
+    var availHalves = mux(
       wordCount.eq(0),
       Const(0, width: 8),
       totalHalves - headOff.zeroExtend(8),
-    ).named('avail_halves');
+    );
+    Logic? headCut;
+    if (predictedJumps) {
+      // A word with a jump ends after the jump. The next word is the target.
+      headCut = (atHead(wCut!) & wordCount.neq(0)).named('head_cut');
+      availHalves = mux(
+        headCut,
+        atHead(wEnd!).zeroExtend(8) - headOff.zeroExtend(8),
+        availHalves,
+      );
+    }
+    availHalves = availHalves.named('avail_halves');
     final validHalves = mux(
       availHalves.gt(4),
       Const(4, width: 3),
@@ -208,6 +261,23 @@ class CompressedFetchBuffer extends Module {
     valid1 <= aligner.valid1 & ~faultAtHead & enable;
     compressed1 <= aligner.compressed1;
     fetchFault <= faultAtHead & enable;
+    Logic? jump0;
+    if (predictedJumps) {
+      final headEnd = atHead(wEnd!);
+      jump0 =
+          (headCut! &
+                  aligner.valid0 &
+                  (headOff.zeroExtend(hb) + aligner.size0.zeroExtend(hb)).eq(
+                    headEnd,
+                  ))
+              .named('jump0');
+      addOutput('jump0') <= jump0 & enable;
+      addOutput('jump_target0', width: w) <= atHead(wTarget!);
+      addOutput('tag0', width: jumpTagBits) <= atHead(wTag!);
+      // An old entry can end inside the head instruction. The head then
+      // never becomes valid, so the stage refetches it.
+      addOutput('cut_bad') <= headCut & ~aligner.valid0 & ~faulted & enable;
+    }
     if (preciseInOrder) {
       output('fetch_access_fault') <= fetchFault & faultIsAccess;
       output('fetch_fault_tval') <= faultAddress;
@@ -233,6 +303,8 @@ class CompressedFetchBuffer extends Module {
       'new_head_off',
     );
 
+    final cutPop = predictedJumps ? (c0 & jump0!).named('cut_pop') : null;
+
     // -- Read engine (fill the word FIFO; held-en, response-attributed) -----
     final readDone = (memRead.done & memRead.valid).named('read_done');
     // The head-word read faulted (done AND not valid with `fault` set) while the
@@ -253,9 +325,19 @@ class CompressedFetchBuffer extends Module {
     var produceIn = reading & readDone & ~discard;
     if (!launchOnRedirect) produceIn = produceIn & ~redirect;
     final produce = (produceIn & enable & ~fifoFull).named('produce');
+    // The word that comes in now has a taken jump that the head reaches.
+    final cutNow = predictedJumps
+        ? (hitIn! & enterOff!.zeroExtend(hb).lt(endIn!)).named('cut_now')
+        : null;
     final nFetchPc = mux(
       produce,
-      fetchPc + Const(wordBytes, width: w),
+      cutNow == null
+          ? fetchPc + Const(wordBytes, width: w)
+          : mux(
+              cutNow,
+              targetIn! & alignMask,
+              fetchPc + Const(wordBytes, width: w),
+            ),
       fetchPc,
     ).named('n_fetch_pc');
 
@@ -278,11 +360,25 @@ class CompressedFetchBuffer extends Module {
       final pageEnd = pageSplit
           ? fetchPc.getRange((wordBytes - 1).bitLength, 12).and()
           : Const(0);
+      Logic relaunchOk(Logic base) {
+        if (cutNow == null) return base & nextLineReady & ~pageEnd;
+        // The page bits of the next address come from requestPc, so a
+        // target in another page starts from the register one cycle later.
+        final samePage = pageSplit
+            ? targetIn!.getRange(12).eq(fetchPc.getRange(12))
+            : Const(1);
+        return base & mux(cutNow, samePage, nextLineReady & ~pageEnd);
+      }
+
       final relaunch = continuousRequests
-          ? produce & ~wordCount.eq(depth - 1) & nextLineReady & ~pageEnd
+          ? relaunchOk(produce & ~wordCount.eq(depth - 1))
           : Const(0);
       memRead.en <= reading;
       output('next_request_on_done') <= relaunch;
+      if (predictedJumps) {
+        addOutput('lookup_pc', width: w) <= fetchPc;
+        addOutput('jump_take') <= produce & cutNow! & ~redirect;
+      }
       final offsetAddr = mux(relaunch, nFetchPc, requestPc);
       memRead.addr <=
           (pageSplit
@@ -300,6 +396,8 @@ class CompressedFetchBuffer extends Module {
             started < 1,
             faulted < 0,
             discard < (reading & ~response),
+            if (enterOff != null)
+              enterOff < mux(redirect, redirectPc, pc).slice(offW, 1),
             if (launchOnRedirect) ...[
               reading < ((reading & ~response) | enable),
               If(
@@ -310,9 +408,29 @@ class CompressedFetchBuffer extends Module {
               reading < (reading & ~response),
           ],
           orElse: [
-            head < head + wordsPopped.zeroExtend(ptrBits + 1),
-            headOff < newHeadOff.slice(offW - 1, 0),
-            headPc < headPc + (consumed.zeroExtend(w) << 1),
+            head <
+                head +
+                    (cutPop == null
+                            ? wordsPopped
+                            : mux(cutPop, Const(1, width: 2), wordsPopped))
+                        .zeroExtend(ptrBits + 1),
+            headOff <
+                (cutPop == null
+                        ? newHeadOff
+                        : mux(
+                            cutPop,
+                            atHead(wTarget!).slice(offW, 1).zeroExtend(4),
+                            newHeadOff,
+                          ))
+                    .slice(offW - 1, 0),
+            headPc <
+                (cutPop == null
+                    ? headPc + (consumed.zeroExtend(w) << 1)
+                    : mux(
+                        cutPop,
+                        atHead(wTarget!),
+                        headPc + (consumed.zeroExtend(w) << 1),
+                      )),
             If(
               response,
               then: [
@@ -346,6 +464,24 @@ class CompressedFetchBuffer extends Module {
                       ),
                     tail < tail + 1,
                     fetchPc < nFetchPc,
+                    if (predictedJumps)
+                      for (var i = 0; i < depth; i++)
+                        If(
+                          tailIdx.eq(Const(i, width: ptrBits)),
+                          then: [
+                            wCut![i] < cutNow!,
+                            wEnd![i] < endIn!,
+                            wTarget![i] < targetIn!,
+                            wTag![i] < tagIn!,
+                          ],
+                        ),
+                    if (enterOff != null)
+                      enterOff <
+                          mux(
+                            cutNow!,
+                            targetIn!.slice(offW, 1),
+                            Const(0, width: offW),
+                          ),
                   ],
                 ),
               ],

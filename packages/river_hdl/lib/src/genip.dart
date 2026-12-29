@@ -1097,6 +1097,8 @@ class RiverGenIpConfig {
         resetVector: resetVector,
         regfileReadLatency: 2,
         stages: RiverPipelineStages.single,
+        branchTargetBuffer: false,
+        returnAddressStack: false,
       );
     }
     if (revision != null) {

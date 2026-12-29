@@ -4,6 +4,7 @@ import 'package:rohd/rohd.dart';
 import '../../data_port.dart';
 import '../../microcode_rom.dart';
 import '../decoder.dart';
+import 'branch_predict.dart';
 import 'stage_reg.dart';
 
 /// The ways the in-order pipeline runs an operation.
@@ -225,6 +226,7 @@ class InOrderIdStage extends Module {
   Logic get fetchFault => output('fetch_fault');
   Logic get fetchAccessFault => output('fetch_access_fault');
   Logic get fetchFaultTval => output('fetch_fault_tval');
+  Logic get rasPtr => output('ras_ptr');
 
   /// The decoder outputs for the long-op unit. They are not valid-qualified.
   Logic get index => output('dec_index');
@@ -250,6 +252,7 @@ class InOrderIdStage extends Module {
     required Logic fetchFault,
     required Logic fetchAccessFault,
     required Logic fetchFaultTval,
+    Logic? rasPtr,
     required Logic stall,
     required Logic flush,
     required DataPortInterface rs1Read,
@@ -286,6 +289,9 @@ class InOrderIdStage extends Module {
     fetchFault = addInput('in_fetch_fault', fetchFault);
     fetchAccessFault = addInput('in_fetch_access_fault', fetchAccessFault);
     fetchFaultTval = addInput('in_fetch_fault_tval', fetchFaultTval, width: w);
+    final rasIn = rasPtr == null
+        ? Const(0, width: InOrderPredictor.ptrBits)
+        : addInput('in_ras_ptr', rasPtr, width: InOrderPredictor.ptrBits);
     stall = addInput('stall', stall);
     flush = addInput('flush', flush);
     DataPortInterface port(DataPortInterface p, String n) =>
@@ -329,6 +335,7 @@ class InOrderIdStage extends Module {
         wire('fetch_fault', fetchFault),
         wire('fetch_access_fault', fetchAccessFault),
         wire('fetch_fault_tval', fetchFaultTval),
+        wire('ras_ptr', rasIn),
       ], name: 'id_side'),
       name: 'side',
     );
@@ -476,6 +483,8 @@ class InOrderIdStage extends Module {
     addOutput('fetch_fault') <= v & fault;
     addOutput('fetch_access_fault') <= v & access;
     addOutput('fetch_fault_tval', width: w) <= side.field('fetch_fault_tval');
+    addOutput('ras_ptr', width: InOrderPredictor.ptrBits) <=
+        side.field('ras_ptr');
 
     addOutput('dec_index', width: dec.index.width) <= dec.index;
     for (final e in dec.fields.entries) {

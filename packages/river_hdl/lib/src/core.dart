@@ -2421,6 +2421,8 @@ class RiverCore extends BridgeModule {
         // No line size, so IF asks for the next line before the queue is
         // empty. At a line end that saves two cycles.
         fetchLineBytes: null,
+        branchTargetBuffer: config.branchTargetBuffer,
+        returnAddressStack: config.returnAddressStack,
         staticInstructions: staticInstructions,
         mideleg: csrs?.mideleg,
         medeleg: csrs?.medeleg,

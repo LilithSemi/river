@@ -106,7 +106,8 @@ void main() {
       expect: {Register.x6: 10},
       count: [o(RiscVHpmEvent.jumpRedirect), o(RiscVHpmEvent.branchRedirect)],
     );
-    expect(r.counts[o(RiscVHpmEvent.jumpRedirect)], 10);
+    // The return stack predicts the returns after the first.
+    expect(r.counts[o(RiscVHpmEvent.jumpRedirect)], lessThanOrEqualTo(1));
     expect(r.counts[o(RiscVHpmEvent.branchRedirect)], 1);
   }, timeout: slow);
 

@@ -143,6 +143,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          regfileReadLatency: regfileReadLatency,
          aia: aia,
          stages: RiverPipelineStages.single,
+         branchTargetBuffer: false,
+         returnAddressStack: false,
        );
 
   /// rc1-f with a pipelined integer path. The rc1-f preset of genip uses
@@ -158,6 +160,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     int? regfileReadLatency,
     RiverPipelineStages stages = RiverPipelineStages.five,
     bool aia = false,
+    bool branchTargetBuffer = true,
+    bool returnAddressStack = true,
   }) : this._full(
          vendorId: vendorId,
          archId: archId,
@@ -169,6 +173,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          regfileReadLatency: regfileReadLatency,
          aia: aia,
          stages: stages,
+         branchTargetBuffer: branchTargetBuffer,
+         returnAddressStack: returnAddressStack,
        );
 
   RiverCoreConfigV1._full({
@@ -185,6 +191,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     // port of the core, which a SoC with no IMSIC ties off so that the
     // accesses trap.
     bool aia = false,
+    required super.branchTargetBuffer,
+    required super.returnAddressStack,
   }) : super(
          pipelineStages: stages,
          impId: riverImpId(1, RiverCoreTier.full),

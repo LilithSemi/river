@@ -4,6 +4,7 @@ import 'package:rohd/rohd.dart';
 import '../../data_port.dart';
 import '../../microcode_rom.dart';
 import '../commit_pipeline.dart';
+import 'branch_predict.dart';
 import 'ex_stage.dart';
 import 'hazard.dart';
 import 'id_stage.dart';
@@ -88,6 +89,8 @@ class InOrderPipeline extends RiverCommitPipeline {
     bool exclusiveAmo = false,
     bool microcodePrefetch = false,
     int? fetchLineBytes,
+    bool branchTargetBuffer = false,
+    bool returnAddressStack = false,
     int counterWidth = 32,
     List<String> staticInstructions = const [],
     Logic? mideleg,
@@ -215,6 +218,13 @@ class InOrderPipeline extends RiverCommitPipeline {
     final trapPc = flop(clk, loRedirectPc, reset: reset).named('if_trap_pc');
 
     final exRedirectPc = Logic(name: 'ex_redirect_pc', width: w);
+    final jumpHit = Logic(name: 'jump_hit');
+    final jumpEnd = Logic(
+      name: 'jump_end',
+      width: (memFetchRead.data.width ~/ 16).bitLength,
+    );
+    final jumpTarget = Logic(name: 'jump_target', width: w);
+    final jumpTag = Logic(name: 'jump_tag', width: InOrderPredictor.ptrBits);
     fetch = InOrderIfStage(
       clk,
       reset,
@@ -228,6 +238,11 @@ class InOrderPipeline extends RiverCommitPipeline {
       fault: opt('ifetchFault', ifetchFault) ?? Const(0),
       accessFault: opt('ifetchAccessFault', ifetchAccessFault) ?? Const(0),
       cacheLineBytes: fetchLineBytes,
+      predictedJumps: branchTargetBuffer,
+      jumpHit: branchTargetBuffer ? jumpHit : null,
+      jumpEnd: branchTargetBuffer ? jumpEnd : null,
+      jumpTarget: branchTargetBuffer ? jumpTarget : null,
+      jumpTag: branchTargetBuffer ? jumpTag : null,
     );
 
     final idRs1 = DataPortInterface(w, 5);
@@ -246,6 +261,7 @@ class InOrderPipeline extends RiverCommitPipeline {
       fetchFault: fetch.fetchFault,
       fetchAccessFault: fetch.fetchAccessFault,
       fetchFaultTval: fetch.fetchFaultTval,
+      rasPtr: fetch.rasPtr,
       stall: stallId,
       flush: flushIfId | loRedirect,
       rs1Read: idRs1,
@@ -292,8 +308,10 @@ class InOrderPipeline extends RiverCommitPipeline {
       wbResult: wbResult,
       isMul: id.isMul,
       isDiv: id.isDiv,
+      rasPtr: id.rasPtr,
       aluFuncts: id.aluFuncts,
       misalignedLoads: misalignedLoads,
+      predictsJalr: branchTargetBuffer,
     );
     exRedirectPc <= ex.redirectPc;
 
@@ -558,6 +576,70 @@ class InOrderPipeline extends RiverCommitPipeline {
     redirectGo <= hazard.redirectGo;
     fwdRs1 <= hazard.fwdRs1;
     fwdRs2 <= hazard.fwdRs2;
+
+    if (branchTargetBuffer) {
+      final wordBytes = memFetchRead.data.width ~/ 8;
+      final halves = wordBytes ~/ 2;
+      final hb = halves.bitLength;
+      final offBits = (halves - 1).bitLength;
+      // The op leaves EX at this edge.
+      final leaves = (ex.valid & ~holdEx & ~ex.busy).named('ex_leaves');
+      final endHalf =
+          (ex.pc.getRange(1, 1 + offBits).zeroExtend(hb) +
+                  mux<Logic>(
+                    ex.isCompressed,
+                    Const(1, width: hb),
+                    Const(2, width: hb),
+                  ))
+              .named('ex_end_half');
+      final fits = endHalf.lte(Const(halves, width: hb));
+      final kind = returnAddressStack
+          ? mux<Logic>(
+              ex.isCall,
+              Const(InOrderJumpKind.call, width: InOrderJumpKind.width),
+              mux<Logic>(
+                ex.isRet,
+                Const(InOrderJumpKind.ret, width: InOrderJumpKind.width),
+                Const(InOrderJumpKind.jump, width: InOrderJumpKind.width),
+              ),
+            )
+          : Const(InOrderJumpKind.jump, width: InOrderJumpKind.width);
+      final pred = InOrderPredictor(
+        clk,
+        reset,
+        wordBytes: wordBytes,
+        rasEntries: returnAddressStack ? 8 : 0,
+        lookupPc: fetch.output('lookup_pc'),
+        take: fetch.output('jump_take'),
+        headFix: fetch.output('head_fix'),
+        headPtr: fetch.rasPtr,
+        headPush: fetch.output('head_push'),
+        headLink: fetch.output('head_link'),
+        exFix: redirectGo,
+        exPtr: ex.rasPtr,
+        exPush: ex.isCall,
+        exPop: ex.isRet,
+        exLink: ex.linkValue,
+        updValid:
+            leaves &
+            ex.actualTaken &
+            fits &
+            (ex.isJump | (ex.isBranch & ex.isBackward)),
+        updPc: ex.pc,
+        updEnd: endHalf,
+        updTarget: ex.redirectPc,
+        updKind: kind,
+        invValid: leaves & ex.predTaken & ~ex.actualTaken & ~ex.isBranch,
+        invPc: ex.pc,
+        badValid: fetch.output('cut_bad'),
+        badPc: fetch.output('cut_bad_pc'),
+        clear: lo.fence | lo.xlateFence,
+      );
+      jumpHit <= pred.hit;
+      jumpEnd <= pred.end;
+      jumpTarget <= pred.target;
+      jumpTag <= pred.tag;
+    }
 
     final retire = wb.retire;
     addOutput('done') <= lo.done | retire;

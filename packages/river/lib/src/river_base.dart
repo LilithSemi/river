@@ -300,6 +300,15 @@ class RiverCoreConfig {
   /// in-order core without [speculativeFetch].
   final bool fastRestart;
 
+  /// Look up the fetch address in a branch target buffer, so a predicted
+  /// taken jump changes the next fetch with no bubble. For the five stage
+  /// in-order pipeline.
+  final bool branchTargetBuffer;
+
+  /// Keep the return addresses of calls on a stack, for the returns that
+  /// the [branchTargetBuffer] predicts.
+  final bool returnAddressStack;
+
   final ExecutionMode executionMode;
   final IssueWidth issueWidth;
   final RiverPipelineStages pipelineStages;
@@ -425,6 +434,8 @@ class RiverCoreConfig {
     this.walkDataCache = false,
     this.postedStores = false,
     this.fastRestart = false,
+    this.branchTargetBuffer = false,
+    this.returnAddressStack = false,
     this.executionMode = ExecutionMode.inOrder,
     this.issueWidth = IssueWidth.single,
     this.pipelineStages = RiverPipelineStages.single,
@@ -605,6 +616,12 @@ class RiverCoreConfig {
       throw ArgumentError(
         'pipelineStages needs an in-order single-issue core with microcode',
       );
+    }
+    if (branchTargetBuffer && pipelineStages == RiverPipelineStages.single) {
+      throw ArgumentError('branchTargetBuffer needs the five stage pipeline');
+    }
+    if (returnAddressStack && !branchTargetBuffer) {
+      throw ArgumentError('returnAddressStack needs branchTargetBuffer');
     }
     if (threads < 1) {
       throw ArgumentError('threads must be >= 1 (got $threads).');

@@ -24,13 +24,18 @@ const fiveClock = HarborClockConfig(
   rate: HarborFixedClockRate(48000000),
 );
 
-RiverCoreConfig fiveConfig({int latency = 1}) =>
-    RiverCoreConfigV1.fullPipelined(
-      interrupts: [],
-      mmu: fiveMmu(),
-      clock: fiveClock,
-      regfileReadLatency: latency,
-    );
+RiverCoreConfig fiveConfig({
+  int latency = 1,
+  bool branchTargetBuffer = true,
+  bool returnAddressStack = true,
+}) => RiverCoreConfigV1.fullPipelined(
+  interrupts: [],
+  mmu: fiveMmu(),
+  clock: fiveClock,
+  regfileReadLatency: latency,
+  branchTargetBuffer: branchTargetBuffer,
+  returnAddressStack: returnAddressStack,
+);
 
 RiverCoreConfig rc1fConfig() =>
     RiverCoreConfigV1.full(interrupts: [], mmu: fiveMmu(), clock: fiveClock);

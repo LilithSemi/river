@@ -2,6 +2,7 @@ import 'package:rohd/rohd.dart';
 
 import '../../data_port.dart';
 import '../compressed_fetch_buffer.dart';
+import 'branch_predict.dart';
 
 /// The fetch stage of the in-order pipeline. It gives one 16 or 32-bit
 /// instruction each cycle to the IF/ID register, with a static BTFN
@@ -27,6 +28,9 @@ class InOrderIfStage extends Module {
   /// faulting word, this is the address of its upper half.
   Logic get fetchFaultTval => output('fetch_fault_tval');
 
+  /// The return stack pointer from before the jump of the head word.
+  Logic get rasPtr => output('ras_ptr');
+
   InOrderIfStage(
     Logic clk,
     Logic reset,
@@ -41,6 +45,11 @@ class InOrderIfStage extends Module {
     required Logic accessFault,
     int? cacheLineBytes,
     int queueDepth = 4,
+    bool predictedJumps = false,
+    Logic? jumpHit,
+    Logic? jumpEnd,
+    Logic? jumpTarget,
+    Logic? jumpTag,
     super.name = 'inorder_if',
   }) : super(definitionName: 'InOrderIfStage') {
     final w = resetPc.width;
@@ -124,6 +133,18 @@ class InOrderIfStage extends Module {
       continuousRequests: true,
       launchOnRedirect: true,
       cacheLineBytes: cacheLineBytes,
+      predictedJumps: predictedJumps,
+      jumpTagBits: InOrderPredictor.ptrBits,
+      jumpHit: jumpHit == null ? null : addInput('jump_hit', jumpHit),
+      jumpEnd: jumpEnd == null
+          ? null
+          : addInput('jump_end', jumpEnd, width: jumpEnd.width),
+      jumpTarget: jumpTarget == null
+          ? null
+          : addInput('jump_target', jumpTarget, width: w),
+      jumpTag: jumpTag == null
+          ? null
+          : addInput('jump_tag', jumpTag, width: InOrderPredictor.ptrBits),
       depth: queueDepth,
     );
 
@@ -187,12 +208,22 @@ class InOrderIfStage extends Module {
             .named('taken');
     final target = (buf.pc0 + imm).named('target');
 
-    bufRedirect <= kill | (accept & taken);
+    final jump0 = predictedJumps ? buf.output('jump0') : Const(0);
+    final cutBad = predictedJumps
+        ? (buf.output('cut_bad') & ~kill).named('cut_bad')
+        : Const(0);
+    // The queue head redirects only for a jump that the BTB did not give.
+    final headTaken = (accept & taken & ~jump0).named('head_taken');
+    bufRedirect <= kill | headTaken | cutBad;
     bufRedirectPc <=
         mux<Logic>(
           trapTake,
           trapPc,
-          mux<Logic>(redirectGo, redirectPc, target),
+          mux<Logic>(
+            redirectGo,
+            redirectPc,
+            mux<Logic>(cutBad, buf.pc0, target),
+          ),
         );
 
     Sequential(clk, reset: reset, [
@@ -206,10 +237,36 @@ class InOrderIfStage extends Module {
     pc <= buf.pc0;
     instr <= i;
     isCompressed <= comp;
-    predTaken <= taken;
-    predTarget <= target;
+    predTaken <= taken | jump0;
+    predTarget <=
+        (predictedJumps
+            ? mux<Logic>(jump0, buf.output('jump_target0'), target)
+            : target);
     fetchFault <= buf.fetchFault;
     fetchAccessFault <= buf.output('fetch_access_fault');
     fetchFaultTval <= buf.output('fetch_fault_tval');
+
+    if (predictedJumps) {
+      final rd = i.getRange(7, 12);
+      final linkRd = rd.eq(1) | rd.eq(5);
+      final linkPc =
+          (buf.pc0 + mux<Logic>(comp, Const(2, width: w), Const(4, width: w)))
+              .named('head_link');
+      addOutput('lookup_pc', width: w) <= buf.output('lookup_pc');
+      addOutput('jump_take') <= buf.output('jump_take');
+      addOutput('head_fix') <= headTaken | cutBad;
+      addOutput('head_push') <=
+          headTaken &
+              ((isJal & linkRd) |
+                  (w == 32 ? isCJump & cFunct3.eq(1) : Const(0)));
+      addOutput('head_link', width: w) <= linkPc;
+      addOutput('cut_bad') <= cutBad;
+      addOutput('cut_bad_pc', width: w) <= buf.pc0;
+      addOutput('ras_ptr', width: InOrderPredictor.ptrBits) <=
+          buf.output('tag0');
+    } else {
+      addOutput('ras_ptr', width: InOrderPredictor.ptrBits) <=
+          Const(0, width: InOrderPredictor.ptrBits);
+    }
   }
 }

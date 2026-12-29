@@ -3,6 +3,7 @@ import 'package:rohd/rohd.dart';
 
 import '../fu_alu.dart';
 import '../fu_branch.dart';
+import 'branch_predict.dart';
 import 'div_unit.dart';
 import 'muldiv.dart';
 import 'stage_reg.dart';
@@ -57,6 +58,9 @@ class InOrderExStage extends Module {
   /// The ALU functions to build, all when null. Use the ID stage aluFuncts.
   final Set<RiscVAluFunct>? aluFuncts;
 
+  /// IF predicts jalr from the BTB, so EX checks a jalr like a branch.
+  final bool predictsJalr;
+
   Logic get valid => output('valid');
 
   /// The rd value: the link for jal and jalr, else the ALU result.
@@ -92,6 +96,14 @@ class InOrderExStage extends Module {
 
   /// A divide in EX that is not done. EX holds and MEM gets a bubble.
   Logic get busy => output('busy');
+
+  /// The return stack pointer from before the jump of the word of the op.
+  Logic get rasPtr => output('ras_ptr');
+  Logic get actualTaken => output('actual_taken');
+  Logic get predTaken => output('pred_taken');
+  Logic get isCall => output('is_call');
+  Logic get isRet => output('is_ret');
+  Logic get isBackward => output('is_backward');
 
   /// The op of EX goes to MEM in this cycle when MEM takes it.
   Logic get memValid => output('mem_valid');
@@ -159,8 +171,10 @@ class InOrderExStage extends Module {
     required Logic wbResult,
     Logic? isMul,
     Logic? isDiv,
+    Logic? rasPtr,
     this.misalignedLoads = false,
     this.aluFuncts,
+    this.predictsJalr = false,
     super.name = 'inorder_ex',
   }) : super(definitionName: 'InOrderExStage') {
     final w = mxlen.size;
@@ -233,6 +247,11 @@ class InOrderExStage extends Module {
         Logic(name: 'src1', width: w)..gets(src1In),
         Logic(name: 'src2', width: w)..gets(src2In),
         if (isMul != null) ...[wire('is_mul', isMul), wire('is_div', isDiv!)],
+        wire(
+          'ras_ptr',
+          rasPtr ?? Const(0, width: InOrderPredictor.ptrBits),
+          InOrderPredictor.ptrBits,
+        ),
       ], name: 'id_ex'),
       name: 'id_ex',
     );
@@ -335,12 +354,15 @@ class InOrderExStage extends Module {
       alu.addr & ~Const(1, width: w),
       exPc + exImm,
     ).named('target');
-    // IF does not predict jalr, so a jalr always redirects.
-    final miss =
-        (jalr |
-                (actual ^ f('pred_taken')) |
-                (actual & target.neq(f('pred_target'))))
-            .named('miss');
+    // Without the BTB, IF does not predict jalr, so a jalr always redirects.
+    final miss = predictsJalr
+        ? ((actual ^ f('pred_taken')) | (actual & target.neq(f('pred_target'))))
+              .named('miss')
+        : (jalr |
+                  (actual ^ f('pred_taken')) |
+                  (actual & target.neq(f('pred_target'))))
+              .named('miss');
+    final jump = inOrderJumpInfo(f('instr'), comp, w);
 
     final addr = alu.addr;
     final size = f('mem_size');
@@ -381,5 +403,11 @@ class InOrderExStage extends Module {
     addOutput('fetch_fault') <= v & f('fetch_fault');
     addOutput('fetch_access_fault') <= v & f('fetch_access_fault');
     addOutput('fetch_fault_tval', width: w) <= f('fetch_fault_tval');
+    addOutput('ras_ptr', width: InOrderPredictor.ptrBits) <= f('ras_ptr');
+    addOutput('actual_taken') <= v & actual;
+    addOutput('pred_taken') <= v & f('pred_taken');
+    addOutput('is_call') <= v & (jal | jalr) & jump.isCall;
+    addOutput('is_ret') <= v & jalr & jump.isRet;
+    addOutput('is_backward') <= exImm[w - 1];
   }
 }
