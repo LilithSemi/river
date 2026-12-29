@@ -65,6 +65,7 @@ class CompressedFetchBuffer extends Module {
     Logic? jumpEnd,
     Logic? jumpTarget,
     Logic? jumpTag,
+    Logic? jumpSamePage,
     this.depth = 4,
     super.name = 'compressed_fetch_buffer',
   }) : super(definitionName: 'CompressedFetchBuffer') {
@@ -168,6 +169,9 @@ class CompressedFetchBuffer extends Module {
         : null;
     final tagIn = predictedJumps
         ? addInput('jump_tag', jumpTag!, width: jumpTagBits)
+        : null;
+    final samePageIn = predictedJumps
+        ? addInput('jump_same_page', jumpSamePage!)
         : null;
     List<Logic> perWord(String n, int width) => [
       for (var i = 0; i < depth; i++) Logic(name: '$n$i', width: width),
@@ -364,9 +368,7 @@ class CompressedFetchBuffer extends Module {
         if (cutNow == null) return base & nextLineReady & ~pageEnd;
         // The page bits of the next address come from requestPc, so a
         // target in another page starts from the register one cycle later.
-        final samePage = pageSplit
-            ? targetIn!.getRange(12).eq(fetchPc.getRange(12))
-            : Const(1);
+        final samePage = pageSplit ? samePageIn! : Const(1);
         return base & mux(cutNow, samePage, nextLineReady & ~pageEnd);
       }
 

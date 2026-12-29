@@ -50,6 +50,7 @@ class InOrderIfStage extends Module {
     Logic? jumpEnd,
     Logic? jumpTarget,
     Logic? jumpTag,
+    Logic? jumpSamePage,
     super.name = 'inorder_if',
   }) : super(definitionName: 'InOrderIfStage') {
     final w = resetPc.width;
@@ -145,6 +146,9 @@ class InOrderIfStage extends Module {
       jumpTag: jumpTag == null
           ? null
           : addInput('jump_tag', jumpTag, width: InOrderPredictor.ptrBits),
+      jumpSamePage: jumpSamePage == null
+          ? null
+          : addInput('jump_same_page', jumpSamePage),
       depth: queueDepth,
     );
 

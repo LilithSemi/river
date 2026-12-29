@@ -1,4 +1,5 @@
 import 'package:river/river.dart';
+import 'package:river_hdl/river_hdl.dart';
 import 'package:test/test.dart';
 
 import '../matrix_encoders.dart';
@@ -140,44 +141,38 @@ void main() {
   }, timeout: slow);
 
   test('an entry that ends inside an instruction refetches the word', () async {
-    // The code at t runs from memory outside the cached region, so the
-    // store below changes what the next fetch reads. The first pass teaches
-    // the BTB a c.j that ends at halfword 2. The store then puts a 32-bit
-    // addi over halfwords 1 and 2, so the old entry ends inside it. It is
-    // one sd, so the test does not depend on the byte enables of an
-    // uncached store.
-    const t = 0x10008;
+    // The words at a and b have the same BTB index and tag. The loop at a
+    // teaches the BTB a c.j that ends at halfword 2. At b a 32-bit addi
+    // is on halfwords 1 and 2, so the entry ends inside it.
+    const a = 0x08;
+    const b = 0x10008;
     final p = FiveProg();
-    p.emit(jal(0x10000, 0)); // 0x0: j 0x10000
-    p.at = 0x10000;
-    p.emit(iimm(1, 0, 0, 5)); // addi x5, x0, 1
+    p.emit(iimm(3, 0, 0, 5)); // addi x5, x0, 3
     p.emit(nop);
-    p.emit(0xA0090001); // t: c.nop, then c.j +2 to t + 4
-    p.emit(iimm(1, 6, 0, 6)); // t + 4: addi x6, x6, 1
-    p.emit(iimm(-1, 5, 0, 5)); // t + 8: addi x5, x5, -1
-    p.emit(branch(t - p.at, 0, 5, 1)); // bne x5, x0, t
-    final skip = p.emit(nop); // bne x20, x0, end, set below
-    p.emit(store(0, 11, 10, 3)); // sd x11, 0(x10)
-    for (var i = 0; i < 8; i++) {
-      p.emit(nop); // time for the store buffer to drain
-    }
-    p.emit(iimm(1, 0, 0, 20)); // addi x20, x0, 1
-    p.emit(iimm(1, 0, 0, 5)); // addi x5, x0, 1
-    p.emit(jal(t - p.at, 0)); // j t
-    final end = p.emit(nop);
-    p.words[skip] = branch(end - skip, 0, 20, 1);
+    p.emit(0xA0090001); // a: c.nop, then c.j +2 to a + 4
+    p.emit(iimm(1, 6, 0, 6)); // a + 4: addi x6, x6, 1
+    p.emit(iimm(-1, 5, 0, 5)); // addi x5, x5, -1
+    p.emit(branch(a - p.at, 0, 5, 1)); // bne x5, x0, a
+    p.emit(jal(b - p.at, 0)); // j b
     final addi = iimm(1, 9, 0, 9); // addi x9, x9, 1
+    p.at = b;
+    p.emit(0x0001 | ((addi & 0xFFFF) << 16)); // b: c.nop, addi
+    p.emit((addi >> 16) | (0x0001 << 16)); // addi, c.nop
+    final end = p.emit(nop);
+    var bad = 0;
     await runFive(
       p,
       end,
-      init: {
-        Register.x10: t,
-        // c.nop, addi x9, x9, 1, c.nop
-        Register.x11: 0x0001 | (addi << 16) | (0x0001 << 48),
+      config: fiveConfig(mmu: fiveMmu(size: 0x20000)),
+      expect: {Register.x6: 3, Register.x9: 1},
+      onCycle: (core, cycle) {
+        final v = (core.pipeline as InOrderPipeline).fetch
+            .output('cut_bad')
+            .value;
+        if (v.isValid && v.toBool()) bad++;
       },
-      expect: {Register.x6: 1, Register.x9: 1},
-      maxCycles: 40000,
     );
+    expect(bad, greaterThan(0));
   }, timeout: slow);
 
   test('rc1-f has no BTB and rc1-f-p5x has both parts', () {

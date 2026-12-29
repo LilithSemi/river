@@ -7,16 +7,14 @@ import '../matrix_encoders.dart';
 
 // Configs and run helpers for core tests of the five stage pipeline.
 
-HarborMmuConfig fiveMmu() => HarborMmuConfig(
+HarborMmuConfig fiveMmu({int size = 0x10000}) => HarborMmuConfig(
   mxlen: RiscVMxlen.rv64,
   pagingModes: const [RiscVPagingMode.bare, RiscVPagingMode.sv39],
   tlbLevels: const [],
   pmp: HarborPmpConfig.none,
   hasSupervisorUserMemory: true,
   hasMakeExecutableReadable: true,
-  pma: const HarborPmaConfig(
-    regions: [HarborPmaRegion(start: 0, size: 0x10000)],
-  ),
+  pma: HarborPmaConfig(regions: [HarborPmaRegion(start: 0, size: size)]),
 );
 
 const fiveClock = HarborClockConfig(
@@ -28,9 +26,10 @@ RiverCoreConfig fiveConfig({
   int latency = 1,
   bool branchTargetBuffer = true,
   bool returnAddressStack = true,
+  HarborMmuConfig? mmu,
 }) => RiverCoreConfigV1.fullPipelined(
   interrupts: [],
-  mmu: fiveMmu(),
+  mmu: mmu ?? fiveMmu(),
   clock: fiveClock,
   regfileReadLatency: latency,
   branchTargetBuffer: branchTargetBuffer,

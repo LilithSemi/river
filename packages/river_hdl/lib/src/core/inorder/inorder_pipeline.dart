@@ -91,6 +91,10 @@ class InOrderPipeline extends RiverCommitPipeline {
     int? fetchLineBytes,
     bool branchTargetBuffer = false,
     bool returnAddressStack = false,
+    // The BTB and the stack predict a target only in these regions, or when
+    // [fetchTranslated] is high.
+    List<HarborPmaRegion> fetchRegions = const [],
+    Logic? fetchTranslated,
     int counterWidth = 32,
     List<String> staticInstructions = const [],
     Logic? mideleg,
@@ -225,6 +229,7 @@ class InOrderPipeline extends RiverCommitPipeline {
     );
     final jumpTarget = Logic(name: 'jump_target', width: w);
     final jumpTag = Logic(name: 'jump_tag', width: InOrderPredictor.ptrBits);
+    final jumpSamePage = Logic(name: 'jump_same_page');
     fetch = InOrderIfStage(
       clk,
       reset,
@@ -243,6 +248,7 @@ class InOrderPipeline extends RiverCommitPipeline {
       jumpEnd: branchTargetBuffer ? jumpEnd : null,
       jumpTarget: branchTargetBuffer ? jumpTarget : null,
       jumpTag: branchTargetBuffer ? jumpTag : null,
+      jumpSamePage: branchTargetBuffer ? jumpSamePage : null,
     );
 
     final idRs1 = DataPortInterface(w, 5);
@@ -615,6 +621,10 @@ class InOrderPipeline extends RiverCommitPipeline {
         headPtr: fetch.rasPtr,
         headPush: fetch.output('head_push'),
         headLink: fetch.output('head_link'),
+        // A long-op commit, trap or xRET flushes the words that IF took
+        // behind the op in ID. The stack goes back to the pointer of that op.
+        trapFix: trapTake,
+        trapPtr: flop(clk, id.rasPtr).named('trap_ras_ptr'),
         exFix: redirectGo,
         exPtr: ex.rasPtr,
         exPush: ex.isCall,
@@ -634,11 +644,14 @@ class InOrderPipeline extends RiverCommitPipeline {
         badValid: fetch.output('cut_bad'),
         badPc: fetch.output('cut_bad_pc'),
         clear: lo.fence | lo.xlateFence,
+        translated: opt('fetchTranslated', fetchTranslated) ?? Const(0),
+        fetchRegions: fetchRegions,
       );
       jumpHit <= pred.hit;
       jumpEnd <= pred.end;
       jumpTarget <= pred.target;
       jumpTag <= pred.tag;
+      jumpSamePage <= pred.samePage;
     }
 
     final retire = wb.retire;

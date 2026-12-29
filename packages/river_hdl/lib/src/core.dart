@@ -2423,6 +2423,13 @@ class RiverCore extends BridgeModule {
         fetchLineBytes: null,
         branchTargetBuffer: config.branchTargetBuffer,
         returnAddressStack: config.returnAddressStack,
+        fetchRegions: config.mmu.pma.regions,
+        // A fetch below M-mode with satp not bare goes through the page
+        // tables, and the MMU faults on a page that is not executable.
+        fetchTranslated: config.mmu.hasPaging
+            ? ~mode.eq(Const(PrivilegeMode.machine.id, width: 3)) &
+                  satpModeWire.neq(0)
+            : null,
         staticInstructions: staticInstructions,
         mideleg: csrs?.mideleg,
         medeleg: csrs?.medeleg,

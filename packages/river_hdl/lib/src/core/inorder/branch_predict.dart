@@ -1,4 +1,25 @@
+import 'package:river/river.dart';
 import 'package:rohd/rohd.dart';
+
+import '../physical_l1.dart';
+
+/// High when [a] is in a region that the I cache serves: memory that is
+/// readable, idempotent and executable.
+Logic inOrderFetchable(Logic a, List<HarborPmaRegion> regions) {
+  Logic hit = Const(0);
+  for (final r in regions) {
+    if (r.memoryType != HarborPmaMemoryType.memory ||
+        !r.readable ||
+        !r.idempotent ||
+        !r.executable ||
+        !r.accessWidths.contains(a.width ~/ 8) ||
+        r.size <= 0) {
+      continue;
+    }
+    hit = hit | riverAddressInRange(a, r.start, r.size);
+  }
+  return hit;
+}
 
 /// The jump facts of one instruction, from its encoding. A call pushes the
 /// link and a return pops it, as the RISC-V hint rules for x1 and x5 say.
@@ -41,7 +62,13 @@ abstract final class InOrderJumpKind {
 /// [lookupPc] is the address of a word that the fetch buffer takes in. A
 /// [hit] says that the word holds a taken jump that ends at halfword [end],
 /// to [target]. [tag] is the stack pointer before the word. Each op of the
-/// word carries it, so a repair can put the stack back.
+/// word carries it, so a repair can put the stack back. [trapFix] puts
+/// back [trapPtr] after a long-op redirect.
+///
+/// A [hit] needs a target in [fetchRegions], or [translated] high so that
+/// the page tables check the fetch. A wrong target then cannot send a fetch
+/// to a device. [samePage] says that the
+/// target is in the page of [lookupPc].
 class InOrderPredictor extends Module {
   static const btbEntries = 32;
   static const tagBits = 8;
@@ -53,6 +80,7 @@ class InOrderPredictor extends Module {
   Logic get end => output('end_half');
   Logic get target => output('target');
   Logic get tag => output('tag');
+  Logic get samePage => output('same_page');
 
   InOrderPredictor(
     Logic clk,
@@ -64,6 +92,8 @@ class InOrderPredictor extends Module {
     required Logic headPtr,
     required Logic headPush,
     required Logic headLink,
+    required Logic trapFix,
+    required Logic trapPtr,
     required Logic exFix,
     required Logic exPtr,
     required Logic exPush,
@@ -79,6 +109,8 @@ class InOrderPredictor extends Module {
     required Logic badValid,
     required Logic badPc,
     required Logic clear,
+    required Logic translated,
+    required List<HarborPmaRegion> fetchRegions,
     this.rasEntries = 8,
     super.name = 'inorder_predictor',
   }) : super(definitionName: 'InOrderPredictor') {
@@ -96,6 +128,8 @@ class InOrderPredictor extends Module {
     headPtr = inp('head_ptr', headPtr, ptrBits);
     headPush = inp('head_push', headPush);
     headLink = inp('head_link', headLink, w);
+    trapFix = inp('trap_fix', trapFix);
+    trapPtr = inp('trap_ptr', trapPtr, ptrBits);
     exFix = inp('ex_fix', exFix);
     exPtr = inp('ex_ptr', exPtr, ptrBits);
     exPush = inp('ex_push', exPush);
@@ -111,10 +145,16 @@ class InOrderPredictor extends Module {
     badValid = inp('bad_valid', badValid);
     badPc = inp('bad_pc', badPc, w);
     clear = inp('clear', clear);
+    translated = inp('translated', translated);
 
     Logic idxOf(Logic a) => a.getRange(low, low + idxBits);
     Logic tagOf(Logic a) => a.getRange(low + idxBits, low + idxBits + tagBits);
     Logic at(Logic i, int n) => i.eq(Const(n, width: i.width));
+    Logic fetchable(Logic a) => inOrderFetchable(a, fetchRegions);
+    final paged = w > 12;
+    final updSame = paged
+        ? updTarget.getRange(12).eq(updPc.getRange(12))
+        : Const(1);
     Logic pick(List<Logic> xs, Logic idx, String n) {
       final o = Logic(name: n, width: xs.first.width);
       Combinational([
@@ -138,6 +178,9 @@ class InOrderPredictor extends Module {
     final bEnd = regs('btb_e', hb);
     final bTarget = regs('btb_a', w);
     final bKind = regs('btb_k', InOrderJumpKind.width);
+    // EX writes these two bits, so the fetch path only reads them.
+    final bSame = regs('btb_p', 1);
+    final bOk = regs('btb_x', 1);
 
     final idx = idxOf(lookupPc);
     final kind = pick(bKind, idx, 'hit_kind');
@@ -147,7 +190,19 @@ class InOrderPredictor extends Module {
             .named('btb_hit');
     final hitEnd = pick(bEnd, idx, 'hit_end');
     final btbTarget = pick(bTarget, idx, 'hit_target');
-    addOutput('hit') <= hitNow;
+    final btbSame = pick(bSame, idx, 'hit_same');
+    // A target in the page of its jump gets the page of the lookup, so an
+    // aliased entry cannot give a target that the fetch address does not
+    // hold.
+    final inPage = paged
+        ? [lookupPc.getRange(12), btbTarget.getRange(0, 12)].concat()
+        : btbTarget;
+    final btbOut = mux<Logic>(btbSame, inPage, btbTarget).named('btb_target');
+    final btbOk = mux<Logic>(
+      btbSame,
+      fetchable(inPage),
+      pick(bOk, idx, 'hit_ok'),
+    ).named('btb_ok');
     addOutput('end_half', width: hb) <= hitEnd;
 
     void entries(
@@ -171,6 +226,8 @@ class InOrderPredictor extends Module {
         bEnd[i] < updEnd,
         bTarget[i] < updTarget,
         bKind[i] < updKind,
+        bSame[i] < updSame,
+        bOk[i] < fetchable(updTarget),
       ],
     );
     btbWrites.add(If(updValid, then: upd));
@@ -185,7 +242,9 @@ class InOrderPredictor extends Module {
     }
 
     if (rasEntries == 0) {
-      addOutput('target', width: w) <= btbTarget;
+      addOutput('hit') <= hitNow & (translated | btbOk);
+      addOutput('same_page') <= btbSame;
+      addOutput('target', width: w) <= btbOut;
       addOutput('tag', width: ptrBits) <= Const(0, width: ptrBits);
       Sequential(clk, [
         If(
@@ -204,8 +263,16 @@ class InOrderPredictor extends Module {
     final top = (ptr - 1).named('ras_top');
     final isRet = kind.eq(Const(InOrderJumpKind.ret, width: 2));
     final isCall = kind.eq(Const(InOrderJumpKind.call, width: 2));
-    addOutput('target', width: w) <=
-        mux<Logic>(isRet, pick(ras, top, 'ras_value'), btbTarget);
+    // The stack and the lookup pc are registers, so these compares are not
+    // on the path from the BTB read.
+    final rasValue = pick(ras, top, 'ras_value');
+    final rasSame = paged
+        ? rasValue.getRange(12).eq(lookupPc.getRange(12))
+        : Const(1);
+    final ok = mux<Logic>(isRet, fetchable(rasValue), btbOk);
+    addOutput('hit') <= hitNow & (translated | ok);
+    addOutput('same_page') <= mux<Logic>(isRet, rasSame, btbSame);
+    addOutput('target', width: w) <= mux<Logic>(isRet, rasValue, btbOut);
     addOutput('tag', width: ptrBits) <= ptr;
     // The link of a call that ends at halfword [hitEnd] of the word.
     final link = (lookupPc + (hitEnd.zeroExtend(w) << 1)).named('fetch_link');
@@ -218,10 +285,17 @@ class InOrderPredictor extends Module {
     Sequential(clk, [
       If(
         reset,
-        then: [ptr < 0, for (final v in bValid) v < 0],
+        // A return with an empty stack reads an entry that no call wrote.
+        // The reset gives it a value.
+        then: [
+          ptr < 0,
+          for (final v in bValid) v < 0,
+          for (final r in ras) r < 0,
+        ],
         orElse: [
           If.block([
-            Iff(exFix, [
+            Iff(trapFix, [ptr < trapPtr]),
+            ElseIf(exFix, [
               ptr < exAt + exPush.zeroExtend(ptrBits),
               If(exPush, then: write(exAt, exLink)),
             ]),
