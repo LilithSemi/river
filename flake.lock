@@ -8,11 +8,11 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1796311800,
-        "narHash": "sha256-mBIr8SCMyKzZbJOYz42DwJv/QGhz18DbeakJ+1NGvi0=",
+        "lastModified": 1798583185,
+        "narHash": "sha256-a4fxGj5qJxusos6locBwAXFPlZdgmXaHF/5FsjBrasE=",
         "ref": "refs/heads/master",
-        "rev": "69024198484de39e9f84aef9fd14328d1299df3e",
-        "revCount": 16,
+        "rev": "1335f06557b506e3c9dd5de08c2eb6ec39b24a4b",
+        "revCount": 19,
         "type": "git",
         "url": "https://git.lilithsemi.com/LilithSemi/asix"
       },
