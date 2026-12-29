@@ -48,7 +48,8 @@ enum RiscVHpmEvent {
   /// Traps taken, which includes interrupts.
   trapTaken(10),
 
-  /// Cycles where ID waits for a result that EX gives only in MEM.
+  /// Cycles where ID waits for a result that EX gives only in MEM, from a
+  /// load or a multiply.
   loadUseStall(11),
 
   /// Cycles where the access of the op in MEM is not complete.
@@ -84,8 +85,11 @@ enum RiscVHpmEvent {
   /// Cycles where a store waits in MEM because the store buffer is full.
   storeBufferFullCycle(22),
 
-  /// Load-use stalls where the only use is the data of a store.
-  loadUseStoreDataStall(23);
+  /// Load-use or mul-use stalls where the only use is the data of a store.
+  loadUseStoreDataStall(23),
+
+  /// Cycles where a divide holds EX.
+  divBusyCycle(24);
 
   const RiscVHpmEvent(this.selector);
 

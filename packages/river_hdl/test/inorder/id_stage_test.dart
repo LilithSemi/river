@@ -26,9 +26,11 @@ const _pipelined = {
   'c.jr', 'c.jalr',
   'c.lbu', 'c.lhu', 'c.lh', 'c.sb', 'c.sh', 'c.zext.b', 'c.sext.b',
   'c.zext.h', 'c.sext.h', 'c.zext.w', 'c.not',
+  'mul', 'mulh', 'mulhsu', 'mulhu', 'mulw',
+  'div', 'divu', 'rem', 'remu', 'divw', 'divuw', 'remw', 'remuw',
 };
 
-enum _K { alu, lui, auipc, branch, jal, jalr, load, store }
+enum _K { alu, lui, auipc, branch, jal, jalr, load, store, mul, div }
 
 class _Case {
   final String name;
@@ -684,13 +686,36 @@ List<_Case> _cases() => [
   _alu('c.sext.h', _zcbUnary(13, 3), RiscVAluFunct.sexth, rd: 13, rs1: 13),
   _alu('c.zext.w', _zcbUnary(13, 4), RiscVAluFunct.zextw, rd: 13, rs1: 13),
   _alu('c.not', _zcbUnary(13, 5), RiscVAluFunct.notOp, rd: 13, rs1: 13),
+  // M. EX runs these, so they are not long ops.
+  for (final (n, f3, w) in [
+    ('mul', 0, false),
+    ('mulh', 1, false),
+    ('mulhsu', 2, false),
+    ('mulhu', 3, false),
+    ('mulw', 0, true),
+    ('div', 4, false),
+    ('divu', 5, false),
+    ('rem', 6, false),
+    ('remu', 7, false),
+    ('divw', 4, true),
+    ('divuw', 5, true),
+    ('remw', 6, true),
+    ('remuw', 7, true),
+  ])
+    _Case(
+      n,
+      (w ? rtypeW : rtype)(1, 3 + f3, 2, f3, 20 + f3),
+      f3 < 4 ? _K.mul : _K.div,
+      rd: 20 + f3,
+      rs1: 2,
+      rs2: 3 + f3,
+      writes: true,
+      funct: _a.byName(n),
+    ),
 ];
 
 // One instruction of each long-op class.
 final _longCases = <String, int>{
-  'mul': rtype(1, 3, 2, 0, 1),
-  'divu': rtype(1, 3, 2, 5, 1),
-  'remw': rtypeW(1, 3, 2, 6, 1),
   'c.mul': (0x27 << 10) | (1 << 7) | (2 << 5) | (2 << 2) | 1,
   'lr.d': amo(0x02, 0, 2, 3, 1),
   'sc.w': amo(0x03, 3, 2, 2, 1),
@@ -912,6 +937,8 @@ void main() {
           expect(rig.b(id.isAuipc), c.kind == _K.auipc, reason: why);
           expect(rig.b(id.isLoad), c.kind == _K.load, reason: why);
           expect(rig.b(id.isStore), c.kind == _K.store, reason: why);
+          expect(rig.b(id.isMul), c.kind == _K.mul, reason: why);
+          expect(rig.b(id.isDiv), c.kind == _K.div, reason: why);
           final mem = c.kind == _K.load || c.kind == _K.store;
           expect(rig.v(id.memSize), mem ? c.size : 0, reason: '$why size');
           expect(rig.b(id.memUnsigned), c.unsigned, reason: '$why unsigned');
@@ -967,6 +994,10 @@ void main() {
       }
     }
     expect(covered, all);
+  });
+
+  test('c.mul is in the mul and div long-op class', () {
+    expect(InOrderLongClass.of('c.mul'), InOrderLongClass.mulDiv);
   });
 
   test('each long-op class is a long op', () async {
@@ -1033,6 +1064,8 @@ void main() {
         id.illegal,
         id.isLoad,
         id.isStore,
+        id.isMul,
+        id.isDiv,
         id.isBranch,
         id.isJal,
         id.isJalr,

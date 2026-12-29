@@ -47,6 +47,7 @@ class InOrderPipeline extends RiverCommitPipeline {
     RiscVHpmEvent.longOpOtherCycle: 'perf_long_other',
     RiscVHpmEvent.storeBufferFullCycle: 'perf_sb_full',
     RiscVHpmEvent.loadUseStoreDataStall: 'perf_load_use_sd',
+    RiscVHpmEvent.divBusyCycle: 'perf_div_busy',
   };
 
   /// The owner of the MEM data port: 0 none, 1 the read side, 2 the store
@@ -289,6 +290,8 @@ class InOrderPipeline extends RiverCommitPipeline {
       fwdRs2: fwdRs2,
       memResult: memResult,
       wbResult: wbResult,
+      isMul: id.isMul,
+      isDiv: id.isDiv,
       aluFuncts: id.aluFuncts,
       misalignedLoads: misalignedLoads,
     );
@@ -373,7 +376,7 @@ class InOrderPipeline extends RiverCommitPipeline {
       exactMemoryReads: exactMemoryReads,
       stall: holdEx,
       flush: flushMem,
-      inValid: ex.valid,
+      inValid: ex.memValid,
       pc: ex.pc,
       instr: ex.instr,
       rd: ex.rd,
@@ -395,6 +398,7 @@ class InOrderPipeline extends RiverCommitPipeline {
       drainReq: loDrainReq,
       busErrorAck: opt('busErrorAck', busErrorAck) ?? Const(0),
       nextPc: ex.redirectPc,
+      mul: ex.mul,
     );
     storeCheck <= mem.storeCheck;
     storeAddr <= mem.addr;
@@ -531,7 +535,7 @@ class InOrderPipeline extends RiverCommitPipeline {
       idUsesRs2: id.usesRs2,
       exRd: ex.rd,
       exWrites: ex.writesRd,
-      exIsLoad: ex.isLoad,
+      exIsLoad: ex.isLoad | ex.isMul,
       memRd: mem.rd,
       memWrites: mem.writesRd,
       memAccessWait: mem.memAccessWait,
@@ -542,6 +546,7 @@ class InOrderPipeline extends RiverCommitPipeline {
       olderInFlight: lo.olderInFlight,
       redirect: ex.redirect,
       idIsStore: id.isStore,
+      exBusy: ex.busy,
     );
     holdEx <= hazard.holdEx;
     stallId <= hazard.stallId;
@@ -615,6 +620,7 @@ class InOrderPipeline extends RiverCommitPipeline {
     addOutput('perf_branch_redirect') <= redirectGo & ex.isBranch;
     addOutput('perf_jump_redirect') <= redirectGo & ex.isJump;
     addOutput('perf_sb_full') <= mem.sbFullWait;
+    addOutput('perf_div_busy') <= ex.busy;
     for (final n in ['muldiv', 'csr', 'amo', 'fp', 'trap', 'other']) {
       addOutput('perf_long_$n') <= lo.output('perf_long_$n');
     }

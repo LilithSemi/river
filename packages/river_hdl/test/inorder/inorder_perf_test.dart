@@ -31,6 +31,7 @@ void main() {
         RiscVHpmEvent.longOpOtherCycle,
         RiscVHpmEvent.storeBufferFullCycle,
         RiscVHpmEvent.loadUseStoreDataStall,
+        RiscVHpmEvent.divBusyCycle,
       ]),
     );
   });
@@ -114,6 +115,7 @@ void main() {
     p.emit(csr(0x305, 9, 1, 0)); // csrw mtvec, x9
     p.emit(csr(0x340, 0, 2, 7)); // csrrs x7, mscratch, x0
     p.emit(rtype(1, 10, 10, 0, 8)); // mul x8, x10, x10
+    p.emit(rtype(1, 10, 10, 4, 12)); // div x12, x10, x10
     p.emit(amo(0, 0, 10, 3, 11)); // amoadd.d x11, x0, (x10)
     p.emit(0); // illegal, traps to mtvec
     final end = p.emit(nop);
@@ -126,10 +128,14 @@ void main() {
       count: [
         for (final e in InOrderPipeline.perfEvents.keys)
           if (e.name.startsWith('longOp')) o(e),
+        o(RiscVHpmEvent.divBusyCycle),
       ],
     );
     expect(r.counts[o(RiscVHpmEvent.longOpCsrCycle)], greaterThan(0));
-    expect(r.counts[o(RiscVHpmEvent.longOpMulDivCycle)], greaterThan(0));
+    // EX runs mul and div, so they never use the long-op unit.
+    expect(r.counts[o(RiscVHpmEvent.longOpMulDivCycle)], 0);
+    expect(r.counts[o(RiscVHpmEvent.divBusyCycle)], greaterThan(0));
+    expect(regOf(r.core, 12), 1);
     expect(r.counts[o(RiscVHpmEvent.longOpAmoCycle)], greaterThan(0));
     expect(r.counts[o(RiscVHpmEvent.longOpTrapCycle)], greaterThan(0));
     expect(r.counts[o(RiscVHpmEvent.longOpFpCycle)], 0);

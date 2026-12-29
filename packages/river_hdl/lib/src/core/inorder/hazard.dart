@@ -73,6 +73,7 @@ class InOrderHazard extends Module {
     required Logic olderInFlight,
     required Logic redirect,
     Logic? idIsStore,
+    Logic? exBusy,
     super.name = 'inorder_hazard',
   }) : super(definitionName: 'InOrderHazard') {
     idRs1 = addInput('id_rs1', idRs1, width: 5);
@@ -137,7 +138,8 @@ class InOrderHazard extends Module {
     final useData = (idUsesRs2 & idRs2.eq(exRd)).named('use_data');
     final memWait = (memAccessWait & ~memTrap).named('mem_wait');
     final drain = (longOpInId & olderInFlight).named('drain');
-    final stall = (loadUse | drain | memWait).named('stall');
+    final busyIn = exBusy == null ? Const(0) : addInput('ex_busy', exBusy);
+    final stall = (loadUse | drain | memWait | busyIn).named('stall');
     // A branch held in EX redirects in the cycle that it leaves EX. A MEM
     // trap kills it.
     redirectGo <= redirect & ~memWait & ~memTrap;
@@ -148,7 +150,7 @@ class InOrderHazard extends Module {
     pcHold <= stall & ~redirectGo & ~memTrap;
     holdEx <= memWait;
     flushIfId <= redirectGo | memTrap;
-    flushEx <= memTrap | (~memWait & (redirect | loadUse | drain));
+    flushEx <= memTrap | (~memWait & ~busyIn & (redirect | loadUse | drain));
     flushMem <= memTrap;
     bubbleWb <= memWait;
     drainForLongOp <= drain;

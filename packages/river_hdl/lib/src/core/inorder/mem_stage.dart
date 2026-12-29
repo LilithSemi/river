@@ -2,6 +2,7 @@ import 'package:harbor/harbor.dart' hide PrivilegeMode;
 import 'package:rohd/rohd.dart';
 
 import '../../data_port.dart';
+import 'muldiv.dart';
 import 'stage_reg.dart';
 import 'store_buffer.dart';
 
@@ -103,6 +104,17 @@ class InOrderMemStage extends Module {
     required Logic storeMmio,
     required Logic olderTrap,
     Logic? nextPc,
+    ({
+      Logic isMul,
+      Logic kind,
+      Logic word,
+      Logic ll,
+      Logic lh,
+      Logic hl,
+      Logic hh,
+      Logic corr,
+    })?
+    mul,
     required Logic drainReq,
     required Logic busErrorAck,
     int storeBufferEntries = 2,
@@ -167,6 +179,16 @@ class InOrderMemStage extends Module {
         wire('store_data', storeData, w),
         wire('misalign_fault', misalignFault),
         wire('next_pc', nextPc ?? Const(0, width: w), w),
+        if (mul != null) ...[
+          wire('is_mul', mul.isMul),
+          wire('mul_kind', mul.kind, 2),
+          wire('mul_word', mul.word),
+          wire('mul_ll', mul.ll, w),
+          wire('mul_lh', mul.lh, w),
+          wire('mul_hl', mul.hl, w),
+          wire('mul_hh', mul.hh, w),
+          wire('mul_corr', mul.corr, w),
+        ],
       ], name: 'ex_mem'),
       name: 'ex_mem',
     );
@@ -274,8 +296,22 @@ class InOrderMemStage extends Module {
     addOutput('addr', width: w) <= a;
     addOutput('next_pc', width: w) <= f('next_pc');
     addOutput('load_data', width: w) <= loaded;
-    addOutput('result', width: w) <=
-        mux<Logic>(f('is_load'), loaded, f('result'));
+    final value = mul == null
+        ? f('result')
+        : mux<Logic>(
+            f('is_mul'),
+            inOrderMulResult(
+              ll: f('mul_ll'),
+              lh: f('mul_lh'),
+              hl: f('mul_hl'),
+              hh: f('mul_hh'),
+              corr: f('mul_corr'),
+              kind: f('mul_kind'),
+              word: f('mul_word'),
+            ),
+            f('result'),
+          );
+    addOutput('result', width: w) <= mux<Logic>(f('is_load'), loaded, value);
     addOutput('mem_data_ready') <= ~loadOp | loadDone;
     addOutput('mem_access_wait') <= loadWait | storeWait | sb.fwdPartial;
     addOutput('mem_fault') <= fault;

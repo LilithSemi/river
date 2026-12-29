@@ -271,4 +271,52 @@ void main() {
     );
     expect(sbBusy, 0, reason: 'the faulting store never enters the buffer');
   }, timeout: slow);
+
+  test(
+    'a load fault while a divide is busy kills it, then it runs again',
+    () async {
+      final p = _Prog()..boot();
+      p.emit(_mret);
+      p.at = _sMode;
+      p.emit(iimm(100, 0, 0, 13)); // addi x13, x0, 100
+      p.emit(iimm(7, 0, 0, 14)); // addi x14, x0, 7
+      p.emit(lui(5, 7)); // lui x7, 5 gives 0x5000
+      p.emit(load(0, 7, 3, 11)); // ld x11, 0(x7), page fault after a walk
+      p.emit(rtype(1, 14, 13, 4, 12)); // div x12, x13, x14
+      p.emit(rtype(0, 0, 12, 0, 15)); // add x15, x12, x0
+      p.emit(_ecall);
+      p.at = _handler;
+      p.emit(csr(_mcause, 0, 2, 26));
+      p.emit(iimm(9, 0, 0, 27)); // addi x27, x0, 9
+      final skip = p.emit(0);
+      p.emit(rtype(0, 0, 12, 0, 29)); // add x29, x12, x0, x12 at the trap
+      p.emit(iimm(5, 0, 0, 14)); // addi x14, x0, 5
+      p.emit(csr(_mepc, 0, 2, 28));
+      p.emit(iimm(4, 28, 0, 28)); // addi x28, x28, 4
+      p.emit(csr(_mepc, 28, 1, 0));
+      p.emit(_mret);
+      final end = p.emit(nop);
+      p.words[skip] = branch(end - skip, 27, 26, 0); // beq x26, x27, end
+      var busyAtTrap = 0;
+      await _run(
+        p,
+        end + 4,
+        regs: {
+          Register.x11: 0,
+          Register.x12: 20,
+          Register.x15: 20,
+          Register.x26: 9,
+          Register.x29: 0,
+        },
+        onCycle: (core, cycle) {
+          final pipe = core.pipeline as InOrderPipeline;
+          final b = pipe.ex.busy.value;
+          final t = pipe.mem.memFault.value;
+          if (b.isValid && t.isValid && b.toBool() && t.toBool()) busyAtTrap++;
+        },
+      );
+      expect(busyAtTrap, greaterThan(0), reason: 'the divide runs at the trap');
+    },
+    timeout: slow,
+  );
 }

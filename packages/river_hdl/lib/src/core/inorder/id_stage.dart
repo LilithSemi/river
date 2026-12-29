@@ -7,7 +7,7 @@ import '../decoder.dart';
 import 'stage_reg.dart';
 
 /// The ways the in-order pipeline runs an operation.
-enum InOrderOpKind { alu, lui, auipc, branch, jal, jalr, load, store }
+enum InOrderOpKind { alu, lui, auipc, branch, jal, jalr, load, store, mul, div }
 
 /// The classes of long op that the performance counters count apart.
 abstract final class InOrderLongClass {
@@ -28,6 +28,7 @@ abstract final class InOrderLongClass {
     'divuw',
     'remw',
     'remuw',
+    'c.mul',
   };
 
   /// The class of the op [mnemonic] when it runs as a long op.
@@ -105,6 +106,19 @@ class InOrderIdStage extends Module {
     'sh': InOrderOpKind.store,
     'sw': InOrderOpKind.store,
     'sd': InOrderOpKind.store,
+    'mul': InOrderOpKind.mul,
+    'mulh': InOrderOpKind.mul,
+    'mulhsu': InOrderOpKind.mul,
+    'mulhu': InOrderOpKind.mul,
+    'mulw': InOrderOpKind.mul,
+    'div': InOrderOpKind.div,
+    'divu': InOrderOpKind.div,
+    'rem': InOrderOpKind.div,
+    'remu': InOrderOpKind.div,
+    'divw': InOrderOpKind.div,
+    'divuw': InOrderOpKind.div,
+    'remw': InOrderOpKind.div,
+    'remuw': InOrderOpKind.div,
     'c.addi4spn': InOrderOpKind.alu,
     'c.addi': InOrderOpKind.alu,
     'c.addiw': InOrderOpKind.alu,
@@ -186,6 +200,8 @@ class InOrderIdStage extends Module {
   Logic get isAuipc => output('is_auipc');
   Logic get isLoad => output('is_load');
   Logic get isStore => output('is_store');
+  Logic get isMul => output('is_mul');
+  Logic get isDiv => output('is_div');
 
   /// The access size as log2 of the bytes.
   Logic get memSize => output('mem_size');
@@ -350,7 +366,9 @@ class InOrderIdStage extends Module {
       final kind = pipelinedOps[op.mnemonic];
       if (kind == null) continue;
       final ctl = _Ctl.of(op, kind);
-      functs.add(RiscVAluFunct.values[ctl.funct]);
+      if (kind != InOrderOpKind.mul && kind != InOrderOpKind.div) {
+        functs.add(RiscVAluFunct.values[ctl.funct]);
+      }
       items.add(CaseItem(Const(opIndex, width: dec.index.width), set(ctl)));
     }
     aluFuncts = Set.unmodifiable(functs);
@@ -391,6 +409,8 @@ class InOrderIdStage extends Module {
     addOutput('is_auipc') <= run & kKind[InOrderOpKind.auipc]!;
     addOutput('is_load') <= run & kKind[InOrderOpKind.load]!;
     addOutput('is_store') <= run & kKind[InOrderOpKind.store]!;
+    addOutput('is_mul') <= run & kKind[InOrderOpKind.mul]!;
+    addOutput('is_div') <= run & kKind[InOrderOpKind.div]!;
     addOutput('mem_size', width: 2) <= kSize;
     addOutput('mem_unsigned') <= run & kUnsigned;
     addOutput('is_long_op') <= good & ~pipe;
@@ -608,6 +628,24 @@ class _Ctl {
     RiscVAluFunct.czeroNez,
   };
 
+  static const _mulFuncts = {
+    RiscVAluFunct.mul,
+    RiscVAluFunct.mulh,
+    RiscVAluFunct.mulhsu,
+    RiscVAluFunct.mulhu,
+    RiscVAluFunct.mulw,
+  };
+  static const _divFuncts = {
+    RiscVAluFunct.div,
+    RiscVAluFunct.divu,
+    RiscVAluFunct.rem,
+    RiscVAluFunct.remu,
+    RiscVAluFunct.divw,
+    RiscVAluFunct.divuw,
+    RiscVAluFunct.remw,
+    RiscVAluFunct.remuw,
+  };
+
   /// Reads the controls of [op] from its microcode. Throws a [StateError]
   /// when the microcode does not agree with [kind].
   factory _Ctl.of(RiscVOperation op, InOrderOpKind kind) {
@@ -651,8 +689,13 @@ class _Ctl {
     if (other) bad('memory or branch micro-ops');
     if (alus.length > 1) bad('more than one ALU step');
     final alu = alus.isEmpty ? null : alus.single;
-    if (alu != null && !_oneCycle.contains(alu.funct)) {
-      bad('${alu.funct.name} is not a one-cycle ALU function');
+    final allowed = switch (kind) {
+      InOrderOpKind.mul => _mulFuncts,
+      InOrderOpKind.div => _divFuncts,
+      _ => _oneCycle,
+    };
+    if (alu != null && !allowed.contains(alu.funct)) {
+      bad('${alu.funct.name} is not a ${kind.name} function');
     }
     if (jump != (kind == InOrderOpKind.jal || kind == InOrderOpKind.jalr)) {
       bad('pc update');
@@ -739,6 +782,21 @@ class _Ctl {
           uses2: uses2,
           writes: false,
           size: _sizes[s.size] ?? bad('size ${s.size.name}'),
+        );
+      case InOrderOpKind.mul:
+      case InOrderOpKind.div:
+        if (alu == null ||
+            alu.a != RiscVMicroOpField.rs1 ||
+            alu.b != RiscVMicroOpField.rs2) {
+          bad('form');
+        }
+        return _Ctl(
+          kind,
+          uses1: uses1,
+          uses2: uses2,
+          writes: writes,
+          funct: alu.funct.index,
+          useImm: false,
         );
     }
   }

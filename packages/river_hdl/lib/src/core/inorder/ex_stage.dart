@@ -3,6 +3,8 @@ import 'package:rohd/rohd.dart';
 
 import '../fu_alu.dart';
 import '../fu_branch.dart';
+import 'div_unit.dart';
+import 'muldiv.dart';
 import 'stage_reg.dart';
 
 /// The combinational ALU, branch compare and address adder of EX. The
@@ -88,6 +90,37 @@ class InOrderExStage extends Module {
   Logic get fetchAccessFault => output('fetch_access_fault');
   Logic get fetchFaultTval => output('fetch_fault_tval');
 
+  /// A divide in EX that is not done. EX holds and MEM gets a bubble.
+  Logic get busy => output('busy');
+
+  /// The op of EX goes to MEM in this cycle when MEM takes it.
+  Logic get memValid => output('mem_valid');
+  Logic get isMul => output('is_mul');
+
+  /// The multiply parts for MEM. Null when EX has no multiplier.
+  ({
+    Logic isMul,
+    Logic kind,
+    Logic word,
+    Logic ll,
+    Logic lh,
+    Logic hl,
+    Logic hh,
+    Logic corr,
+  })?
+  get mul => tryOutput('mul_ll') == null
+      ? null
+      : (
+          isMul: output('is_mul'),
+          kind: output('mul_kind'),
+          word: output('mul_word'),
+          ll: output('mul_ll'),
+          lh: output('mul_lh'),
+          hl: output('mul_hl'),
+          hh: output('mul_hh'),
+          corr: output('mul_corr'),
+        );
+
   InOrderExStage(
     Logic clk,
     Logic reset, {
@@ -124,6 +157,8 @@ class InOrderExStage extends Module {
     required Logic fwdRs2,
     required Logic memResult,
     required Logic wbResult,
+    Logic? isMul,
+    Logic? isDiv,
     this.misalignedLoads = false,
     this.aluFuncts,
     super.name = 'inorder_ex',
@@ -165,11 +200,12 @@ class InOrderExStage extends Module {
     );
     final src2In = forward(fwdRs2, rs2Data, 'src2_in');
 
+    final exHold = Logic(name: 'ex_hold');
     final idEx = InOrderStageReg(
       clk,
       reset,
       inValid: inValid,
-      stall: stall,
+      stall: exHold,
       flush: flush,
       payload: LogicStructure([
         Logic(name: 'pc', width: w)..gets(idPc),
@@ -196,6 +232,7 @@ class InOrderExStage extends Module {
         wire('fetch_fault_tval', fetchFaultTval, w),
         Logic(name: 'src1', width: w)..gets(src1In),
         Logic(name: 'src2', width: w)..gets(src2In),
+        if (isMul != null) ...[wire('is_mul', isMul), wire('is_div', isDiv!)],
       ], name: 'id_ex'),
       name: 'id_ex',
     );
@@ -208,6 +245,73 @@ class InOrderExStage extends Module {
     final jal = f('is_jal');
     final jalr = f('is_jalr');
     final comp = f('is_compressed');
+
+    var busyNow = Const(0) as Logic;
+    var divResult = Const(0, width: w) as Logic;
+    var isDivOp = Const(0) as Logic;
+    if (isMul != null) {
+      Logic fn(RiscVAluFunct x) => f('alu_funct').eq(Const(x.index, width: 7));
+      final word =
+          (fn(RiscVAluFunct.mulw) |
+                  fn(RiscVAluFunct.divw) |
+                  fn(RiscVAluFunct.divuw) |
+                  fn(RiscVAluFunct.remw) |
+                  fn(RiscVAluFunct.remuw))
+              .named('muldiv_word');
+      final kind = mux<Logic>(
+        fn(RiscVAluFunct.mulh),
+        Const(InOrderMulKind.highSS, width: 2),
+        mux<Logic>(
+          fn(RiscVAluFunct.mulhsu),
+          Const(InOrderMulKind.highSU, width: 2),
+          mux<Logic>(
+            fn(RiscVAluFunct.mulhu),
+            Const(InOrderMulKind.highUU, width: 2),
+            Const(InOrderMulKind.low, width: 2),
+          ),
+        ),
+      ).named('mul_kind_ex');
+      final parts = InOrderMulParts(a: src1, b: src2, kind: kind);
+      isDivOp = (v & f('is_div')).named('is_div_op');
+      // The register takes a new op at this edge, so the divider result is
+      // used or dropped.
+      final regLoad = (~exHold | flush).named('ex_load');
+      // The start is high only in the first cycle of the op in EX.
+      final startDiv = Logic(name: 'div_start');
+      final div = InOrderDivUnit(
+        clk,
+        reset,
+        start: startDiv,
+        clear: regLoad,
+        a: src1,
+        b: src2,
+        signed:
+            fn(RiscVAluFunct.div) |
+            fn(RiscVAluFunct.rem) |
+            fn(RiscVAluFunct.divw) |
+            fn(RiscVAluFunct.remw),
+        rem:
+            fn(RiscVAluFunct.rem) |
+            fn(RiscVAluFunct.remu) |
+            fn(RiscVAluFunct.remw) |
+            fn(RiscVAluFunct.remuw),
+        word: word,
+      );
+      startDiv <= isDivOp & ~div.busy & ~div.ready & ~flush;
+      busyNow = (isDivOp & ~div.ready).named('div_wait');
+      divResult = div.result;
+      addOutput('is_mul') <= v & f('is_mul');
+      addOutput('mul_kind', width: 2) <= kind;
+      addOutput('mul_word') <= word;
+      addOutput('mul_ll', width: w) <= parts.ll;
+      addOutput('mul_lh', width: w) <= parts.lh;
+      addOutput('mul_hl', width: w) <= parts.hl;
+      addOutput('mul_hh', width: w) <= parts.hh;
+      addOutput('mul_corr', width: w) <= parts.corr;
+    } else {
+      addOutput('is_mul') <= Const(0);
+    }
+    exHold <= stall | busyNow;
 
     final alu = InOrderExAlu(
       a: src1,
@@ -247,7 +351,14 @@ class InOrderExStage extends Module {
         ? f('is_store')
         : f('is_store') | f('is_load');
 
-    exResult <= mux<Logic>(jal | jalr, link, alu.result);
+    exResult <=
+        mux<Logic>(
+          jal | jalr,
+          link,
+          mux<Logic>(isDivOp, divResult, alu.result),
+        );
+    addOutput('busy') <= busyNow;
+    addOutput('mem_valid') <= v & ~busyNow;
     addOutput('valid') <= v;
     addOutput('mem_addr', width: w) <= addr;
     addOutput('store_data', width: w) <= src2;
