@@ -308,7 +308,7 @@ in
       // {
         target = "spartan7:xc7k325t:ffg900:speed=2";
         board = "kc705";
-        clockFreq = 75000000;
+        clockFreq = 100000000;
         oscFreq = 200000000;
         memories = [
           "flash_0=flash:0x20000000:16M:ctrl=0x10009000"
