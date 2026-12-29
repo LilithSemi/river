@@ -217,11 +217,15 @@ HarborDeviceSpec? _scanMemory(
 
 /// The dram whose SPD reader shares the i2c bus of an adv7511 display, or
 /// null.
-HarborDeviceSpec? _spdShare(HarborDeviceContext ctx) {
-  if (ctx.target is HarborSimTarget) return null;
-  final display = ctx.devices.where(_isAdv7511).firstOrNull;
+HarborDeviceSpec? _spdShare(HarborDeviceContext ctx) =>
+    ctx.target is HarborSimTarget ? null : riverSpdShareDram(ctx.devices);
+
+/// The dram of [devices] whose SPD reader shares the i2c bus of an adv7511
+/// display, or null.
+HarborDeviceSpec? riverSpdShareDram(Iterable<HarborDeviceSpec> devices) {
+  final display = devices.where(_isAdv7511).firstOrNull;
   if (display == null) return null;
-  final mem = _scanMemory(display, ctx.devices);
+  final mem = _scanMemory(display, devices);
   final part = mem?.type == 'dram' ? mem!.get<String?>('part') : null;
   if (part == null) return null;
   try {
@@ -469,9 +473,13 @@ class RiverDramDevice extends HarborDevice {
     HarborDeviceContext ctx,
     HarborDdr3 ddr,
   ) {
-    final sys = soc.clockDomain('sys');
-    if (sys == null) {
-      throw StateError('${spec.name}: DDR3 needs the sys clock domain');
+    // The ddr domain is the ddr_clk of the SoC DDR3 tree, so the reset of
+    // the controller is synchronized to its own clock.
+    final ddrDomain = soc.clockDomain('ddr');
+    if (ddrDomain == null) {
+      throw StateError(
+        '${spec.name}: DDR3 needs the ddr clock domain of the SoC DDR3 tree',
+      );
     }
     final oscHz = spec.get<int>('oscfreq');
     final separate = oscHz != ctx.oscillatorHz;
@@ -508,7 +516,7 @@ class RiverDramDevice extends HarborDevice {
           name: 'ddr3clk',
         );
     ddr.input('ddr_clk').srcConnection! <= tree.controllerClk;
-    ddr.input('ddr_reset').srcConnection! <= sys.reset;
+    ddr.input('ddr_reset').srcConnection! <= ddrDomain.reset;
     ddr.input('ddr_ck_fast').srcConnection! <= tree.ddrCk;
     ddr.input('ddr_ck90_fast').srcConnection! <= tree.ddrCk90;
     ddr.input('ddr_idelay_ref').srcConnection! <= tree.idelayRef;

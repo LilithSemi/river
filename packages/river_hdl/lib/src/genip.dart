@@ -1307,6 +1307,21 @@ class RiverGenIpConfig {
                 false,
           )
         : null;
+    // The River dram wrapper resets the DDR3 on the controller clock of the
+    // tree. This is its real rate, as buildXilinxDdr3ClockTree makes it.
+    final ddrControllerHz = switch (xilinxDdr3Tree) {
+      final t? when riverSpdShareDram(devices) != null =>
+        switch (solveDdr3ClockTree(
+          t.sourceHz,
+          t.ddrCkHz,
+          t.idelayRefHz,
+          ddrGearRatio: t.ddrGearRatio,
+        )) {
+          final s? => (s.vco / (s.ctrlDivide * t.ddrGearRatio)).round(),
+          null => null,
+        },
+      _ => null,
+    };
     final coreClock = HarborClockConfig(
       name: 'sysclk',
       rate: HarborFixedClockRate(clockFrequency),
@@ -1399,6 +1414,14 @@ class RiverGenIpConfig {
               ? HarborClockSource.ddr3Core
               : HarborClockSource.pll,
         ),
+        // The ddr_clk of the DDR3 tree, for a DDR3 reset synchronized to it.
+        if (ddrControllerHz != null)
+          HarborClockConfig(
+            name: 'ddr',
+            rate: HarborFixedClockRate(ddrControllerHz),
+            sourceFrequency: oscFrequency,
+            source: HarborClockSource.ddr3Controller,
+          ),
         // USB full-speed domain: the RAW oscillator, passed straight through
         // (isPrimary). The 48 MHz osc is already the SoC `clk`, handed to the USB
         // engine while the core runs on the PLL-divided `sys`. Only when USB DFU
