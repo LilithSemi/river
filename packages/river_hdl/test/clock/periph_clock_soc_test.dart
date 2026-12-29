@@ -232,9 +232,10 @@ void _check(_Result r, {required int periphPeriod}) {
   // mtime adds one for each cycle of the device clock.
   expect(r.cmpTick! - r.firstTick!, equals((ticks - 1) * periphPeriod));
   expect(r.cmpTick, inInclusiveRange(_timerDelay, _timerDelay + 1000));
-  // The core gets the level through two flops on its own clock.
+  // The compare lands on a device clock edge, then two flops on the core clock
+  // pass the level. One core period is slack.
   final late = r.pendingRise! - r.cmpTick!;
-  expect(late, inInclusiveRange(0, 3 * _sysPeriod));
+  expect(late, inInclusiveRange(0, periphPeriod + 3 * _sysPeriod));
   expect(r.handlerTime, greaterThan(r.pendingRise!));
 }
 
