@@ -26,7 +26,7 @@ RiverGenIpConfig _estuary() => RiverGenIpConfig(
     'watchdog=watchdog:0x10004000',
     'sdio=sdio:0x10001000:dma=true,samplefall=false',
     'debug-jtag:triggers=4,rcp=true',
-    'eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx,ref-clock=eth_ref',
+    'eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx',
   ], board: 'kc705'),
   pins: [
     for (final spec in const [
@@ -55,7 +55,7 @@ void main() {
   group('the ethernet device spec', () {
     test('takes phy=gmii and its clocks', () {
       final d = parseRiverDevices([
-        'eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx,ref-clock=eth_ref',
+        'eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx',
       ]).single;
       expect(d.name, 'eth0');
       expect(d.type, 'ethernet');
@@ -175,10 +175,10 @@ void main() {
 
     test('the 125 MHz and 200 MHz clocks exist', () {
       expect(xdc, contains('create_clock -period 8.000 [get_nets eth_tx_clk]'));
-      // The IDELAYCTRL reference is the buffered 200 MHz oscillator.
-      expect(xdc, contains('create_clock -period 5.000 [get_nets sysosc_clk]'));
+      // The SoC IDELAYCTRL takes its reference from the DDR3 clock tree.
+      expect(xdc, contains('create_clock -period 5.000 [get_nets sysclk_diff]'));
       expect(rtl, contains('.clk125(eth_tx_clk)'));
-      expect(rtl, contains('.clk200(sysosc_clk)'));
+      expect(rtl, contains('.idelayctrl_rdy(idelayctrl_rdy_r)'));
       expect(rtl, contains(RegExp(r'^\s*IDELAYCTRL\s', multiLine: true)));
     });
   }, timeout: const Timeout(Duration(minutes: 60)));

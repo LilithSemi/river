@@ -519,7 +519,6 @@ class RiverDramDevice extends HarborDevice {
     ddr.input('ddr_reset').srcConnection! <= ddrDomain.reset;
     ddr.input('ddr_ck_fast').srcConnection! <= tree.ddrCk;
     ddr.input('ddr_ck90_fast').srcConnection! <= tree.ddrCk90;
-    ddr.input('ddr_idelay_ref').srcConnection! <= tree.idelayRef;
   }
 }
 

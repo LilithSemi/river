@@ -710,8 +710,11 @@ class RiverGenIpConfig {
   /// The GMII TX clock of the ethernet MAC.
   static const ethTxClockHz = 125000000;
 
-  /// The IDELAYCTRL reference clock of the ethernet MAC.
+  /// The IDELAYCTRL reference of the ethernet MAC when the SoC has no DDR3
+  /// clock tree to give one.
   static const ethRefClockHz = 200000000;
+
+  bool get _needsEthRef => hasEthernet && !hasDdrDevice;
 
   HarborDeviceSpec? _firstDeviceOfType(String type) {
     for (final d in devices) {
@@ -1441,20 +1444,19 @@ class RiverGenIpConfig {
             rate: HarborFixedClockRate(sdramClockFrequency!),
             sourceFrequency: oscFrequency,
           ),
-        // The ethernet TX clock gets its own PLL. The IDELAYCTRL reference is
-        // the buffered oscillator when it is 200 MHz, and a PLL output if not.
-        if (hasEthernet) ...[
+        // The ethernet TX clock gets its own PLL.
+        if (hasEthernet)
           HarborClockConfig(
             name: 'eth_tx',
             rate: const HarborFixedClockRate(ethTxClockHz),
             sourceFrequency: oscFrequency,
           ),
+        if (_needsEthRef)
           HarborClockConfig(
             name: 'eth_ref',
             rate: const HarborFixedClockRate(ethRefClockHz),
             sourceFrequency: oscFrequency,
           ),
-        ],
         // One domain for each named clock that a device uses. A gated clock
         // is made as `<name>_src`, and its gate drives `<name>` below.
         for (final name in usedClocks)
@@ -2008,7 +2010,8 @@ class RiverGenIpConfig {
         ...clocks,
         if (usbDfu) 'usb': oscFrequency,
         if (_hasMemClock(target)) 'mem': sdramClockFrequency!,
-        if (hasEthernet) ...{'eth_tx': ethTxClockHz, 'eth_ref': ethRefClockHz},
+        if (hasEthernet) 'eth_tx': ethTxClockHz,
+        if (_needsEthRef) 'eth_ref': ethRefClockHz,
       },
       oscillatorHz: oscFrequency,
       fabric: fabricKind,

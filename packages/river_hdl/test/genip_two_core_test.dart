@@ -27,7 +27,7 @@ RiverGenIpConfig _estuary(List<String> cores) => RiverGenIpConfig(
     'watchdog=watchdog:0x10004000',
     'sdio=sdio:0x10001000:dma=true,samplefall=false',
     'debug-jtag:triggers=4,rcp=true',
-    'eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx,ref-clock=eth_ref',
+    'eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx',
   ], board: 'kc705'),
   pins: [
     for (final spec in const [
