@@ -6,35 +6,35 @@
 }:
 let
   cfg = config.hardware.river;
+  ip = "${cfg.ipPackage}/${cfg.ipPackage.socName}";
 
-  # Compile the ACPI DSDT that genip emitted into the IP package (one `.asl`)
-  # into an AML blob for Weir to embed via `-Daml`.
+  # The IP package also holds an APIC table source, so name the DSDT source.
   aml =
     pkgs.runCommand "river.aml"
       {
         nativeBuildInputs = [ pkgs.acpica-tools ];
       }
       ''
-        iasl -p ./river ${cfg.ipPackage}/*.asl
+        iasl -p ./river ${ip}.asl
         mv ./river.aml $out
       '';
 
-  # Compile the device tree source that genip emitted into the IP package (one
-  # `.dts`) into a DTB for Weir to embed via `-Ddtb`.
   dtb =
     pkgs.runCommand "river.dtb"
       {
         nativeBuildInputs = [ pkgs.dtc ];
       }
       ''
-        dtc -I dts -O dtb -o $out ${cfg.ipPackage}/*.dts
+        dtc -I dts -O dtb -o $out ${ip}.dts
       '';
 
+  # Weir takes the CPU clock for CPPC from the board info.
   weirFirmware = pkgs.weir.overrideAttrs (
     f: p: {
       zigBuildFlags = (p.zigBuildFlags or [ ]) ++ [
         "-Daml=${aml}"
         "-Ddtb=${dtb}"
+        "-Dboard-info=${ip}.board.zon"
       ];
     }
   );
