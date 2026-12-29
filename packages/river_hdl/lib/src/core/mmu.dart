@@ -934,28 +934,33 @@ class RiverMmu extends Module {
         fastLoadPa = mux(dataPagingOn & dtlbHit, dtlbPa, dportAddr);
       }
       if (narrow) xlate = xlate & ~highOf(fastLoadPa);
-      fastLoadTry = Logic(name: 'fastLoadTry');
+      // Only the address sets the flop. Thus a busy bus does not send the
+      // loads after it to the arbiter.
+      final fastLoadOk =
+          (~exclusiveIn &
+                  (probeIn == null ? Const(1) : ~probeIn) &
+                  (checkMisaligned ? ~restrictedIn : Const(1)) &
+                  xlate &
+                  fastLoadCacheable)
+              .named('fastLoadOk');
       slowDataEligR = flop(
         clk,
-        dportEn & ~dportWe & ~fastLoadTry,
+        dportEn & ~dportWe & ~fastLoadOk,
         reset: reset,
       ).named('slowDataEligR');
       final slowRead =
           (~busActive & ~dpDoneR & dportEn & ~privStale & slowDataEligR).named(
             'slowDataGrant',
           );
+      fastLoadTry = Logic(name: 'fastLoadTry');
       fastLoadTry <=
           (dportEn &
               ~dportWe &
               ~dpDoneR &
               ~busActive &
               ~privStale &
-              ~exclusiveIn &
-              (probeIn == null ? Const(1) : ~probeIn) &
-              (checkMisaligned ? ~restrictedIn : Const(1)) &
               ~slowRead &
-              xlate &
-              fastLoadCacheable);
+              fastLoadOk);
     }
     // A write never uses the fast port, so it does not wait for it.
     Logic dataGrant(Logic c) =>
