@@ -136,6 +136,7 @@ class InOrderLongOp extends Module {
     bool enableMisalignedLoads = false,
     bool exactMemoryReads = false,
     bool satpWriteFence = true,
+    bool csrIntent = false,
     bool exclusiveAmo = false,
     bool microcodePrefetch = false,
     int counterWidth = 32,
@@ -342,6 +343,7 @@ class InOrderLongOp extends Module {
       enableMisalignedLoads: enableMisalignedLoads,
       exactMemoryReads: exactMemoryReads,
       satpWriteFence: satpWriteFence,
+      csrIntent: csrIntent,
       loadFaultTval: opt('load_fault_tval', loadFaultTval, w),
       microcode: microcode,
       mxlen: mxlen,
@@ -514,6 +516,10 @@ class InOrderLongOp extends Module {
         mux<Logic>(sel, engine.loadSize, pipeLoadSize);
     addOutput('mem_exclusive') <= sel & engine.memExclusive;
     addOutput('fence_wait') <= sel & (engine.fence | engine.dataFence);
+    if (csrIntent) {
+      addOutput('csr_write_kind', width: 2) <= engine.output('csrWriteKind');
+      addOutput('csr_operand', width: w) <= engine.output('csrOperand');
+    }
 
     Sequential(clk, [
       If(

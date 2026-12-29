@@ -94,6 +94,7 @@ class RiverDebugModule extends Module {
     Logic? hartHalted,
     Logic? regRdata,
     Logic? regReady,
+    Logic? regError,
     Logic? sbaRdata,
     Logic? sbaAck,
     this.xlen = 64,
@@ -137,6 +138,10 @@ class RiverDebugModule extends Module {
     final regReadyIn = regReady == null
         ? Const(1)
         : addInput('reg_ready', regReady);
+    // The hart could not do the access. The command ends with cmderr 3.
+    final regErrorIn = regError == null
+        ? null
+        : addInput('reg_error', regError);
     final sbaRdataIn = sbaRdata == null
         ? Const(0, width: xlen)
         : addInput('sba_rdata', sbaRdata, width: xlen);
@@ -778,9 +783,14 @@ class RiverDebugModule extends Module {
                   cmdActive < Const(0),
                   regReadReg < Const(0),
                   regWriteReg < Const(0),
+                  if (regErrorIn != null)
+                    If(
+                      regErrorIn & cmderr.eq(0),
+                      then: [cmderr < Const(3, width: 3)],
+                    ),
                   // Only a read pulls the result back into data0/data1.
                   If(
-                    ~cmdWrite,
+                    regErrorIn == null ? ~cmdWrite : ~cmdWrite & ~regErrorIn,
                     then: [
                       data0 < regRdataIn.getRange(0, 32),
                       if (xlen == 64) data1 < regRdataIn.getRange(32, 64),

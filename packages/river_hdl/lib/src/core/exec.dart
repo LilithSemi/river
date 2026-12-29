@@ -398,6 +398,10 @@ abstract class ExecutionUnit extends Module {
   /// Pulse [xlateFence] on a satp write. A core that tags its translation
   /// caches with the address space identifier sets this to false.
   final bool satpWriteFence;
+
+  /// Drive [csrWriteKind] and [csrOperand], which tell the CSR file during the
+  /// CSR read what the write that follows will do.
+  final bool csrIntent;
   Logic get misalignedLoad => output('misalignedLoad');
   Logic get loadSize => output('loadSize');
   late final Logic _misalignedLoadAllowed;
@@ -927,6 +931,7 @@ abstract class ExecutionUnit extends Module {
     this.enableMisalignedLoads = false,
     this.exactMemoryReads = false,
     this.satpWriteFence = true,
+    this.csrIntent = false,
     Logic? loadFaultTval,
     this.useIterativeMul = true,
     required this.microcode,
@@ -1789,6 +1794,17 @@ abstract class ExecutionUnit extends Module {
     _fpSettle = Logic(name: 'fpSettle');
     _fpStage = Logic(name: 'fpStage');
     final rs1 = Logic(name: 'rs1State', width: mxlen.size);
+    if (csrIntent) {
+      final funct3 = fields['funct3'];
+      if (funct3 == null) {
+        throw ArgumentError('The CSR write kind needs a funct3 field.');
+      }
+      // 0 no write, 1 write, 2 set, 3 clear: funct3[1:0] of the CSR op. The
+      // rs1 latch holds the rs1 value or the uimm when the CSR read starts.
+      addOutput('csrWriteKind', width: 2) <=
+          mux<Logic>(_csrNoWrite, Const(0, width: 2), funct3.slice(1, 0));
+      addOutput('csrOperand', width: mxlen.size) <= rs1;
+    }
     final rs2 = Logic(name: 'rs2State', width: mxlen.size);
     // Third source latch, used by the fused multiply-add ops (rs3). Its FP read
     // reuses fprs1Read (reads are sequential), so no extra regfile port is needed.
@@ -2739,6 +2755,7 @@ class DynamicExecutionUnit extends ExecutionUnit {
     super.enableMisalignedLoads,
     super.exactMemoryReads,
     super.satpWriteFence,
+    super.csrIntent,
     super.loadFaultTval,
     required super.microcode,
     required super.mxlen,
@@ -5924,6 +5941,7 @@ class StaticExecutionUnit extends ExecutionUnit {
     super.enableMisalignedLoads,
     super.exactMemoryReads,
     super.satpWriteFence,
+    super.csrIntent,
     super.loadFaultTval,
     super.hasUser = false,
     required super.microcode,

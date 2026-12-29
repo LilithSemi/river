@@ -10,6 +10,7 @@ import 'package:rohd_bridge/rohd_bridge.dart';
 import 'boards.dart';
 import 'clock_gate.dart';
 import 'core.dart';
+import 'core/imsic_port.dart';
 import 'core/debug_subsystem.dart';
 import 'ctrl_proto.dart';
 import 'devices.dart';
@@ -512,6 +513,20 @@ class PinAssignment {
 
   bool get isDevicePin => deviceName.isNotEmpty;
 }
+
+/// Whether [m] has a device tree node with an IMSIC compatible.
+bool riverIsImsic(BridgeModule m) => switch (m) {
+  final HarborDeviceTreeNodeProvider p => [
+    p.dtNode,
+    ...p.extraDtNodes,
+  ].any((n) => n.compatible.any((c) => c.contains('imsics'))),
+  _ => false,
+};
+
+ArgumentError _imsicTiedOff(String name) => ArgumentError(
+  'Device "$name": an IMSIC needs a core with its IMSIC CSR '
+  'port connected, and genip ties that port off.',
+);
 
 class RiverGenIpConfig {
   final String name;
@@ -1519,6 +1534,14 @@ class RiverGenIpConfig {
       );
     }
 
+    // genip ties the IMSIC CSR port of every core off. An IMSIC on the bus
+    // would then take MSIs that never reach a hart, and stopei would trap.
+    // A device of another type with an IMSIC compatible fails after it is
+    // built.
+    for (final d in mmioDevices) {
+      if (d.type == 'imsic') throw _imsicTiedOff(d.name);
+    }
+
     // The CLINT (if present) drives each hart's machine timer/software interrupt
     // lines. The core is built before the peripherals, so make a net per hart
     // now, feed it to the core, and connect the CLINT output to it after the
@@ -1614,6 +1637,10 @@ class RiverGenIpConfig {
         timerPending: timerNet,
         swPending: swNet,
         timeIn: timeNet,
+        // No SoC has an IMSIC yet, so the *ireg and *topei accesses trap.
+        imsic: coreConfig.hasSsaia
+            ? RiverImsicCsrInterface.tiedOff(coreConfig.mxlen.size)
+            : null,
         fabricKind: fabricKind,
         crossFabricClock: clocks.containsKey('fabric'),
         invalValid: invalNets[hartIndex]?.valid,
@@ -1775,6 +1802,9 @@ class RiverGenIpConfig {
       ),
       masterStage: stageMasters,
     );
+    for (final p in soc.peripherals) {
+      if (riverIsImsic(p)) throw _imsicTiedOff(p.name);
+    }
     final peripheralsByName = {for (final p in soc.peripherals) p.name: p};
 
     // ROHD connects the stage only when both ends are in the SoC, so this
@@ -2122,6 +2152,7 @@ class RiverGenIpConfig {
       xlen: xlen,
       fabricKind: fabricKind,
       target: target,
+      regError: core.tryOutput('debug_reg_error') != null,
     );
     soc.addMaster(dbg, busInterfaceName: 'bus');
 
@@ -2152,6 +2183,9 @@ class RiverGenIpConfig {
     dbg.input('hart_halted').srcConnection! <= core.output('debug_halted');
     dbg.input('reg_rdata').srcConnection! <= core.output('debug_reg_rdata');
     dbg.input('reg_ready').srcConnection! <= core.output('debug_reg_ready');
+    if (core.tryOutput('debug_reg_error') case final e?) {
+      dbg.input('reg_error').srcConnection! <= e;
+    }
 
     // No top-level JTAG pads: the TAP comes off the FPGA config JTAG (ECP5
     // JTAGG or Xilinx BSCANE2 on USER1, selected by target) inside the

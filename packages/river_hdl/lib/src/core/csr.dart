@@ -3,6 +3,7 @@ import 'package:rohd_hcl/rohd_hcl.dart' hide DataPortInterface, DataPortGroup;
 import 'package:rohd_hcl/rohd_hcl.dart' as hcl show DataPortInterface;
 import 'package:river/river.dart';
 import '../data_port.dart';
+import 'imsic_port.dart';
 
 class RiscVMstatusCsr extends CsrConfig {
   // mstatus holds the WHOLE status state of the hart. sstatus is only a
@@ -230,6 +231,14 @@ class RiscVCsrFile extends Module {
   /// trap back.
   final bool hasSstc;
 
+  /// Ssaia: the AIA CSRs. *iselect is local, *ireg and *topei go out on the
+  /// IMSIC port, and *topi comes from mip and mie.
+  final bool hasSsaia;
+  RiverImsicCsrInterface? _imsic;
+  Logic? _csrWriteKindIn;
+  Logic? _csrOperandIn;
+  Logic? _csrDebugIn;
+
   /// How many performance counters to build, as mhpmcounter3 upwards. Counters
   /// above this many read as zero.
   final int hpmCounters;
@@ -340,6 +349,15 @@ class RiscVCsrFile extends Module {
     this.hasHypervisor = false,
     this.hasStateen = false,
     this.hasSstc = false,
+    // The IMSIC CSR port. With it the file has the Ssaia CSRs. [csrWriteKind]
+    // and [csrOperand] tell the file during a CSR read what the write after it
+    // does, so that one port op does the whole read-modify-write.
+    RiverImsicCsrInterface? imsic,
+    Logic? csrWriteKind,
+    Logic? csrOperand,
+    // High while the Debug Module owns the read port. A port op belongs to the
+    // side that started it, and only that side gets its result.
+    Logic? csrDebug,
     this.hpmCounters = 0,
     // One pulse per countable event. A pulse advances every counter whose
     // mhpmevent selects that event.
@@ -361,7 +379,8 @@ class RiscVCsrFile extends Module {
        marchidValue = marchid,
        mimpidValue = mimpid,
        mhartidValue = mhartid,
-       rpipelineCapValue = rpipelineCap {
+       rpipelineCapValue = rpipelineCap,
+       hasSsaia = imsic != null {
     this.clk = addInput('clk', clk);
     this.reset = addInput('reset', reset);
     this.mode = addInput('mode', mode, width: 3);
@@ -521,6 +540,25 @@ class RiscVCsrFile extends Module {
         inputTags: {DataPortGroup.control, DataPortGroup.data},
         uniquify: (og) => 'csrWrite_$og',
       );
+
+    if (imsic != null) {
+      if (!hasSupervisor || csrWriteKind == null || csrOperand == null) {
+        throw ArgumentError(
+          'Ssaia needs supervisor mode and the CSR write intent.',
+        );
+      }
+      _imsic = imsic.clone()
+        ..connectIO(
+          this,
+          imsic,
+          outputTags: {RiverImsicCsrGroup.request},
+          inputTags: {RiverImsicCsrGroup.response},
+          uniquify: (og) => 'imsic_$og',
+        );
+      _csrWriteKindIn = addInput('csrWriteKind', csrWriteKind, width: 2);
+      _csrOperandIn = addInput('csrOperand', csrOperand, width: mxlen.size);
+      _csrDebugIn = addInput('csrDebug', csrDebug ?? Const(0));
+    }
 
     final cfg = _buildConfig(mxlen);
 
@@ -902,6 +940,30 @@ class RiscVCsrFile extends Module {
           arch: SimpleRwCsr('stimecmp', mxlen.size),
           addr: CsrAddress.stimecmp.address,
           resetValue: -1,
+          width: mxlen.size,
+          isBackdoorWritable: false,
+        ),
+
+      // The AIA select registers. With an IMSIC each must hold any 8-bit value,
+      // and 8 bits is all the port carries. The upper bits are WARL zero, so a
+      // custom select (bit XLEN-1 set) reads back as a standard value. Their
+      // data registers have no storage here, see _aiaRead.
+      if (hasSsaia)
+        for (final a in [CsrAddress.siselect, CsrAddress.miselect])
+          CsrInstanceConfig(
+            arch: SimpleRwCsr(a.name, 8),
+            addr: a.address,
+            resetValue: 0,
+            width: 8,
+            isBackdoorWritable: false,
+          ),
+      // Smaia: no interrupt filtering, so mvien is read-only zero and mvip is
+      // a view of mip, see _supervisorAliases.
+      if (hasSsaia)
+        CsrInstanceConfig(
+          arch: WarLZeroCsr('mvien', mxlen.size),
+          addr: CsrAddress.mvien.address,
+          resetValue: 0,
           width: mxlen.size,
           isBackdoorWritable: false,
         ),
@@ -1715,6 +1777,164 @@ class RiscVCsrFile extends Module {
     return allowed | (_virtInput ?? Const(0));
   }
 
+  // *topi: the IID of the top interrupt in [pend] in bits 27:16, and IPRIO 1
+  // when there is one. With the iprio array all zero the AIA allows the fixed
+  // IPRIO of 1. [order] starts at the highest priority.
+  Logic _topi(Logic pend, List<int> order, String tag) {
+    Logic iid = Const(0, width: 12);
+    for (final bit in order.reversed) {
+      iid = mux<Logic>(pend[bit], Const(bit, width: 12), iid);
+    }
+    final some = iid.or();
+    return [
+      Const(0, width: mxlen.size - 28),
+      iid,
+      Const(0, width: 15),
+      some,
+    ].concat().named('${tag}Value');
+  }
+
+  // The Ssaia CSRs on the read port. siselect and miselect are CsrTop
+  // registers. The other six share three compares on the address with bit 9,
+  // the level, masked out. Returns null without Ssaia.
+  ({
+    Logic exists,
+    Logic any,
+    Logic port,
+    Logic data,
+    ({Logic done, Logic ok}) Function(Logic legal) wire,
+  })?
+  _aiaRead(Logic addr) {
+    if (!hasSsaia) return null;
+    final imsic = _imsic!;
+    final base = (addr & Const(0xDFF, width: 12)).named('csrAiaBaseRd');
+    final isIreg = base.eq(Const(0x151, width: 12)).named('csrIsIreg');
+    final isTopei = base.eq(Const(0x15C, width: 12)).named('csrIsTopei');
+    final isTopi = base.eq(Const(0xDB0, width: 12)).named('csrIsTopi');
+    final level = addr[9];
+
+    Logic select(CsrAddress a) =>
+        _csrTop.getBackdoorPortsByAddr(0, a.address).rdData!.getRange(0, 8);
+    final isel = mux<Logic>(
+      level,
+      select(CsrAddress.miselect),
+      select(CsrAddress.siselect),
+    ).named('aiaIsel');
+    // 0x70 to 0xFF is the IMSIC file. 0x30 to 0x3F is the iprio array, all
+    // read-only zero, and on RV64 only its even registers exist.
+    final selImsic = isel[7] | isel.getRange(4, 7).eq(Const(7, width: 3));
+    final selPrio =
+        isel.getRange(4, 8).eq(Const(3, width: 4)) &
+        (mxlen == RiscVMxlen.rv64 ? ~isel[0] : Const(1));
+    final port = ((isIreg & selImsic) | isTopei).named('csrAiaPortRd');
+    final exists = ((isIreg & (selImsic | selPrio)) | isTopei | isTopi).named(
+      'csrAiaExists',
+    );
+
+    final mipNow = Logic(name: 'aiaMip', width: mxlen.size)
+      ..gets(_mipWithSei(_mipRaw));
+    final mieNow = Logic(name: 'aiaMie', width: mxlen.size)
+      ..gets(_csrTop.getBackdoorPortsByAddr(0, CsrAddress.mie.address).rdData!);
+    final enabled = mipNow & mieNow;
+    final mtopi = _topi(enabled & ~_midelegRaw, const [
+      11,
+      3,
+      7,
+      9,
+      1,
+      5,
+    ], 'mtopi');
+    final stopi = _topi(enabled & _sInterruptMask, const [9, 1, 5], 'stopi');
+
+    // One port op per CSR instruction. The read step sends the op of the whole
+    // instruction and holds done low until the response. The write step that
+    // follows then has nothing left to do.
+    final state = Logic(name: 'aiaState', width: 2);
+    final rspData = Logic(name: 'aiaRspData', width: mxlen.size);
+    final rspIllegal = Logic(name: 'aiaRspIllegal');
+    final reqLevel = Logic(name: 'aiaReqLevel');
+    final reqOp = Logic(
+      name: 'aiaReqOp',
+      width: RiverImsicCsrInterface.opWidth,
+    );
+    final reqIsel = Logic(name: 'aiaReqIsel', width: 8);
+    final reqWdata = Logic(name: 'aiaReqWdata', width: mxlen.size);
+    final reqDebug = Logic(name: 'aiaReqDebug');
+    final debug = _csrDebugIn!;
+    final kind = _csrWriteKindIn!;
+    final op = mux<Logic>(
+      isTopei,
+      mux<Logic>(
+        kind.eq(Const(0, width: 2)),
+        Const(RiverImsicCsrInterface.opTopeiRead, width: 3),
+        Const(RiverImsicCsrInterface.opTopeiClaim, width: 3),
+      ),
+      kind.zeroExtend(3),
+    );
+    // State 1 is the request phase and state 2 the response phase.
+    imsic.coreReset <= reset;
+    imsic.reqValid <= state.eq(Const(1, width: 2));
+    imsic.respReady <= state.eq(Const(2, width: 2));
+    imsic.reqLevel <= reqLevel;
+    imsic.reqOp <= reqOp;
+    imsic.reqIsel <= reqIsel;
+    imsic.reqWdata <= reqWdata;
+
+    ({Logic done, Logic ok}) wire(Logic legal) {
+      final start = csrRead.en & legal & port & state.eq(Const(0, width: 2));
+      final owned = ~(reqDebug ^ debug);
+      List<Conditional> capture() => [
+        rspData < imsic.respRdata,
+        rspIllegal < imsic.respIllegal,
+        state < 3,
+      ];
+      Sequential(clk, [
+        Case(state, [
+          CaseItem(Const(0, width: 2), [
+            If(
+              start,
+              then: [
+                state < 1,
+                reqLevel < level,
+                reqOp < op,
+                reqIsel < isel,
+                reqWdata < _csrOperandIn!,
+                reqDebug < debug,
+              ],
+            ),
+          ]),
+          CaseItem(Const(1, width: 2), [
+            If(imsic.reqReady, then: [state < 2]),
+          ]),
+          CaseItem(Const(2, width: 2), [
+            If(imsic.respValid & ~reset, then: capture()),
+          ]),
+          // The exec unit can hold the read a cycle into a trap. Wait for it
+          // to drop, so that one access never sends two ops. A result that
+          // the other side started is dropped.
+          CaseItem(Const(3, width: 2), [
+            If(~csrRead.en | ~owned, then: [state < 0]),
+          ]),
+        ]),
+      ], reset: reset);
+      // The port access is done when the response is in. An illegal response
+      // makes the read invalid, which traps.
+      return (done: state.eq(Const(3, width: 2)) & owned, ok: ~rspIllegal);
+    }
+
+    return (
+      exists: exists,
+      any: (isIreg | isTopei | isTopi).named('csrIsAiaRd'),
+      port: port,
+      data: mux<Logic>(
+        isTopi,
+        mux<Logic>(level, mtopi, stopi),
+        mux<Logic>(port, rspData, Const(0, width: mxlen.size)),
+      ).named('aiaReadData'),
+      wire: wire,
+    );
+  }
+
   void _wireLegalityAndFrontdoor() {
     final rdAddr12 = Logic(width: 12, name: 'csrReadAddr12');
     final wrAddr12 = Logic(width: 12, name: 'csrWriteAddr12');
@@ -1813,10 +2033,23 @@ class RiscVCsrFile extends Module {
     final isHpmZeroWr = hpmZeroHit(wrAddr12, 'wr');
     final rdFp = hasFcsr ? rdAddr12.gte(1) & rdAddr12.lte(3) : Const(0);
     final wrFp = hasFcsr ? wrAddr12.gte(1) & wrAddr12.lte(3) : Const(0);
+    final aia = _aiaRead(rdAddr12);
+    // The write step of an *ireg or *topei instruction. The read step did the
+    // port op, so the write is legal and stores nothing.
+    final wrAiaBase = hasSsaia
+        ? (wrAddr12 & Const(0xDFF, width: 12)).named('csrAiaBaseWr')
+        : null;
+    final aiaWr = wrAiaBase == null
+        ? null
+        : (wrAiaBase.eq(Const(0x151, width: 12)) |
+                  wrAiaBase.eq(Const(0x15C, width: 12)))
+              .named('csrIsAiaWr');
+    final rdExists = _addrExists(rdAddr12) | isTimeRd | isHpmZeroRd;
+    final wrWritable = _isFrontdoorWritable(wrAddr12) | isHpmZeroWr;
     final fpEnabled = _statusRead(_mstatusRaw).slice(14, 13).neq(0);
     final rdLegal =
         (~rdFp | fpEnabled) &
-        (_addrExists(rdAddr12) | isTimeRd | isHpmZeroRd) &
+        (aia == null ? rdExists : rdExists | aia.exists) &
         _privOk(rdAddr12) &
         _satpOk(rdAddr12) &
         _stimecmpOk(rdAddr12) &
@@ -1832,10 +2065,11 @@ class RiscVCsrFile extends Module {
         _satpOk(wrAddr12) &
         _stimecmpOk(wrAddr12) &
         _stateenOk(wrAddr12) &
-        (_isFrontdoorWritable(wrAddr12) | isHpmZeroWr);
+        (aiaWr == null ? wrWritable : wrWritable | aiaWr);
 
     _fdRead.addr <= aliasAddr(rdAddr12, 'rd', readAliases);
-    _fdRead.en <= csrRead.en & rdLegal & ~rdFp;
+    final fdReadEn = csrRead.en & rdLegal & ~rdFp;
+    _fdRead.en <= (aia == null ? fdReadEn : fdReadEn & ~aia.any);
     // An aliased S read gets the whole M register back, so narrow it to what
     // that S CSR is allowed to show. A plain `csrr mip` also has to show the
     // PLIC SEIP line, which the register itself does not hold.
@@ -1915,9 +2149,17 @@ class RiscVCsrFile extends Module {
     if (_hpmZeroAddrs.isNotEmpty) {
       rdData = mux<Logic>(isHpmZeroRd, Const(0, width: mxlen.size), rdData);
     }
+    if (aia == null) {
+      csrRead.done <= csrRead.en;
+      csrRead.valid <= csrRead.en & rdLegal;
+    } else {
+      rdData = mux<Logic>(aia.any, aia.data, rdData);
+      final waits = (aia.port & rdLegal).named('csrAiaWaits');
+      final portDone = aia.wire(rdLegal);
+      csrRead.done <= csrRead.en & (~waits | portDone.done);
+      csrRead.valid <= csrRead.en & rdLegal & (~waits | portDone.ok);
+    }
     csrRead.data <= rdData;
-    csrRead.done <= csrRead.en;
-    csrRead.valid <= csrRead.en & rdLegal;
 
     _fdWrite.addr <= aliasAddr(wrAddr12, 'wr', aliases);
 
@@ -1926,7 +2168,8 @@ class RiscVCsrFile extends Module {
 
     // An absent counter has no register behind it, so the write must not reach
     // the block. It still reports valid, so software sees the write accepted.
-    _fdWrite.en <= csrWrite.en & wrLegal & ~wrFp & ~isHpmZeroWr;
+    final fdWriteEn = csrWrite.en & wrLegal & ~wrFp & ~isHpmZeroWr;
+    _fdWrite.en <= (aiaWr == null ? fdWriteEn : fdWriteEn & ~aiaWr);
     csrWrite.done <= csrWrite.en;
     csrWrite.valid <= csrWrite.en & wrLegal;
   }
@@ -2233,12 +2476,14 @@ class RiscVCsrFile extends Module {
     return _csrTop.getBackdoorPortsByAddr(0, _physAddr(address.toInt()));
   }
 
-  // The supervisor CSR aliases: each S address and the M register that actually
-  // holds its state. None of the three has a register of its own.
+  // The CSR aliases: each address and the M register that actually holds its
+  // state. None of them has a register of its own. mvip is the Smaia view of
+  // the software bits of mip.
   Map<int, int> get _supervisorAliases => {
     CsrAddress.sstatus.address: CsrAddress.mstatus.address,
     CsrAddress.sie.address: CsrAddress.mie.address,
     CsrAddress.sip.address: CsrAddress.mip.address,
+    if (hasSsaia) CsrAddress.mvip.address: CsrAddress.mip.address,
   };
 
   /// The bits of mcountinhibit that software may set: bit 0 for mcycle, bit 2
@@ -2309,8 +2554,17 @@ class RiscVCsrFile extends Module {
       return _statusRead(raw) & _maskConst(_sstatusMask);
     }
     if (archAddr == CsrAddress.sie.address) return raw & _sInterruptMask;
+    if (archAddr == CsrAddress.mvip.address) return raw & _mvipMask;
     // sip: the PLIC line joins mip.SEIP before the supervisor mask.
     return _mipWithSei(raw) & _sInterruptMask;
+  }
+
+  // mvip shows SSIP, STIP and the software SEIP bit of mip. With STCE set the
+  // timer owns STIP, and mvip bit 5 reads zero.
+  Logic get _mvipMask {
+    final mask = _maskConst((1 << 1) | (1 << 5) | (1 << 9));
+    if (_sstcPending == null) return mask;
+    return mask.withSet(5, ~_stce);
   }
 
   // What a write through an aliased S CSR may change in the M register.
@@ -2319,6 +2573,7 @@ class RiscVCsrFile extends Module {
       return _maskConst(_sstatusMask);
     }
     if (archAddr == CsrAddress.sie.address) return _sInterruptMask;
+    if (archAddr == CsrAddress.mvip.address) return _mvipMask;
     // sip.SEIP is READ-ONLY to supervisor: the PLIC owns that line, and the
     // software bit behind it belongs to M-mode. Everything else the supervisor
     // set delegates stays writable (Weir writes STIP for the SBI timer).

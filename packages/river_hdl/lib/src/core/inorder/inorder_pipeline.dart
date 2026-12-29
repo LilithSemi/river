@@ -64,6 +64,9 @@ class InOrderPipeline extends RiverCommitPipeline {
     // EX lets a misaligned load go to MEM, which traps one that crosses a word.
     bool misalignedLoads = false,
     bool satpWriteFence = true,
+    // Export the CSR write intent of the long-op engine for the CSR file. See
+    // [ExecutionUnit.csrIntent].
+    bool csrIntent = false,
     bool exclusiveAmo = false,
     bool microcodePrefetch = false,
     int? fetchLineBytes,
@@ -490,6 +493,7 @@ class InOrderPipeline extends RiverCommitPipeline {
       hasUser: hasUser,
       exactMemoryReads: exactMemoryReads,
       satpWriteFence: satpWriteFence,
+      csrIntent: csrIntent,
       exclusiveAmo: exclusiveAmo,
       microcodePrefetch: microcodePrefetch,
       counterWidth: counterWidth,
@@ -574,5 +578,9 @@ class InOrderPipeline extends RiverCommitPipeline {
     addOutput('dpc', width: w) <= mux<Logic>(lo.haltTake, id.pc, lo.dpc);
     addOutput('drain_bus_error') <= mem.drainBusError;
     addOutput('drain_bus_error_addr', width: w) <= mem.drainBusErrorAddr;
+    if (csrIntent) {
+      addOutput('csrWriteKind', width: 2) <= lo.output('csr_write_kind');
+      addOutput('csrOperand', width: w) <= lo.output('csr_operand');
+    }
   }
 }

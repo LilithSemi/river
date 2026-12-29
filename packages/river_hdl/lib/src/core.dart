@@ -6,6 +6,7 @@ import 'data_port.dart';
 
 import 'core/csr.dart';
 import 'core/fence_flush_control.dart';
+import 'core/imsic_port.dart';
 import 'formal/rvfi.dart';
 import 'core/mmu.dart';
 import 'core/misaligned_load.dart';
@@ -46,6 +47,9 @@ class RiverCore extends BridgeModule {
     Logic? timerPending,
     Logic? swPending,
     Logic? timeIn,
+    // The IMSIC CSR port, with Ssaia only. Null ties it off, so the *ireg and
+    // *topei accesses trap. See [RiverImsicCsrInterface].
+    RiverImsicCsrInterface? imsic,
     List<String> staticInstructions = const [],
     WishboneConfig? busConfig,
     HarborFabricKind fabricKind = HarborFabricKind.wishbone,
@@ -194,6 +198,8 @@ class RiverCore extends BridgeModule {
     Logic? dbgCsrSel; // halted && the regno is a CSR (borrow the CSR read port)
     Logic? dbgCsrData; // CSR file read result for a debug CSR access
     Logic? dbgCsrWrite; // halted && an abstract write names a CSR
+    // halted && the regno is an AIA CSR that the IMSIC port serves
+    Logic? dbgCsrPort;
     // Hardware execute triggers (mcontrol, type 2). Present only when
     // debugTriggers > 0. tdata1[i]/tdata2[i] are the per-trigger config/match;
     // triggerMatch fires when an enabled execute trigger matches the current PC.
@@ -231,6 +237,7 @@ class RiverCore extends BridgeModule {
       addOutput('debug_dpc', width: config.mxlen.size);
       addOutput('debug_reg_rdata', width: config.mxlen.size);
       addOutput('debug_reg_ready');
+      if (config.hasSsaia) addOutput('debug_reg_error');
       haltReqIn = input('debug_halt_req');
       resumeReqIn = input('debug_resume_req');
       debugHalted = Logic(name: 'debugHalted');
@@ -284,6 +291,14 @@ class RiverCore extends BridgeModule {
         dbgCsrSel = ~isGpr & debugHalted;
         dbgCsrData = Logic(name: 'dbgCsrData', width: config.mxlen.size);
         dbgCsrWrite = input('debug_reg_write') & ~isGpr & debugHalted;
+        if (config.hasSsaia) {
+          final base = dbgRegAddr12 & Const(0xDFF, width: 12);
+          dbgCsrPort =
+              (dbgCsrSel &
+                      (base.eq(Const(0x151, width: 12)) |
+                          base.eq(Const(0x15C, width: 12))))
+                  .named('dbgCsrPort');
+        }
       }
       // debug_reg_ready is driven below, once `regs` exists: it must honor the
       // regfile read latency (a registered BRAM read is 1+ cycles behind the
@@ -1396,12 +1411,25 @@ class RiverCore extends BridgeModule {
     // commands. Its ready must lag reg_read by the regfile read latency (the same
     // delay the operand read applies), otherwise the DM latches stale read data on
     // a registered-BRAM regfile (readLatency >= 1, e.g. the Xilinx/ECP5 builds).
+    // An AIA CSR waits for its IMSIC port op instead, and reports an illegal
+    // access as an error.
+    final dbgPortDone = dbgCsrPort == null ? null : Logic(name: 'dbgPortDone');
+    final dbgPortError = dbgCsrPort == null
+        ? null
+        : Logic(name: 'dbgPortError');
     if (withDebug) {
+      final ready = delayReadHandshake(
+        input('debug_reg_read') | input('debug_reg_write'),
+        'dbgRegReady',
+      );
       output('debug_reg_ready') <=
-          delayReadHandshake(
-            input('debug_reg_read') | input('debug_reg_write'),
-            'dbgRegReady',
-          );
+          (dbgCsrPort == null
+              ? ready
+              : mux<Logic>(dbgCsrPort, dbgPortDone!, ready));
+      if (config.hasSsaia) {
+        output('debug_reg_error') <=
+            (dbgCsrPort == null ? Const(0) : dbgCsrPort & dbgPortError!);
+      }
     }
 
     // Interrupts.
@@ -1420,13 +1448,46 @@ class RiverCore extends BridgeModule {
     }
     // Supervisor external line -> mip.SEIP. Named `seiPending` at the module
     // boundary, the name the SoC and the CSR file both use for it.
-    final seiPendingIn = supervisorExternalPending == null
+    var seiPendingIn = supervisorExternalPending == null
         ? null
         : flop(
             clk,
             addInput('seiPending', supervisorExternalPending),
             reset: resetBranch(),
           );
+    // The IMSIC interrupt files join the PLIC lines: meip into mip.MEIP and
+    // seip into mip.SEIP. The CSR file uses the rest of the port.
+    final RiverImsicCsrInterface? imsicPort;
+    if (config.hasSsaia != config.hasSmaia) {
+      throw ArgumentError('River builds Ssaia and Smaia together.');
+    }
+    if (config.hasSsaia) {
+      if (!config.hasSupervisor ||
+          config.executionMode == ExecutionMode.outOfOrder ||
+          config.microcodeMode.onExec == MicrocodePipelineMode.none) {
+        throw ArgumentError(
+          'Ssaia needs supervisor mode and the in-order microcode executor.',
+        );
+      }
+      final src = imsic ?? RiverImsicCsrInterface.tiedOff(config.mxlen.size);
+      imsicPort = src.clone()
+        ..connectIO(
+          this,
+          src,
+          outputTags: {RiverImsicCsrGroup.request},
+          inputTags: {RiverImsicCsrGroup.response, RiverImsicCsrGroup.pending},
+          uniquify: (og) => 'imsic_$og',
+        );
+      externalPending =
+          externalPending | flop(clk, imsicPort.meip, reset: resetBranch());
+      final seip = flop(clk, imsicPort.seip, reset: resetBranch());
+      seiPendingIn = seiPendingIn == null ? seip : seiPendingIn | seip;
+    } else {
+      if (imsic != null) {
+        throw ArgumentError('An IMSIC port needs a core with Ssaia.');
+      }
+      imsicPort = null;
+    }
     // Per-cause CLINT lines: timer -> mip.MTIP, software -> mip.MSIP. Kept
     // distinct from externalPending (MEIP) so the SBI timer and IPIs reach the
     // right mcause, not the external-interrupt handler.
@@ -1473,7 +1534,16 @@ class RiverCore extends BridgeModule {
     if (dbgCsrData != null) {
       csrReadCsr = DataPortInterface(config.mxlen.size, 12);
       csrReadCsr.addr <= mux<Logic>(dbgCsrSel!, dbgRegAddr12!, csrRead.addr);
-      csrReadCsr.en <= mux<Logic>(dbgCsrSel, Const(1), csrRead.en);
+      // An AIA port CSR is read once per abstract command, the others for the
+      // whole halt.
+      final dbgEn = dbgCsrPort == null
+          ? Const(1)
+          : (~dbgCsrPort | input('debug_reg_read') | input('debug_reg_write'));
+      csrReadCsr.en <= mux<Logic>(dbgCsrSel, dbgEn, csrRead.en);
+      if (dbgCsrPort != null) {
+        dbgPortDone! <= csrReadCsr.done;
+        dbgPortError! <= ~csrReadCsr.valid;
+      }
       // Feed the CSR read result back to the pipeline and to the debugger.
       csrRead.data <= csrReadCsr.data;
       csrRead.done <= csrReadCsr.done;
@@ -1583,6 +1653,15 @@ class RiverCore extends BridgeModule {
     // pipeline exists.
     final perfDecode = Logic(name: 'perfDecode');
     final perfExecute = Logic(name: 'perfExecute');
+    // What the write after a CSR read does, so that the IMSIC port can do the
+    // whole read-modify-write in one op. Driven after the pipeline exists.
+    final csrIntent = imsicPort != null;
+    final csrWriteKind = csrIntent
+        ? Logic(name: 'csrWriteKind', width: 2)
+        : null;
+    final csrOperand = csrIntent
+        ? Logic(name: 'csrOperand', width: xlen)
+        : null;
 
     final csrs = config.hasCsrs
         ? RiscVCsrFile(
@@ -1615,6 +1694,10 @@ class RiverCore extends BridgeModule {
             hasHypervisor: config.hasHypervisor,
             hasStateen: config.hasStateen,
             hasSstc: config.hasSstc,
+            imsic: imsicPort,
+            csrWriteKind: csrWriteKind,
+            csrOperand: csrOperand,
+            csrDebug: dbgCsrSel,
             hpmCounters: config.hpmCounters,
             // The events the core can count. A counter reads zero while its
             // mhpmevent names an event that is absent here, which is how
@@ -2275,6 +2358,7 @@ class RiverCore extends BridgeModule {
         exactMemoryReads: physicalCaches,
         misalignedLoads: enableMisalignedLoads,
         satpWriteFence: !asidTlb,
+        csrIntent: csrIntent,
         exclusiveAmo: exclusiveBus,
         microcodePrefetch: config.microcodePrefetch,
         // No line size, so IF asks for the next line before the queue is
@@ -2405,6 +2489,7 @@ class RiverCore extends BridgeModule {
         enableMisalignedLoads: enableMisalignedLoads,
         exactMemoryReads: physicalCaches,
         satpWriteFence: !asidTlb,
+        csrIntent: csrIntent,
         loadFaultTval: loadUnit?.faultAddress,
         memAccessFault: !handleAccessFaults
             ? null
@@ -2448,6 +2533,20 @@ class RiverCore extends BridgeModule {
     }
     perfDecode <= (pipeline.tryOutput('perf_decode') ?? Const(0));
     perfExecute <= (pipeline.tryOutput('perf_execute') ?? Const(0));
+    if (csrWriteKind != null) {
+      // A Debug Module read of a CSR is a plain read and a write is a plain
+      // write, so a debugger write to *topei claims.
+      final kind = pipeline.output('csrWriteKind');
+      final operand = pipeline.output('csrOperand');
+      if (dbgCsrSel == null) {
+        csrWriteKind <= kind;
+        csrOperand! <= operand;
+      } else {
+        csrWriteKind <=
+            mux<Logic>(dbgCsrSel, input('debug_reg_write').zeroExtend(2), kind);
+        csrOperand! <= mux<Logic>(dbgCsrSel, dbgRegWdata!, operand);
+      }
+    }
 
     // Legacy L1 caches sit in FRONT of the MMU, so they are indexed and tagged by
     // VIRTUAL address. FENCE.I, SFENCE.VMA and satp writes invalidate both cache

@@ -87,6 +87,9 @@ class RiverPipeline extends RiverCommitPipeline {
     bool enableMisalignedLoads = false,
     bool exactMemoryReads = false,
     bool satpWriteFence = true,
+    // Export the CSR write intent of the exec unit for the CSR file. See
+    // [ExecutionUnit.csrIntent].
+    bool csrIntent = false,
     Logic? loadFaultTval,
     bool hasUser = false,
     bool hasCompressed = false,
@@ -1049,6 +1052,7 @@ class RiverPipeline extends RiverCommitPipeline {
               enableMisalignedLoads: enableMisalignedLoads,
               exactMemoryReads: exactMemoryReads,
               satpWriteFence: satpWriteFence,
+              csrIntent: csrIntent,
               loadFaultTval: loadFaultTvalIn,
               frm: frmIn,
               tsr: tsrIn,
@@ -1124,6 +1128,7 @@ class RiverPipeline extends RiverCommitPipeline {
               enableMisalignedLoads: enableMisalignedLoads,
               exactMemoryReads: exactMemoryReads,
               satpWriteFence: satpWriteFence,
+              csrIntent: csrIntent,
               loadFaultTval: loadFaultTvalIn,
               frm: frmIn,
               tsr: tsrIn,
@@ -1174,6 +1179,10 @@ class RiverPipeline extends RiverCommitPipeline {
                 exec.fence |
                 exec.xlateFence |
                 exec.interruptHold;
+      }
+      if (csrIntent) {
+        addOutput('csrWriteKind', width: 2) <= exec.output('csrWriteKind');
+        addOutput('csrOperand', width: mxlen.size) <= exec.output('csrOperand');
       }
       final illegalCause = Const(2, width: 6); // illegal instruction
       final illegalIsIntr = Const(0);

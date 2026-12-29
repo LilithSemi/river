@@ -735,6 +735,13 @@ class RiverCoreConfig {
   /// relays the machine timer back as a supervisor interrupt.
   bool get hasSstc => extensions.any((e) => e.name == 'Sstc');
 
+  /// Whether the AIA CSRs for an IMSIC (Ssaia) are configured. The core then
+  /// has an IMSIC CSR port, and a SoC with no IMSIC ties it off.
+  bool get hasSsaia => extensions.any((e) => e.name == 'Ssaia');
+
+  /// Whether the machine-level AIA CSRs (Smaia) are configured.
+  bool get hasSmaia => extensions.any((e) => e.name == 'Smaia');
+
   /// Whether user-level trap handling (the N extension) is configured, which
   /// provides ustatus, uie, uip, utvec, uscratch, uepc, ucause and utval.
   /// The extension was withdrawn before ratification and Linux does not use it.

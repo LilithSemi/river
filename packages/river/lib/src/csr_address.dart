@@ -17,6 +17,8 @@ enum CsrAddress {
   mie(0x304),
   mtvec(0x305),
   mcounteren(0x306),
+  mvien(0x308),
+  mvip(0x309),
   menvcfg(0x30A),
   mstatush(0x310),
 
@@ -49,6 +51,16 @@ enum CsrAddress {
   // Supervisor Timer Compare (Sstc). stimecmph (0x15D) holds the upper half on
   // RV32 only, so an RV64-only core needs just this one.
   stimecmp(0x14D),
+
+  // Advanced Interrupt Architecture (Smaia and Ssaia).
+  siselect(0x150),
+  sireg(0x151),
+  stopei(0x15C),
+  stopi(0xDB0),
+  miselect(0x350),
+  mireg(0x351),
+  mtopei(0x35C),
+  mtopi(0xFB0),
 
   // Supervisor Address Translation
   satp(0x180),

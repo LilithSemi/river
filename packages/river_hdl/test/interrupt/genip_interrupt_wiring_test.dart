@@ -1,3 +1,5 @@
+import 'package:harbor/harbor.dart'
+    show HarborClint, HarborDeviceSpec, HarborImsic;
 import 'package:river_hdl/river_hdl.dart';
 import 'package:rohd/rohd.dart';
 import 'package:test/test.dart';
@@ -7,19 +9,23 @@ import 'package:test/test.dart';
 RiverGenIpConfig _config({
   required String core,
   List<String> extraDevices = const [],
+  List<HarborDeviceSpec> extraSpecs = const [],
 }) => RiverGenIpConfig(
   name: 'irq_wiring_soc',
   cores: [core],
   clockFrequency: 48000000,
   oscFrequencyOverride: 48000000,
-  devices: parseRiverDevices([
-    // 4K = 1024 words, the most HarborSram builds without a `target`.
-    'sram:0x80000000:4K',
-    'uart=uart:0x10000000',
-    'clint=clint:0x02000000',
-    'plic=plic:0x0C000000',
-    ...extraDevices,
-  ]),
+  devices: [
+    ...parseRiverDevices([
+      // 4K = 1024 words, the most HarborSram builds without a `target`.
+      'sram:0x80000000:4K',
+      'uart=uart:0x10000000',
+      'clint=clint:0x02000000',
+      'plic=plic:0x0C000000',
+      ...extraDevices,
+    ]),
+    ...extraSpecs,
+  ],
 );
 
 void main() {
@@ -110,6 +116,35 @@ void main() {
         () => _config(core: 'rc1-n', extraDevices: const ['i2c:0x10003000']),
         throwsFormatException,
       );
+    });
+
+    test('an IMSIC with a tied-off core port fails at build time', () async {
+      await expectLater(
+        _config(
+          core: 'rc1-f',
+          // The device set has no IMSIC type yet, so build the spec as is.
+          extraSpecs: const [
+            HarborDeviceSpec(
+              name: 'imsic',
+              type: 'imsic',
+              address: 0x24000000,
+              size: 0x4000,
+            ),
+          ],
+        ).buildSoC(),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.message,
+            'message',
+            contains('IMSIC CSR port'),
+          ),
+        ),
+      );
+    });
+
+    test('the IMSIC check matches the device tree compatible', () {
+      expect(riverIsImsic(HarborImsic(harts: 1, sBase: 0x28000000)), isTrue);
+      expect(riverIsImsic(HarborClint(baseAddress: 0x02000000)), isFalse);
     });
   });
 }

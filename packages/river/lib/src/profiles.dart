@@ -6,6 +6,14 @@ import 'package:harbor/harbor.dart';
 /// configs and to check profile completeness. They live here, not in a core
 /// tier file, because they describe the ISA profile, not any one core.
 
+/// Ssaia: the AIA supervisor CSRs for an IMSIC (siselect, sireg, stopei and
+/// stopi). Harbor does not define it yet.
+const rvSsaia = RiscVExtension(name: 'Ssaia', key: null, misaBit: null);
+
+/// Smaia: the AIA machine CSRs (miselect, mireg, mtopei, mtopi, mvien and
+/// mvip). River builds them together with Ssaia.
+const rvSmaia = RiscVExtension(name: 'Smaia', key: null, misaBit: null);
+
 /// RVA22U64 mandatory extension set (user-mode application profile).
 ///
 /// RV64GC base + counters, hint, bit-manip, and cache-management extensions.

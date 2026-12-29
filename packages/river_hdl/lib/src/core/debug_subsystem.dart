@@ -33,6 +33,8 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
     // taps the config TAP with BSCANE2 on USER1; everything else uses the ECP5
     // JTAGG. Null (ASIC / no FPGA target) falls back to JTAGG.
     HarborDeviceTarget? target,
+    // Add the reg_error input, for a core that can fail a register access.
+    bool regError = false,
     String? name,
   }) : super('RiverDebugSubsystem', name: name ?? 'debug_jtag') {
     final useBscane2 =
@@ -57,6 +59,7 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
     createPort('hart_halted', PortDirection.input);
     createPort('reg_rdata', PortDirection.input, width: xlen);
     createPort('reg_ready', PortDirection.input);
+    if (regError) createPort('reg_error', PortDirection.input);
     // Core-facing: to the core.
     createPort('halt_req', PortDirection.output);
     createPort('resume_req', PortDirection.output);
@@ -136,6 +139,7 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
       hartHalted: input('hart_halted'),
       regRdata: input('reg_rdata'),
       regReady: input('reg_ready'),
+      regError: regError ? input('reg_error') : null,
       sbaRdata: sbaRdata,
       sbaAck: sbaAck,
       xlen: xlen,

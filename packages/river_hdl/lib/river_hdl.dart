@@ -16,6 +16,7 @@ export 'src/core/microcode_alu.dart';
 export 'src/core/fu_branch.dart';
 export 'src/core/fu_csr.dart';
 export 'src/core/fu_mem.dart';
+export 'src/core/imsic_port.dart';
 export 'src/core/int.dart';
 export 'src/core/issue.dart';
 export 'src/core/mmu.dart';

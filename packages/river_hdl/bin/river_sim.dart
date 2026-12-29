@@ -187,6 +187,9 @@ Future<void> main(List<String> arguments) async {
     coreConfig,
     busConfig: wbConfig,
     withDebug: remoteBitbang,
+    imsic: coreConfig.hasSsaia
+        ? RiverImsicCsrInterface.tiedOff(coreConfig.mxlen.size)
+        : null,
   );
 
   core.input('clk').srcConnection! <= clk;
@@ -256,6 +259,7 @@ Future<void> main(List<String> arguments) async {
       hartHalted: core.output('debug_halted'),
       regRdata: core.output('debug_reg_rdata'),
       regReady: core.output('debug_reg_ready'),
+      regError: core.tryOutput('debug_reg_error'),
       sbaRdata: sbaRdata,
       sbaAck: sbaAck,
       xlen: coreConfig.mxlen.size,

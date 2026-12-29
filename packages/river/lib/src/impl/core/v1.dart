@@ -1,4 +1,5 @@
 import 'package:harbor/harbor.dart';
+import '../../profiles.dart';
 import '../../river_base.dart';
 
 /// V1 core tier definitions.
@@ -129,6 +130,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required List<InterruptController> interrupts,
     required HarborClockConfig clock,
     int? regfileReadLatency,
+    bool aia = false,
   }) : this._full(
          vendorId: vendorId,
          archId: archId,
@@ -138,6 +140,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          interrupts: interrupts,
          clock: clock,
          regfileReadLatency: regfileReadLatency,
+         aia: aia,
          stages: RiverPipelineStages.single,
        );
 
@@ -153,6 +156,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required HarborClockConfig clock,
     int? regfileReadLatency,
     RiverPipelineStages stages = RiverPipelineStages.five,
+    bool aia = false,
   }) : this._full(
          vendorId: vendorId,
          archId: archId,
@@ -162,6 +166,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          interrupts: interrupts,
          clock: clock,
          regfileReadLatency: regfileReadLatency,
+         aia: aia,
          stages: stages,
        );
 
@@ -175,6 +180,10 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.clock,
     super.regfileReadLatency,
     required RiverPipelineStages stages,
+    // Add the AIA CSRs for an IMSIC (Smaia and Ssaia). They use the IMSIC CSR
+    // port of the core, which a SoC with no IMSIC ties off so that the
+    // accesses trap.
+    bool aia = false,
   }) : super(
          pipelineStages: stages,
          impId: riverImpId(1, RiverCoreTier.full),
@@ -200,6 +209,7 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
            // SBI call into firmware plus a relay trap back, which costs more
            // than the tick period on this core and starves forward progress.
            rvSstc,
+           if (aia) ...[rvSmaia, rvSsaia],
            rv64i,
            rv32i,
          ],
