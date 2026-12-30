@@ -1481,8 +1481,8 @@ class RiverGenIpConfig {
               icache: _cpuCache(e.$2.l1cache?.i),
               dcache: _cpuCache(e.$2.l1cache?.d),
               // The bus master of the hart in the manual. With more than one
-              // core, the snoop stage is the master of each core.
-              master: multiCore ? 'snoop' : 'river_core',
+              // core, each core has its own port on the snoop stage.
+              master: multiCore ? 'snoop.core${e.$1}_down' : 'river_core',
             ),
           )
           .toList(),

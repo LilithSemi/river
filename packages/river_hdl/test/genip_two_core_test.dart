@@ -89,7 +89,7 @@ void main() {
     expect(monitor.slots, 2);
     expect([for (final r in monitor.runs) r.$2], [1, 1]);
     expect(out.sram.exclusive, monitor);
-    expect(out.hartMasters, ['snoop', 'snoop']);
+    expect(out.hartMasters, ['snoop.core0_down', 'snoop.core1_down']);
     // Only hart 0 has the debug ports, so no debug input is left open.
     expect(out.top, isNot(contains('.debug_halt_req()')));
     expect(out.top, isNot(contains('.debug_reg_write()')));
