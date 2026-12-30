@@ -125,16 +125,16 @@
     "geyser": {
       "flake": false,
       "locked": {
-        "lastModified": 1798496412,
-        "narHash": "sha256-Dbj8iVj6+byhwx9Oysd13M+LNj9cHcF0lGmZypMNltc=",
+        "lastModified": 1798609628,
+        "narHash": "sha256-ui76yd4iz9XgbvqOQ17Ue6Nh/WKq7ZHazAgKcmIqoOk=",
         "ref": "refs/heads/main",
-        "rev": "8928f85a40cc51701e0ae2183dfbada3553f16af",
-        "revCount": 5,
+        "rev": "20181d2ce3dab7e2595e27bd69af967416d9c2d5",
+        "revCount": 8,
         "type": "git",
         "url": "https://git.lilithsemi.com/LilithSemi/geyser"
       },
       "original": {
-        "rev": "8928f85a40cc51701e0ae2183dfbada3553f16af",
+        "rev": "20181d2ce3dab7e2595e27bd69af967416d9c2d5",
         "type": "git",
         "url": "https://git.lilithsemi.com/LilithSemi/geyser"
       }

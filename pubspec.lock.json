@@ -144,8 +144,8 @@
       "dependency": "transitive",
       "description": {
         "path": "ip",
-        "ref": "8928f85a40cc51701e0ae2183dfbada3553f16af",
-        "resolved-ref": "8928f85a40cc51701e0ae2183dfbada3553f16af",
+        "ref": "20181d2ce3dab7e2595e27bd69af967416d9c2d5",
+        "resolved-ref": "20181d2ce3dab7e2595e27bd69af967416d9c2d5",
         "url": "https://git.lilithsemi.com/LilithSemi/geyser"
       },
       "source": "git",

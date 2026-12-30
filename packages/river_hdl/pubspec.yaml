@@ -17,7 +17,7 @@ dependencies:
   geyser:
     git:
       url: https://git.lilithsemi.com/LilithSemi/geyser
-      ref: 8928f85a40cc51701e0ae2183dfbada3553f16af
+      ref: 20181d2ce3dab7e2595e27bd69af967416d9c2d5
       path: ip
   harbor: ^0.0.1
   logging: ^1.3.0
