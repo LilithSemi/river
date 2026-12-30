@@ -45,6 +45,12 @@ class RiverDebugModule extends Module {
   /// IR width (RISC-V convention is 5).
   final int irWidth;
 
+  /// The instruction that selects the user chain, or null for no user chain.
+  /// The `user_*` outputs give one clk pulse for each TCK edge in the
+  /// Capture-DR, Shift-DR and Update-DR states, and TDO comes from
+  /// `user_tdo` in Shift-DR.
+  final int? userIr;
+
   static const int _abits = 7;
   static const int _dmiWidth = _abits + 34; // 41
 
@@ -84,6 +90,12 @@ class RiverDebugModule extends Module {
   Logic get sbaWdata => output('sba_wdata');
   Logic get sbaSize => output('sba_size');
 
+  Logic get userSel => output('user_sel');
+  Logic get userTdi => output('user_tdi');
+  Logic get userCapture => output('user_capture');
+  Logic get userShift => output('user_shift');
+  Logic get userUpdate => output('user_update');
+
   RiverDebugModule(
     Logic clk,
     Logic reset,
@@ -105,8 +117,13 @@ class RiverDebugModule extends Module {
     Logic? dmiWriteData,
     this.idcode = 0x10000001,
     this.irWidth = 5,
+    this.userIr,
+    Logic? userTdo,
     super.name = 'river_debug',
   }) : super(definitionName: 'RiverDebugModule') {
+    if (userIr != null && (directDmi || userTdo == null)) {
+      throw ArgumentError('A user chain needs the JTAG frontend and userTdo');
+    }
     clk = addInput('clk', clk);
     reset = addInput('reset', reset);
     // Transport ownership is fixed at elaboration; no runtime handover.
@@ -161,6 +178,12 @@ class RiverDebugModule extends Module {
     addOutput('sba_wdata', width: xlen);
     addOutput('sba_size', width: 3);
     addOutput('dm_busy');
+    final userTdoIn = userIr == null ? null : addInput('user_tdo', userTdo!);
+    if (userIr != null) {
+      for (final p in ['sel', 'tdi', 'capture', 'shift', 'update']) {
+        addOutput('user_$p');
+      }
+    }
 
     // TAP state encoding (matches the emulator's TapState order).
     const sTlr = 0;
@@ -274,12 +297,22 @@ class RiverDebugModule extends Module {
     // how OpenOCD's remote_bitbang reads it. (A registered-on-rising-edge TDO
     // presents the bit one step late for that convention.)
     if (!directDmi) {
+      final dmTdo = mux(
+        tapState.eq(sShIr),
+        irShift[0],
+        mux(tapState.eq(sShDr), dr[0], Const(0)),
+      );
       output('tdo') <=
-          mux(
-            tapState.eq(sShIr),
-            irShift[0],
-            mux(tapState.eq(sShDr), dr[0], Const(0)),
-          );
+          (userIr == null
+              ? dmTdo
+              : mux(irReg.eq(userIr!) & tapState.eq(sShDr), userTdoIn!, dmTdo));
+    }
+    if (userIr != null) {
+      output('user_sel') <= irReg.eq(userIr!);
+      output('user_tdi') <= tdi;
+      output('user_capture') <= tckRise & tapState.eq(sCapDr);
+      output('user_shift') <= tckRise & tapState.eq(sShDr);
+      output('user_update') <= tckRise & tapState.eq(sUpdDr);
     }
 
     // dtmcs read word: version=1, abits=7, dmistat, idle hint.

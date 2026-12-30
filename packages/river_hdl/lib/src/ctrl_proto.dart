@@ -4,6 +4,8 @@ import 'package:harbor/harbor.dart';
 import 'package:rohd/rohd.dart';
 import 'package:rohd_bridge/rohd_bridge.dart';
 
+import 'core/debug_subsystem.dart';
+
 /// The River control protocol device: a byte FIFO pair between a JTAG user
 /// chain and an MMIO page.
 ///
@@ -64,6 +66,10 @@ class RiverCtrlProto extends BridgeModule
   /// The chip ID word at [regChipId], or null for no chip ID word.
   final int? chipId;
 
+  /// The JTAG instruction of the chain on an ASIC TAP, or null when a
+  /// BSCANE2 user chain carries it.
+  final int? jtagIr;
+
   late final BusSlavePort bus;
 
   Logic get irq => output('interrupt');
@@ -81,6 +87,7 @@ class RiverCtrlProto extends BridgeModule
     this.jtagChain = 3,
     this.fifoDepth = 512,
     this.chipId,
+    this.jtagIr,
     HarborDeviceTarget? target,
     String name = 'rcp',
   }) : super('RiverCtrlProto', name: name) {
@@ -198,7 +205,8 @@ class RiverCtrlProto extends BridgeModule
         dataWidth: 8,
         depth: fifoDepth,
         target: target,
-        blockRam: true,
+        // An ASIC FIFO is flops. Its SRAM macros need a clock of their own.
+        blockRam: target is! HarborAsicTarget,
         name: fifoName,
       );
       addSubModule(f);
@@ -513,7 +521,13 @@ class RiverCtrlProto extends BridgeModule
   HarborDeviceTreeNode get dtNode => HarborDeviceTreeNode(
     compatible: [compatible],
     reg: BusAddressRange(baseAddress, windowBytes),
-    properties: {'river,fifo-depth': fifoDepth, 'river,jtag-chain': jtagChain},
+    properties: {
+      'river,fifo-depth': fifoDepth,
+      if (jtagIr == null)
+        'river,jtag-chain': jtagChain
+      else
+        'river,jtag-ir': jtagIr!,
+    },
   );
 
   @override
@@ -523,7 +537,10 @@ class RiverCtrlProto extends BridgeModule
     properties: {
       'compatible': compatible,
       'river,fifo-depth': fifoDepth,
-      'river,jtag-chain': jtagChain,
+      if (jtagIr == null)
+        'river,jtag-chain': jtagChain
+      else
+        'river,jtag-ir': jtagIr!,
     },
   );
 }
@@ -577,13 +594,14 @@ class RiverCtrlProtoReset extends BridgeModule {
 
 /// Adds [rcp] to [soc] on the fabric clock. A [RiverCtrlProtoReset] drives
 /// its `por` and turns its `soc_reset_req` into [resetRequest], the reset
-/// request of [soc]. Without BSCANE2 the `bscan_*` ports become
-/// `rcp_bscan_*` pins.
+/// request of [soc]. With [jtag] the chain is on the ASIC TAP of [jtag].
+/// Otherwise, without BSCANE2, the `bscan_*` ports become `rcp_bscan_*` pins.
 RiverCtrlProtoReset addRiverCtrlProto(
   HarborSoC soc,
   RiverCtrlProto rcp,
-  Logic resetRequest,
-) {
+  Logic resetRequest, {
+  RiverDebugSubsystem? jtag,
+}) {
   soc.addPeripheral(rcp);
 
   final (clk, reset) = soc.defaultClock;
@@ -600,7 +618,12 @@ RiverCtrlProtoReset addRiverCtrlProto(
   rcp.input('por').srcConnection! <= resets.output('por');
   resetRequest <= resets.output('reset_request');
 
-  if (rcp.tryInput('bscan_tck') != null) {
+  if (jtag != null) {
+    for (final p in const ['tck', 'tdi', 'sel', 'shift', 'capture', 'update']) {
+      rcp.input('bscan_$p').srcConnection! <= jtag.output('rcp_$p');
+    }
+    jtag.input('rcp_tdo').srcConnection! <= rcp.output('bscan_tdo');
+  } else if (rcp.tryInput('bscan_tck') != null) {
     for (final p in const [
       'tck',
       'tdi',

@@ -20,9 +20,19 @@ import 'sba_waist.dart';
 ///
 /// OpenOCD reaches it with `riscv use_bscan_tunnel 6 1` over the ECP5 TAP.
 /// HW-validation pending; the tunnel framing is the piece to confirm live.
+///
+/// On an ASIC target the TAP has four pins, `jtag_tck`, `jtag_tms`,
+/// `jtag_tdi` and `jtag_tdo`, and no TRST. Two flops on `clk` sample the
+/// inputs, so TCK must be slower than a quarter of `clk`.
 class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
+  /// The instruction of the RCP chain on the ASIC TAP.
+  static const rcpIr = 0x18;
+
   /// The debug module's JTAG IDCODE, advertised over the BSCAN tunnel.
   final int idcode;
+
+  /// Puts the RCP chain on the ASIC TAP as `rcp_*` ports.
+  final bool rcpChain;
 
   RiverDebugSubsystem(
     WishboneConfig config, {
@@ -31,10 +41,12 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
     this.idcode = 0x10000001,
     // FPGA target: selects the config-JTAG primitive. Xilinx (openXC7/vivado)
     // taps the config TAP with BSCANE2 on USER1; everything else uses the ECP5
-    // JTAGG. Null (ASIC / no FPGA target) falls back to JTAGG.
+    // JTAGG. Null (no target) falls back to JTAGG.
     HarborDeviceTarget? target,
     // Add the reg_error input, for a core that can fail a register access.
     bool regError = false,
+    this.rcpChain = false,
+    bool resetHaltReq = false,
     String? name,
   }) : super('RiverDebugSubsystem', name: name ?? 'debug_jtag') {
     final useBscane2 =
@@ -46,14 +58,29 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
     // raw top-level pins for the harness to bit-bang. OpenOCD then talks to a
     // plain RISC-V TAP, WITHOUT `riscv use_bscan_tunnel`.
     final rawJtag = target is HarborSimTarget;
+    final asicJtag = target is HarborAsicTarget;
+    if (rcpChain && !asicJtag) {
+      throw ArgumentError.value(
+        target?.name,
+        'target',
+        'has no ASIC TAP for the RCP chain',
+      );
+    }
+    final pinJtag = rawJtag || asicJtag;
     createPort('clk', PortDirection.input);
     createPort('reset', PortDirection.input);
-    if (rawJtag) {
+    if (pinJtag) {
       createPort('jtag_tck', PortDirection.input);
       createPort('jtag_tms', PortDirection.input);
       createPort('jtag_tdi', PortDirection.input);
-      createPort('jtag_trst', PortDirection.input);
+      if (rawJtag) createPort('jtag_trst', PortDirection.input);
       addOutput('jtag_tdo');
+    }
+    if (rcpChain) {
+      for (final p in ['tck', 'tdi', 'sel', 'shift', 'capture', 'update']) {
+        addOutput('rcp_$p');
+      }
+      createPort('rcp_tdo', PortDirection.input);
     }
     // Core-facing: from the core.
     createPort('hart_halted', PortDirection.input);
@@ -83,13 +110,25 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
     // Tunnel: framed config-JTAG DR scan -> inner TAP signals. Fed by the
     // vendor's config-JTAG user-register primitive below.
     JtagBscanTunnel? tunnel;
-    if (!rawJtag) {
+    if (!pinJtag) {
       tunnel = JtagBscanTunnel();
       tunnel.input('clk').srcConnection! <= input('clk');
       tunnel.input('reset').srcConnection! <= input('reset');
     }
 
-    if (rawJtag) {
+    // The ASIC pins are not on clk. Bit 0 is TCK, bit 1 TMS and bit 2 TDI.
+    Logic? pins;
+    if (asicJtag) {
+      final sync = HarborCdcSync(width: 3, name: 'jtag_sync');
+      addSubModule(sync);
+      sync.input('async_in').srcConnection! <=
+          [input('jtag_tdi'), input('jtag_tms'), input('jtag_tck')].swizzle();
+      sync.input('dst_clk').srcConnection! <= input('clk');
+      sync.input('dst_reset').srcConnection! <= input('reset');
+      pins = sync.syncOut;
+    }
+
+    if (pinJtag) {
       // Nothing between the pins and the TAP.
     } else if (useBscane2) {
       // Xilinx 7-series BSCANE2 on USER4 (JTAG_CHAIN=4, IR 0x23). riscv-openocd's
@@ -131,11 +170,27 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
     final dm = RiverDebugModule(
       input('clk'),
       input('reset'),
-      rawJtag ? input('jtag_tck') : tunnel!.output('inner_tck'),
-      rawJtag ? input('jtag_tms') : tunnel!.output('inner_tms'),
-      rawJtag ? input('jtag_tdi') : tunnel!.output('inner_tdi'),
+      rawJtag
+          ? input('jtag_tck')
+          : asicJtag
+          ? pins![0]
+          : tunnel!.output('inner_tck'),
+      rawJtag
+          ? input('jtag_tms')
+          : asicJtag
+          ? pins![1]
+          : tunnel!.output('inner_tms'),
+      rawJtag
+          ? input('jtag_tdi')
+          : asicJtag
+          ? pins![2]
+          : tunnel!.output('inner_tdi'),
       // The harness drives TRST active-high; the TAP wants active-low.
-      rawJtag ? ~input('jtag_trst') : tunnel!.output('inner_trst_n'),
+      rawJtag
+          ? ~input('jtag_trst')
+          : asicJtag
+          ? Const(1)
+          : tunnel!.output('inner_trst_n'),
       hartHalted: input('hart_halted'),
       regRdata: input('reg_rdata'),
       regReady: input('reg_ready'),
@@ -144,11 +199,22 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
       sbaAck: sbaAck,
       xlen: xlen,
       idcode: idcode,
+      userIr: rcpChain ? rcpIr : null,
+      userTdo: rcpChain ? input('rcp_tdo') : null,
     );
-    if (rawJtag) {
+    if (pinJtag) {
       output('jtag_tdo') <= dm.tdo;
     } else {
       tunnel!.input('inner_tdo').srcConnection! <= dm.tdo;
+    }
+    if (rcpChain) {
+      // The RCP takes clk as its TCK and the strobes as clock enables.
+      output('rcp_tck') <= input('clk');
+      output('rcp_tdi') <= dm.userTdi;
+      output('rcp_sel') <= dm.userSel;
+      output('rcp_shift') <= dm.userShift;
+      output('rcp_capture') <= dm.userCapture;
+      output('rcp_update') <= dm.userUpdate;
     }
 
     // DM outputs to the core.
