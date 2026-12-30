@@ -42,4 +42,14 @@ void main() {
       expect(core.impId, impId);
     }
   });
+
+  test('the nano revision goes in bits 7:0 of impId', () {
+    final core = RiverCoreConfigV1.nano(
+      mmu: rv32,
+      interrupts: [],
+      clock: clock,
+      revision: 3,
+    );
+    expect(core.impId, 0x00010103);
+  });
 }

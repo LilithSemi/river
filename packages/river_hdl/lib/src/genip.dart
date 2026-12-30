@@ -639,6 +639,10 @@ class RiverGenIpConfig {
   /// Register stages of an AXI4 fabric. Null takes the target default.
   final HarborFabricPipeline? fabricPipeline;
 
+  /// The chip revision, in bits 7:0 of the rc1-n impId and of the RCP chip
+  /// ID word. Null gives revision 0 and no chip ID word.
+  final int? revision;
+
   const RiverGenIpConfig({
     required this.name,
     required this.cores,
@@ -661,6 +665,7 @@ class RiverGenIpConfig {
     this.ddrSingleWord = false,
     this.addressWidthOverride,
     this.fabricPipeline,
+    this.revision,
   });
 
   /// A program image for the boot ROM, in place of a built-in boot program.
@@ -1080,6 +1085,19 @@ class RiverGenIpConfig {
         resetVector: resetVector,
         regfileReadLatency: 2,
         stages: RiverPipelineStages.single,
+      );
+    }
+    if (revision != null) {
+      if (coreModel != 'rc1-n') {
+        throw ArgumentError('--revision needs an rc1-n core, got $coreModel');
+      }
+      return RiverCoreConfigV1.nano(
+        hartId: hartId,
+        mmu: mmu,
+        interrupts: [],
+        clock: clock,
+        resetVector: resetVector,
+        revision: revision!,
       );
     }
     return factory(
@@ -2075,7 +2093,13 @@ class RiverGenIpConfig {
     }
     if (enableDebug) _integrateDebugJtag(soc, busConfig, debugCore!, target);
     if (rcpResetRequest != null) {
-      _integrateRcp(soc, busConfig, target, rcpResetRequest);
+      _integrateRcp(
+        soc,
+        busConfig,
+        target,
+        rcpResetRequest,
+        chipId: revision == null ? null : coreConfigs.first.impId,
+      );
     }
     if (probe) return soc;
     finishFabric();
@@ -2281,8 +2305,10 @@ class RiverGenIpConfig {
     HarborSoC soc,
     WishboneConfig busConfig,
     HarborDeviceTarget? target,
-    Logic resetRequest,
-  ) {
+    Logic resetRequest, {
+    RiverDebugSubsystem? jtag,
+    int? chipId,
+  }) {
     final rcp = RiverCtrlProto(
       baseAddress: rcpAddress,
       socName: displayName,
@@ -2295,6 +2321,7 @@ class RiverGenIpConfig {
       fabricKind: fabricKind,
       busAddressWidth: busConfig.addressWidth,
       busDataWidth: busConfig.dataWidth,
+      chipId: chipId,
       target: target,
     );
     addRiverCtrlProto(soc, rcp, resetRequest);

@@ -59,8 +59,10 @@ class _Harness {
     int tckPeriod = 14,
     int tckOffset = 0,
     int dataWidth = 32,
+    int? chipId,
   }) async {
     final dut = RiverCtrlProto(
+      chipId: chipId,
       baseAddress: _base,
       socName: 'delta-v1',
       coreType: 1,
@@ -171,6 +173,19 @@ void main() {
     if (_running) await Simulator.endSimulation();
     _running = false;
     await Simulator.reset();
+  });
+
+  for (final width in [32, 64]) {
+    test('CHIPID reads the chip ID on a $width-bit bus', () async {
+      final h = await _Harness.start(dataWidth: width, chipId: 0x00010103);
+      expect(await h.read(RiverCtrlProto.regChipId), 0x00010103);
+      expect(await h.read(RiverCtrlProto.regVersion), RiverCtrlProto.version);
+    });
+  }
+
+  test('without a chip ID the CHIPID word reads 0', () async {
+    final h = await _Harness.start();
+    expect(await h.read(RiverCtrlProto.regChipId), 0);
   });
 
   test('MAGIC and VERSION read back', () async {

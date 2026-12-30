@@ -35,8 +35,9 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     required super.mmu,
     required super.interrupts,
     required super.clock,
+    int revision = 0,
   }) : super(
-         impId: riverImpId(1, RiverCoreTier.nano),
+         impId: riverImpId(1, RiverCoreTier.nano, revision: revision),
          mxlen: RiscVMxlen.rv32,
          extensions: [rvC, rv32i],
          hasSupervisor: false,

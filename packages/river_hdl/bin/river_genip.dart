@@ -149,6 +149,12 @@ Future<void> main(List<String> arguments) async {
           'holds each device, and 32 or more',
     )
     ..addOption(
+      'revision',
+      help:
+          'Chip revision, 0 to 255, in the rc1-n impId and the RCP chip ID '
+          'word',
+    )
+    ..addOption(
       'output',
       abbr: 'o',
       help: 'Output directory',
@@ -260,6 +266,9 @@ Future<void> main(List<String> arguments) async {
     addressWidthOverride: args.option('address-width') == null
         ? null
         : int.parse(args.option('address-width')!),
+    revision: args.option('revision') == null
+        ? null
+        : int.parse(args.option('revision')!),
   );
 
   print('Generating SoC: ${config.name}');

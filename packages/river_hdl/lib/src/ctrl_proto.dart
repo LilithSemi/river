@@ -37,6 +37,7 @@ class RiverCtrlProto extends BridgeModule
 
   static const regMagic = 0x000;
   static const regVersion = 0x004;
+  static const regChipId = 0x008;
   static const regRxData = 0x010;
   static const regTxData = 0x014;
   static const regLevels = 0x018;
@@ -60,6 +61,9 @@ class RiverCtrlProto extends BridgeModule
   final int jtagChain;
   final int fifoDepth;
 
+  /// The chip ID word at [regChipId], or null for no chip ID word.
+  final int? chipId;
+
   late final BusSlavePort bus;
 
   Logic get irq => output('interrupt');
@@ -76,6 +80,7 @@ class RiverCtrlProto extends BridgeModule
     required int busDataWidth,
     this.jtagChain = 3,
     this.fifoDepth = 512,
+    this.chipId,
     HarborDeviceTarget? target,
     String name = 'rcp',
   }) : super('RiverCtrlProto', name: name) {
@@ -100,6 +105,10 @@ class RiverCtrlProto extends BridgeModule
         'socName',
         'must be shorter than $socNameBytes bytes',
       );
+    }
+    final id = chipId;
+    if (id != null && (id < 0 || id > 0xFFFFFFFF)) {
+      throw ArgumentError.value(id, 'chipId', 'must fit in 32 bits');
     }
     if (coreType < 0 || coreType > 0xFF) {
       throw ArgumentError.value(coreType, 'coreType', 'must fit in 8 bits');
@@ -415,6 +424,7 @@ class RiverCtrlProto extends BridgeModule
     final regs = <int, Logic>{
       regMagic: c32(magic),
       regVersion: c32(version),
+      if (chipId != null) regChipId: c32(chipId!),
       regRxData: [
         rxNotEmpty,
         mux(rxNotEmpty, rx.output('rd_data'), Const(0, width: 8)),
