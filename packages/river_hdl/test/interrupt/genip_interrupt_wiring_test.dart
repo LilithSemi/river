@@ -113,7 +113,7 @@ void main() {
     test('an unimplemented device type fails loudly', () {
       // Silent loss is the fault class that left every PLIC source dangling.
       expect(
-        () => _config(core: 'rc1-n', extraDevices: const ['i2c:0x10003000']),
+        () => _config(core: 'rc1-n', extraDevices: const ['can:0x10003000']),
         throwsFormatException,
       );
     });
