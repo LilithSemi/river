@@ -299,6 +299,9 @@ in
           HARBOR_WATCHDOG = yes;
           HARBOR_DISPLAY = yes;
           HARBOR_I2C = yes;
+          HARBOR_PS2 = yes;
+          SERIO = yes;
+          KEYBOARD_ATKBD = yes;
           HARBOR_SPI_FLASH = yes;
           HARBOR_POWER = yes;
           DRM_FBDEV_EMULATION = yes;
@@ -322,6 +325,7 @@ in
     "harbor_eth"
     "harbor_i2c"
     "harbor_power"
+    "harbor_ps2"
     "harbor_sdio"
     "harbor_spi_flash"
     "harbor_wdt"
@@ -352,6 +356,12 @@ in
     device = "@console";
     baud = 115200;
     term = "vt100";
+    nowait = true;
+  };
+  # A login prompt on the display, for a keyboard on the board.
+  finit.ttys.tty1 = {
+    device = "tty1";
+    term = "linux";
     nowait = true;
   };
   users.users.root.password = "$6$riverdelta$pmuK6epwkEgo3m5xdKS91p.OhJGtmqPTpuPhjQ1H5Xek1E3eStMIgq3ibs8j0tShWVGftRcrnpk925W8vUBZ81";
