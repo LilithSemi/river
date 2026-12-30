@@ -58,7 +58,7 @@ void main() {
     () async {
       final soc = await _asic(
         pdk!,
-        'debug-jtag:rcp=true,rcp-depth=16',
+        'debug-jtag:rcp=true,rcp-depth=16,resethalt=true',
       ).buildSoC();
       await soc.build();
       for (final p in ['jtag_tck', 'jtag_tms', 'jtag_tdi']) {
@@ -74,6 +74,7 @@ void main() {
       final sv = soc.dumpSystemVerilog();
       expect(sv, isNot(contains('BSCANE2')));
       expect(sv, isNot(contains('JTAGG')));
+      expect(sv, contains('hart_reset'));
     },
     skip: skip,
     timeout: const Timeout(Duration(minutes: 30)),

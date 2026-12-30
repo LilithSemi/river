@@ -850,6 +850,11 @@ class RiverGenIpConfig {
   /// Null selects the device default for the target.
   int? get rcpDepth => _firstDeviceOfType('debug-jtag')?.get<int?>('rcp-depth');
 
+  /// True for `debug-jtag:resethalt=true`: the debug module takes
+  /// resethaltreq and its ndmreset resets hart 0.
+  bool get enableResetHalt =>
+      _firstDeviceOfType('debug-jtag')?.get<bool>('resethalt') ?? false;
+
   // --- flash-firmware (derived from a `flash-firmware` device) ---
 
   /// Built-in firmware program baked into flash (the device `program` param).
@@ -1736,6 +1741,7 @@ class RiverGenIpConfig {
         withDebug: coreDebug,
         debugTriggers: coreDebug ? debugTriggers : 0,
         userProbe: coreDebug && userModeProbe,
+        debugReset: coreDebug && enableResetHalt,
         srcIrqs: extNet == null ? const {} : {'extPending': extNet},
         supervisorExternalPending: seiNet,
         timerPending: timerNet,
@@ -2259,6 +2265,11 @@ class RiverGenIpConfig {
     RiverCore core,
     HarborDeviceTarget? target,
   ) {
+    if (enableResetHalt && clocks.containsKey('fabric')) {
+      throw ArgumentError(
+        'debug-jtag:resethalt=true needs the core and the bus on one clock',
+      );
+    }
     final xlen = busConfig.dataWidth;
     final dbg = RiverDebugSubsystem(
       busConfig,
@@ -2267,6 +2278,7 @@ class RiverGenIpConfig {
       target: target,
       regError: core.tryOutput('debug_reg_error') != null,
       rcpChain: enableRcp && target is HarborAsicTarget,
+      resetHaltReq: enableResetHalt,
     );
     soc.addMaster(dbg, busInterfaceName: 'bus');
 
@@ -2311,6 +2323,9 @@ class RiverGenIpConfig {
     dbg.input('reg_ready').srcConnection! <= core.output('debug_reg_ready');
     if (core.tryOutput('debug_reg_error') case final e?) {
       dbg.input('reg_error').srcConnection! <= e;
+    }
+    if (enableResetHalt) {
+      core.input('debug_reset').srcConnection! <= dbg.output('ndmreset');
     }
 
     // No top-level JTAG pads: the TAP comes off the FPGA config JTAG (ECP5

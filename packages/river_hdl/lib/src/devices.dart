@@ -59,6 +59,10 @@ class RiverDebugJtagDevice extends HarborDevice {
       doc: 'Bytes in each FIFO of the control protocol device.',
       min: 2,
     ),
+    HarborDeviceParam.flag(
+      'resethalt',
+      doc: 'Adds resethaltreq. The ndmreset of the debug module resets hart 0.',
+    ),
   ];
 
   @override

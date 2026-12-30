@@ -202,6 +202,7 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
       idcode: idcode,
       userIr: rcpChain ? rcpIr : null,
       userTdo: rcpChain ? input('rcp_tdo') : null,
+      resetHaltReq: resetHaltReq,
     );
     if (pinJtag) {
       output('jtag_tdo') <= dm.tdo;

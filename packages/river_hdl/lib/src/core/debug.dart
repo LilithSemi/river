@@ -51,6 +51,11 @@ class RiverDebugModule extends Module {
   /// `user_tdo` in Shift-DR.
   final int? userIr;
 
+  /// Adds dmcontrol setresethaltreq and clrresethaltreq, and dmstatus
+  /// hasresethaltreq, allhavereset and anyhavereset. A hart that leaves
+  /// ndmreset with the request set halts before its first instruction.
+  final bool resetHaltReq;
+
   static const int _abits = 7;
   static const int _dmiWidth = _abits + 34; // 41
 
@@ -119,6 +124,7 @@ class RiverDebugModule extends Module {
     this.irWidth = 5,
     this.userIr,
     Logic? userTdo,
+    this.resetHaltReq = false,
     super.name = 'river_debug',
   }) : super(definitionName: 'RiverDebugModule') {
     if (userIr != null && (directDmi || userTdo == null)) {
@@ -258,6 +264,9 @@ class RiverDebugModule extends Module {
     // reset while set, leaving the Debug Module itself alive. The SoC reset tree
     // ORs this into the core reset; the DM is reset only by the external reset.
     final ndmresetReg = Logic(name: 'ndmreset_reg');
+    final resetHaltReqReg = Logic(name: 'resethaltreq');
+    final resetHaltPending = Logic(name: 'reset_halt_pending');
+    final haveReset = Logic(name: 'havereset');
 
     final tckRise = tck & ~tckPrev;
 
@@ -321,7 +330,7 @@ class RiverDebugModule extends Module {
 
     // dmstatus: version=2 (0.13.2), authenticated, all/anyhalted or
     // all/anyrunning, all/anyresumeack.
-    final dmstatusVal =
+    final dmstatusBase =
         Const(2, width: 32) |
         Const(1 << 7, width: 32) |
         mux(
@@ -334,6 +343,17 @@ class RiverDebugModule extends Module {
           Const((1 << 9) | (1 << 8), width: 32),
           Const((1 << 11) | (1 << 10), width: 32),
         );
+
+    // hasresethaltreq is bit 5, allhavereset and anyhavereset are 19 and 18.
+    final dmstatusVal = !resetHaltReq
+        ? dmstatusBase
+        : dmstatusBase |
+              Const(1 << 5, width: 32) |
+              mux(
+                haveReset,
+                Const((1 << 19) | (1 << 18), width: 32),
+                Const(0, width: 32),
+              );
 
     // An accepted DMI access can be waiting for the SBA FSM to consume it.
     // Include this start slot in busy: direct DMI can poll on the next edge.
@@ -435,7 +455,8 @@ class RiverDebugModule extends Module {
     output('reg_write') <= regWriteReg;
     output('reg_addr') <= regAddrReg;
     output('reg_wdata') <= regWdataReg;
-    output('halt_req') <= haltReqReg;
+    output('halt_req') <=
+        (resetHaltReq ? haltReqReg | resetHaltPending : haltReqReg);
     output('ndmreset') <= ndmresetReg;
 
     // DM reset is separate from the TAP/DTM reset. Deactivation completes
@@ -472,6 +493,7 @@ class RiverDebugModule extends Module {
       resumeAck < 0,
       resumePending < 0,
       ndmresetReg < 0,
+      if (resetHaltReq) ...[resetHaltReqReg < 0, resetHaltPending < 0],
       sbStart < 0,
       sbStartWe < 0,
       sbStartAddr < 0,
@@ -494,9 +516,21 @@ class RiverDebugModule extends Module {
             dmiStatus < Const(0, width: 2),
           ],
           ...resetDm(),
+          if (resetHaltReq) haveReset < 1,
         ],
         orElse: [
           if (!directDmi) tckPrev < tck,
+          // The hart is in reset while ndmreset is set.
+          if (resetHaltReq) ...[
+            If(hartHaltedIn, then: [resetHaltPending < 0]),
+            If(
+              ndmresetReg,
+              then: [
+                haveReset < 1,
+                If(resetHaltReqReg, then: [resetHaltPending < 1]),
+              ],
+            ),
+          ],
           // Acknowledge completion, not request receipt; retain the result
           // through a subsequent halt (including a quick single-step halt).
           If(
@@ -632,6 +666,16 @@ class RiverDebugModule extends Module {
                                 dmactive & scanData[0],
                                 then: [
                                   ndmresetReg < scanData[1],
+                                  // clrresethaltreq wins over setresethaltreq.
+                                  if (resetHaltReq) ...[
+                                    If.block([
+                                      Iff(scanData[2], [resetHaltReqReg < 0]),
+                                      ElseIf(scanData[3], [
+                                        resetHaltReqReg < 1,
+                                      ]),
+                                    ]),
+                                    If(scanData[28], then: [haveReset < 0]),
+                                  ],
                                   If(
                                     ~commandBusy,
                                     then: [

@@ -1,0 +1,292 @@
+import 'dart:async';
+
+import 'package:river/river.dart';
+import 'package:river_hdl/river_hdl.dart';
+import 'package:rohd/rohd.dart';
+import 'package:test/test.dart';
+
+const _resetVector = 0x100;
+const _dmcontrol = 0x10;
+const _dmstatus = 0x11;
+const _active = 1;
+const _ndmreset = 1 << 1;
+const _clrResetHalt = 1 << 2;
+const _setResetHalt = 1 << 3;
+const _ackHaveReset = 1 << 28;
+const _resumeReq = 1 << 30;
+const _dcsr = 0x7b0;
+const _dpc = 0x7b1;
+
+// addi x5, x5, 1 twice, then a jump back to the reset vector.
+const _loop = {
+  _resetVector: 0x00128293,
+  _resetVector + 4: 0x00128293,
+  _resetVector + 8: 0xff9ff06f,
+};
+
+// addi x5, x5, 1, then an ebreak.
+const _ebreak = {_resetVector: 0x00128293, _resetVector + 4: 0x00100073};
+
+/// An rc1-n core and the debug module on its direct DMI port.
+class _Rig {
+  final Logic clk;
+  final RiverCore core;
+  final Logic request, write, address, data, ack, memoryData, response;
+  final Map<int, int> program;
+
+  _Rig._(
+    this.clk,
+    this.core,
+    this.request,
+    this.write,
+    this.address,
+    this.data,
+    this.ack,
+    this.memoryData,
+    this.response,
+    this.program,
+  );
+
+  static Future<_Rig> build({
+    required bool resetHaltReq,
+    Map<int, int> program = _loop,
+  }) async {
+    final clk = SimpleClockGenerator(10).clk;
+    final reset = Logic(name: 'reset_tb')..inject(1);
+    final request = Logic(name: 'request_tb')..inject(0);
+    final write = Logic(name: 'write_tb')..inject(0);
+    final address = Logic(name: 'address_tb', width: 7)..inject(0);
+    final data = Logic(name: 'data_tb', width: 32)..inject(0);
+    final ack = Logic(name: 'ack_tb')..inject(0);
+    final memoryData = Logic(name: 'memory_data_tb', width: 32)..inject(0);
+    final core = RiverCore(
+      RiverCoreConfigV1.nano(
+        interrupts: [],
+        mmu: HarborMmuConfig(
+          mxlen: RiscVMxlen.rv32,
+          pagingModes: const [RiscVPagingMode.bare],
+          tlbLevels: const [],
+          pmp: HarborPmpConfig.none,
+        ),
+        clock: const HarborClockConfig(
+          name: 'sysclk',
+          rate: HarborFixedClockRate(48000000),
+        ),
+        resetVector: _resetVector,
+      ),
+      withDebug: true,
+      debugReset: true,
+      busConfig: WishboneConfig(addressWidth: 32, dataWidth: 32, selWidth: 4),
+    );
+    final dm = RiverDebugModule(
+      clk,
+      reset,
+      Const(0),
+      Const(0),
+      Const(0),
+      Const(1),
+      xlen: 32,
+      directDmi: true,
+      dmiRequest: request,
+      dmiWrite: write,
+      dmiAddress: address,
+      dmiWriteData: data,
+      hartHalted: core.output('debug_halted'),
+      regReady: core.output('debug_reg_ready'),
+      regRdata: core.output('debug_reg_rdata'),
+      resetHaltReq: resetHaltReq,
+    );
+    for (final e in <String, Logic>{
+      'clk': clk,
+      'reset': reset,
+      'debug_reset': dm.ndmreset,
+      'debug_halt_req': dm.haltReq,
+      'debug_resume_req': dm.resumeReq,
+      'debug_reg_read': dm.regRead,
+      'debug_reg_write': dm.regWrite,
+      'debug_reg_addr': dm.regAddr,
+      'debug_reg_wdata': dm.regWdata,
+      'dataBus_ACK': ack,
+      'dataBus_DAT_MISO': memoryData,
+    }.entries) {
+      core.input(e.key).srcConnection! <= e.value;
+    }
+    final response = Logic(name: 'response_tb', width: 32);
+    Sequential(clk, [
+      If(request & ~write, then: [response < dm.dmiRdata]),
+    ]);
+    await core.build();
+    await dm.build();
+    final rig = _Rig._(
+      clk,
+      core,
+      request,
+      write,
+      address,
+      data,
+      ack,
+      memoryData,
+      response,
+      program,
+    );
+    Simulator.setMaxSimTime(4000000);
+    unawaited(Simulator.run());
+    for (var i = 0; i < 3; i++) {
+      await rig.tick();
+    }
+    reset.inject(0);
+    for (var i = 0; i < 6; i++) {
+      await rig.tick();
+    }
+    await rig.access(_dmcontrol, _active);
+    return rig;
+  }
+
+  Future<void> tick() async {
+    await clk.nextNegedge;
+    if (ack.value.toBool()) {
+      ack.inject(0);
+      return;
+    }
+    if (!core.output('dataBus_CYC').value.toBool() ||
+        !core.output('dataBus_STB').value.toBool()) {
+      return;
+    }
+    final addr = core.output('dataBus_ADR').value.toInt() & ~3;
+    memoryData.inject(program[addr] ?? 0x13);
+    ack.inject(1);
+  }
+
+  Future<void> ticks(int n) async {
+    for (var i = 0; i < n; i++) {
+      await tick();
+    }
+  }
+
+  Future<int> access(int addr, [int? value]) async {
+    address.inject(addr);
+    data.inject(value ?? 0);
+    write.inject(value == null ? 0 : 1);
+    request.inject(1);
+    await tick();
+    request.inject(0);
+    return value == null ? response.value.toInt() : 0;
+  }
+
+  Future<void> waitHalted() async {
+    for (var i = 0; i < 4000; i++) {
+      if (((await access(_dmstatus)) & (1 << 9)) != 0) return;
+    }
+    fail('core did not halt');
+  }
+
+  Future<void> waitCommand() async {
+    for (var i = 0; i < 100; i++) {
+      final status = await access(0x16);
+      expect((status >> 8) & 7, 0);
+      if ((status & (1 << 12)) == 0) return;
+    }
+    fail('abstract command did not finish');
+  }
+
+  Future<int> reg(int number) async {
+    await access(0x17, (2 << 20) | (1 << 17) | number);
+    await waitCommand();
+    return access(0x04);
+  }
+
+  Future<void> writeReg(int number, int value) async {
+    await access(0x04, value);
+    await access(0x17, (2 << 20) | (1 << 17) | (1 << 16) | number);
+    await waitCommand();
+  }
+
+  Future<void> pulseNdmreset() async {
+    await access(_dmcontrol, _ndmreset | _active);
+    await ticks(8);
+    await access(_dmcontrol, _active);
+  }
+
+  Future<int> haveReset() async => ((await access(_dmstatus)) >> 18) & 3;
+
+  bool get halted => core.output('debug_halted').value.toBool();
+}
+
+void main() {
+  tearDown(() async {
+    await Simulator.endSimulation();
+    await Simulator.simulationEnded;
+    await Simulator.reset();
+  });
+
+  test('dmstatus reports hasresethaltreq and havereset after reset', () async {
+    final rig = await _Rig.build(resetHaltReq: true);
+    expect((await rig.access(_dmstatus)) & (1 << 5), 1 << 5);
+    expect(await rig.haveReset(), 3);
+    await rig.access(_dmcontrol, _ackHaveReset | _active);
+    expect(await rig.haveReset(), 0);
+  });
+
+  test('a hart leaving ndmreset with resethaltreq set halts at the reset '
+      'vector before its first instruction', () async {
+    final rig = await _Rig.build(resetHaltReq: true);
+    await rig.ticks(200);
+    expect(rig.halted, isFalse);
+    await rig.access(_dmcontrol, _ackHaveReset | _active);
+    await rig.access(_dmcontrol, _setResetHalt | _active);
+    await rig.pulseNdmreset();
+    await rig.waitHalted();
+    expect(await rig.reg(_dpc), _resetVector, reason: 'dpc');
+    expect(await rig.reg(0x1005), 0, reason: 'x5 shows no instruction ran');
+    expect(await rig.haveReset(), 3);
+  });
+
+  test('a hart halted out of reset resumes and halts again on an ebreak '
+      'with dcsr.ebreakm set', () async {
+    final rig = await _Rig.build(resetHaltReq: true, program: _ebreak);
+    await rig.access(_dmcontrol, _setResetHalt | _active);
+    await rig.pulseNdmreset();
+    await rig.waitHalted();
+    expect(await rig.reg(_dpc), _resetVector, reason: 'dpc');
+    final dcsr = await rig.reg(_dcsr);
+    await rig.writeReg(_dcsr, dcsr | (1 << 15));
+    await rig.access(_dmcontrol, _resumeReq | _active);
+    var resumed = false;
+    for (var i = 0; i < 400 && !resumed; i++) {
+      resumed = ((await rig.access(_dmstatus)) & (1 << 17)) != 0;
+    }
+    expect(resumed, isTrue, reason: 'allresumeack');
+    await rig.waitHalted();
+    expect(await rig.reg(_dpc), _resetVector + 4, reason: 'dpc');
+    expect((await rig.reg(_dcsr) >> 6) & 7, 1, reason: 'dcsr.cause ebreak');
+    expect(await rig.reg(0x1005), 1, reason: 'x5 shows the addi ran');
+  });
+
+  test('clrresethaltreq lets the hart run out of reset', () async {
+    final rig = await _Rig.build(resetHaltReq: true);
+    await rig.access(_dmcontrol, _setResetHalt | _active);
+    await rig.access(_dmcontrol, _clrResetHalt | _active);
+    await rig.pulseNdmreset();
+    await rig.ticks(300);
+    expect(rig.halted, isFalse);
+  });
+
+  test('clrresethaltreq wins when both bits are written', () async {
+    final rig = await _Rig.build(resetHaltReq: true);
+    await rig.access(_dmcontrol, _setResetHalt | _clrResetHalt | _active);
+    await rig.pulseNdmreset();
+    await rig.ticks(300);
+    expect(rig.halted, isFalse);
+  });
+
+  test('without resetHaltReq the dmstatus bits stay clear', () async {
+    final rig = await _Rig.build(resetHaltReq: false);
+    final status = await rig.access(_dmstatus);
+    expect(status & (1 << 5), 0);
+    expect((status >> 18) & 3, 0);
+    await rig.access(_dmcontrol, _setResetHalt | _active);
+    await rig.pulseNdmreset();
+    await rig.ticks(300);
+    expect(rig.halted, isFalse);
+  });
+}

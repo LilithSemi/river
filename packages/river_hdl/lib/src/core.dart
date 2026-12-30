@@ -74,6 +74,9 @@ class RiverCore extends BridgeModule {
     // core ever entered user mode and what put it there. See the probe block
     // below for the bit map.
     bool userProbe = false,
+    // A `debug_reset` input that resets the core with `reset`, for the
+    // dmcontrol.ndmreset of the Debug Module. Needs [withDebug].
+    bool debugReset = false,
     // Test-only backdoor: when high, an architectural regWritePort write also
     // seeds the OoO physical regfile. Asserted only while frozen during seeding;
     // null leaves it tied off.
@@ -116,7 +119,22 @@ class RiverCore extends BridgeModule {
     createPort('reset', PortDirection.input);
 
     final clk = input('clk');
-    final reset = input('reset');
+    if (debugReset && !withDebug) {
+      throw ArgumentError('debugReset needs withDebug');
+    }
+    // The debug reset starts only when the data bus is idle, so no slave
+    // gives an ACK to the core after the reset.
+    Logic? debugResetIdle;
+    var reset = input('reset');
+    if (debugReset) {
+      createPort('debug_reset', PortDirection.input);
+      debugResetIdle = Logic(name: 'debug_reset_idle');
+      final held = Logic(name: 'debug_reset_held');
+      Sequential(clk, reset: input('reset'), [
+        held < input('debug_reset') & (held | debugResetIdle),
+      ]);
+      reset = (input('reset') | held).named('hart_reset');
+    }
 
     // Each block gets a local flop copy of reset, one cycle late on both
     // edges. The copy holds run, so a flop at power up holds the block in reset.
@@ -2643,6 +2661,7 @@ class RiverCore extends BridgeModule {
               ~debugStop;
     }
     mmuTlbFlush <= flushControl.translationFlush;
+    debugResetIdle?.gets(~mmu.wbStb & busDrained);
     loadMisaligned <= pipeline.output('misalignedLoad');
     loadSize <= pipeline.output('loadSize');
     if (useDCache) dFlush <= flushControl.dataFlush;
