@@ -1,18 +1,45 @@
 //! The board table maps a board name to an adapter serial. One entry per
-//! line, the name then the serial, split by spaces or tabs. A line that
-//! starts with `#` and an empty line are skipped.
+//! line, the name, the serial, then optional `key=value` fields, split by
+//! spaces or tabs. A line that starts with `#` and an empty line are skipped.
+//!
+//! `jtag-ir=N` puts the RCP on instruction N of the River ASIC TAP, and
+//! `bus-khz=N` gives the SoC bus clock that the TAP samples TCK on.
 
 const std = @import("std");
 
-/// The serial for `name`, or null. The result points into `text`.
-pub fn lookup(text: []const u8, name: []const u8) ?[]const u8 {
+/// A bus clock below this gives no TCK rate on the ASIC TAP.
+pub const min_bus_khz = 8;
+
+pub const Entry = struct {
+    serial: []const u8,
+    jtag_ir: ?u5 = null,
+    bus_khz: ?u32 = null,
+};
+
+/// The entry for `name`, or null. The result points into `text`.
+pub fn lookup(text: []const u8, name: []const u8) error{BadEntry}!?Entry {
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     while (lines.next()) |line| {
         var fields = std.mem.tokenizeAny(u8, line, " \t");
         const first = fields.next() orelse continue;
         if (first[0] == '#') continue;
         if (!std.mem.eql(u8, first, name)) continue;
-        return fields.next();
+        var entry: Entry = .{ .serial = fields.next() orelse return null };
+        while (fields.next()) |field| {
+            const eq = std.mem.indexOfScalar(u8, field, '=') orelse return error.BadEntry;
+            const key = field[0..eq];
+            const value = field[eq + 1 ..];
+            if (std.mem.eql(u8, key, "jtag-ir")) {
+                entry.jtag_ir = std.fmt.parseInt(u5, value, 0) catch return error.BadEntry;
+            } else if (std.mem.eql(u8, key, "bus-khz")) {
+                const khz = std.fmt.parseInt(u32, value, 10) catch return error.BadEntry;
+                if (khz < min_bus_khz) return error.BadEntry;
+                entry.bus_khz = khz;
+            } else {
+                return error.BadEntry;
+            }
+        }
+        return entry;
     }
     return null;
 }
@@ -36,14 +63,34 @@ test "lookup finds a name and skips comments and blank lines" {
         \\arty-s7  SERIAL-B
         \\
     ;
-    try testing.expectEqualStrings("SERIAL-A", lookup(text, "kc705").?);
-    try testing.expectEqualStrings("SERIAL-B", lookup(text, "arty-s7").?);
-    try testing.expectEqual(@as(?[]const u8, null), lookup(text, "nexys"));
+    const kc705 = (try lookup(text, "kc705")).?;
+    try testing.expectEqualStrings("SERIAL-A", kc705.serial);
+    try testing.expectEqual(@as(?u5, null), kc705.jtag_ir);
+    try testing.expectEqual(@as(?u32, null), kc705.bus_khz);
+    try testing.expectEqualStrings("SERIAL-B", (try lookup(text, "arty-s7")).?.serial);
+    try testing.expectEqual(@as(?Entry, null), try lookup(text, "nexys"));
 }
 
 test "lookup does not match a comment or a name prefix" {
     const text = "#kc705 HIDDEN\nkc705x OTHER\nkc705\n";
-    try testing.expectEqual(@as(?[]const u8, null), lookup(text, "kc705"));
+    try testing.expectEqual(@as(?Entry, null), try lookup(text, "kc705"));
+}
+
+test "lookup reads the ASIC TAP instruction and the bus clock" {
+    const text = "stream SERIAL-C\tjtag-ir=0x18 bus-khz=12000\n";
+    const entry = (try lookup(text, "stream")).?;
+    try testing.expectEqualStrings("SERIAL-C", entry.serial);
+    try testing.expectEqual(@as(?u5, 0x18), entry.jtag_ir);
+    try testing.expectEqual(@as(?u32, 12000), entry.bus_khz);
+}
+
+test "lookup rejects a field it does not know or cannot read" {
+    try testing.expectError(error.BadEntry, lookup("b S jtag-ir=32\n", "b"));
+    try testing.expectError(error.BadEntry, lookup("b S jtag-ir\n", "b"));
+    try testing.expectError(error.BadEntry, lookup("b S bus-khz=7\n", "b"));
+    try testing.expectError(error.BadEntry, lookup("b S tck=1\n", "b"));
+    // A bad field on another board does not stop the lookup.
+    try testing.expectEqualStrings("S", (try lookup("a S tck=1\nb S\n", "b")).?.serial);
 }
 
 test "tablePath prefers XDG_CONFIG_HOME then HOME" {

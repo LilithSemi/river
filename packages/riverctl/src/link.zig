@@ -198,6 +198,15 @@ pub fn Channel(comptime Scanner: type) type {
     };
 }
 
+pub const Chain = jtag.Chain;
+
+/// The fastest safe TCK for the ASIC TAP. The TAP samples TCK on the bus
+/// clock, so TCK must be at most 1/8 of that clock. Without the bus clock,
+/// the limit is the one for a 12 MHz bus.
+pub fn asicMaxTckKhz(bus_khz: ?u32) u32 {
+    return (bus_khz orelse 12_000) / 8;
+}
+
 pub const Options = struct {
     tck_khz: u32 = mpsse.max_tck_khz,
 };
@@ -207,28 +216,40 @@ pub const Link = struct {
     rx_buf: []u8,
     channel: Channel(jtag.Tap),
 
-    /// Opens the adapter with this serial string and selects BSCANE2 chain
-    /// `chain`. The part must be a known Xilinx part and the chain must show
-    /// the capture magic, else `error.WrongChain`.
-    pub fn open(alloc: std.mem.Allocator, serial: []const u8, chain: u3, options: Options) !Link {
+    /// Opens the adapter with this serial string and selects `chain`. A
+    /// BSCANE2 chain needs a known Xilinx part. The chain must show the
+    /// capture magic, else `error.WrongChain`.
+    pub fn open(alloc: std.mem.Allocator, serial: []const u8, chain: Chain, options: Options) !Link {
         if (serial.len == 0) return error.NoSerial;
-        const user = try jtag.userIr(chain);
+        const rcp_ir = try chain.rcpIr();
         const rx_buf = try alloc.alloc(u8, rx_capacity);
         errdefer alloc.free(rx_buf);
 
-        var tap: jtag.Tap = try .open(alloc, serial, options.tck_khz);
+        var tap: jtag.Tap = try .open(alloc, serial, options.tck_khz, chain.irLen());
         errdefer tap.close();
-        const idcode = try tap.readIdcode();
-        const part = jtag.knownPart(idcode) orelse {
-            log.err("IDCODE 0x{x:0>8} is not a known Xilinx part", .{idcode});
-            return error.WrongChain;
-        };
-        log.debug("found {s}, IDCODE 0x{x:0>8}", .{ part, idcode });
-        try tap.irScan(user);
+        const idcode = try tap.readIdcode(chain.idcodeIr());
+        switch (chain) {
+            .bscan => {
+                const part = jtag.knownPart(idcode) orelse {
+                    log.err("IDCODE 0x{x:0>8} is not a known Xilinx part", .{idcode});
+                    return error.WrongChain;
+                };
+                log.debug("found {s}, IDCODE 0x{x:0>8}", .{ part, idcode });
+            },
+            .asic => {
+                // IEEE 1149.1 sets bit 0 of an IDCODE. All ones is a TDO held high.
+                if (idcode & 1 == 0 or idcode == 0xffff_ffff) {
+                    log.err("IDCODE 0x{x:0>8} is not a JTAG TAP", .{idcode});
+                    return error.WrongChain;
+                }
+                log.debug("found an ASIC TAP, IDCODE 0x{x:0>8}", .{idcode});
+            },
+        }
+        try tap.irScan(rcp_ir);
 
         var self: Link = .{ .alloc = alloc, .rx_buf = rx_buf, .channel = .init(tap, rx_buf) };
         self.channel.poll(1) catch |err| {
-            if (err == error.WrongChain) log.err("chain {d} has no river,ctrl-proto device", .{chain});
+            if (err == error.WrongChain) log.err("IR 0x{x:0>2} has no river,ctrl-proto device", .{rcp_ir});
             return err;
         };
         return self;
