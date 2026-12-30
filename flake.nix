@@ -50,7 +50,7 @@
     # The Geyser kmod source for the kernel. The rev is the Geyser pin of
     # packages/river_hdl/pubspec.yaml.
     geyser = {
-      url = "git+https://git.lilithsemi.com/LilithSemi/geyser?rev=20181d2ce3dab7e2595e27bd69af967416d9c2d5";
+      url = "git+https://git.lilithsemi.com/LilithSemi/geyser?rev=d7e14a4d9f6c2ee32e59a980980060ac51d40d96";
       flake = false;
     };
     mixos = {
