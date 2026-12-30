@@ -53,7 +53,7 @@ HarborRegisterMap riverCtrlProtoRegisters({
         'CHIPID',
         offset: RiverCtrlProto.regChipId,
         width: 32,
-        description: 'Chip ID. The same value as mimpid of hart 0.',
+        description: 'Chip ID. The impId of the core.',
         fields: [
           _ro('REVISION', 0, 8, chipId & 0xFF, 'Chip revision.'),
           _ro('TIER', 8, 8, chipId >> 8 & 0xFF, 'Core tier.'),

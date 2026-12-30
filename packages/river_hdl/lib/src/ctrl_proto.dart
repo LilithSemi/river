@@ -67,7 +67,7 @@ class RiverCtrlProto extends BridgeModule
   final int jtagChain;
   final int fifoDepth;
 
-  /// The chip ID word at [regChipId], or null for no chip ID word.
+  /// The chip ID word at [regChipId], 24 bits, or null for no chip ID word.
   final int? chipId;
 
   /// The JTAG instruction of the chain on an ASIC TAP, or null when a
@@ -128,8 +128,8 @@ class RiverCtrlProto extends BridgeModule
       );
     }
     final id = chipId;
-    if (id != null && (id < 0 || id > 0xFFFFFFFF)) {
-      throw ArgumentError.value(id, 'chipId', 'must fit in 32 bits');
+    if (id != null && (id < 0 || id > 0xFFFFFF)) {
+      throw ArgumentError.value(id, 'chipId', 'must fit in 24 bits');
     }
     if (coreType < 0 || coreType > 0xFF) {
       throw ArgumentError.value(coreType, 'coreType', 'must fit in 8 bits');

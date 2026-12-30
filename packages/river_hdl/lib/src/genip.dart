@@ -2258,7 +2258,8 @@ class RiverGenIpConfig {
 
   /// Wire the JTAG debug subsystem as a second fabric master: connect its
   /// core-facing control ports to the [core]'s `withDebug` ports and expose the
-  /// JTAG pins (tck/tms/tdi/tdo/trst_n) as top-level SoC pads.
+  /// JTAG pins as top-level SoC pads on a simulation or ASIC target. An FPGA
+  /// target uses its config JTAG and has no JTAG pads.
   RiverDebugSubsystem _integrateDebugJtag(
     HarborSoC soc,
     WishboneConfig busConfig,
@@ -2330,10 +2331,8 @@ class RiverGenIpConfig {
           core.output('debug_in_reset');
     }
 
-    // No top-level JTAG pads: the TAP comes off the FPGA config JTAG (ECP5
-    // JTAGG or Xilinx BSCANE2 on USER1, selected by target) inside the
-    // subsystem. OpenOCD reaches it over the config TAP with
-    // `riscv use_bscan_tunnel`.
+    // An FPGA target has no JTAG pads: the TAP comes off the config JTAG
+    // (ECP5 JTAGG or Xilinx BSCANE2) and OpenOCD uses `riscv use_bscan_tunnel`.
     return dbg;
   }
 

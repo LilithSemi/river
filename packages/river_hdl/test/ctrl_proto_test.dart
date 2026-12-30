@@ -183,6 +183,14 @@ void main() {
     });
   }
 
+  test('a chip ID above 24 bits throws', () async {
+    await expectLater(
+      _Harness.start(chipId: 0x01000000),
+      throwsArgumentError,
+    );
+    await _Harness.start(chipId: 0xFFFFFF);
+  });
+
   test('without a chip ID the CHIPID word reads 0', () async {
     final h = await _Harness.start();
     expect(await h.read(RiverCtrlProto.regChipId), 0);
