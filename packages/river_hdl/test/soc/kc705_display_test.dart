@@ -10,7 +10,7 @@ import 'package:test/test.dart';
 // [dram] replaces the SPD DDR and [display] the display spec. [extra] adds
 // device specs.
 RiverGenIpConfig _estuary({
-  String dram = 'dram_2=dram:0x80000000:1G:train=hw',
+  String dram = 'dram=dram:0x80000000:1G:train=hw',
   String display = 'display=display:0x10006000:out=adv7511',
   List<String> extra = const [],
 }) => RiverGenIpConfig(
@@ -23,7 +23,7 @@ RiverGenIpConfig _estuary({
   boardName: 'kc705',
   bootProgram: 'xipboot',
   devices: parseRiverDevices([
-    'flash_0=flash:0x20000000:16M',
+    'flash=flash:0x20000000:16M',
     'sram_1=sram:0x08000000:64K',
     dram,
     'clint=clint:0x02000000',

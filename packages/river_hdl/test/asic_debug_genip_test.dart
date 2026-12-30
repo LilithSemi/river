@@ -19,7 +19,7 @@ RiverGenIpConfig _asic(
   pdkRoot: pdk,
   revision: revision,
   devices: parseRiverDevices([
-    'sram_1=sram:0x80000000:4K',
+    'sram=sram:0x80000000:4K',
     'uart=uart:0x10000000',
     debug,
   ]),
@@ -61,7 +61,7 @@ void main() {
       target: Target.parse('ecp5:lfe5u-45f:CABGA381'),
       revision: 1,
       devices: parseRiverDevices([
-        'sram_1=sram:0x80000000:4K',
+        'sram=sram:0x80000000:4K',
         'uart=uart:0x10000000',
       ]),
     );
@@ -159,7 +159,7 @@ void flashBootTests() {
   test(
     'flashboot puts a 1 KiB ROM at 0x10000 with no uart or RAM',
     () async {
-      final soc = await flashBoot(['flash_0=flash:0x20000000:16M']).buildSoC();
+      final soc = await flashBoot(['flash=flash:0x20000000:16M']).buildSoC();
       final rom = soc.peripherals.whereType<HarborMaskRom>().single;
       expect(rom.baseAddress, 0x00010000);
       expect(rom.size, lessThanOrEqualTo(1024));
@@ -170,7 +170,7 @@ void flashBootTests() {
 
   test('flashboot needs a flash region', () async {
     await expectLater(
-      flashBoot(['sram_1=sram:0x80000000:4K']).buildSoC(),
+      flashBoot(['sram=sram:0x80000000:4K']).buildSoC(),
       throwsStateError,
     );
   }, skip: skip);

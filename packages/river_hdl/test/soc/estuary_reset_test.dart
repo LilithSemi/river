@@ -5,9 +5,9 @@ import 'package:rohd/rohd.dart';
 import 'package:test/test.dart';
 
 const _devices = [
-  'flash_0=flash:0x20000000:16M',
-  'sram_1=sram:0x08000000:64K',
-  'dram_2=dram:0x80000000:1G:train=hw',
+  'flash=flash:0x20000000:16M',
+  'sram=sram:0x08000000:64K',
+  'dram=dram:0x80000000:1G:train=hw',
   'clint=clint:0x02000000',
   'plic=plic:0x04000000',
   'uart=uart:0x10000000',

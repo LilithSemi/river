@@ -354,7 +354,7 @@ RiverGenIpConfig _config(
   pads: pads,
   fabSlot: fabSlot,
   devices: parseRiverDevices([
-    'sram_1=sram:0x80000000:64K',
+    'sram=sram:0x80000000:64K',
     'clint=clint:0x02000000',
     'plic=plic:0x04000000',
     'uart=uart:0x10000000',

@@ -13,8 +13,8 @@ let
     interconnect = "wishbone";
     clockFreq = 48000000;
     memories = [
-      "flash_0=flash:0x20000000:16M"
-      "dram_1=sram:0x80000000:128M"
+      "flash=flash:0x20000000:16M"
+      "dram=sram:0x80000000:128M"
     ];
     devices = [
       "clint=clint:0x02000000"
@@ -30,8 +30,8 @@ let
     clockFreq = 12000000;
     revision = 1;
     memories = [
-      "flash_0=flash:0x20000000:16M:ctrl=0x10009000"
-      "sram_1=sram:0x80000000:16K"
+      "flash=flash:0x20000000:16M:ctrl=0x10009000"
+      "sram=sram:0x80000000:16K"
     ];
     devices = [
       "clint=clint:0x02000000"
@@ -58,8 +58,8 @@ let
     interconnect = "axi";
     clockFreq = 48000000;
     memories = [
-      "flash_0=flash:0x20000000:16M"
-      "dram_1=sram:0x80000000:128M"
+      "flash=flash:0x20000000:16M"
+      "dram=sram:0x80000000:128M"
     ];
     devices = [
       "clint=clint:0x02000000"
@@ -87,9 +87,9 @@ let
     clockFreq = 100000000;
     oscFreq = 200000000;
     memories = [
-      "flash_0=flash:0x20000000:16M:ctrl=0x10009000"
-      "sram_1=sram:0x08000000:64K"
-      "dram_2=dram:0x80000000:1G:train=hw"
+      "flash=flash:0x20000000:16M:ctrl=0x10009000"
+      "sram=sram:0x08000000:64K"
+      "dram=dram:0x80000000:1G:train=hw"
     ];
     devices = estuary-v1-base.devices ++ [
       "sdio=sdio:0x10001000:dma=true,samplefall=false"
@@ -127,9 +127,9 @@ in
         clockFreq = 48000000;
         oscFreq = 48000000;
         memories = [
-          "flash_0=flash:0x20000000:16M"
-          "sram_1=sram:0x80000000:64K"
-          "dram_2=dram:0x90000000:128M"
+          "flash=flash:0x20000000:16M"
+          "sram=sram:0x80000000:64K"
+          "dram=dram:0x90000000:128M"
         ];
         bootProgram = "monitor";
         pins = [
@@ -177,9 +177,9 @@ in
         clockFreq = 33333333;
         oscFreq = 100000000;
         memories = [
-          "flash_0=flash:0x20000000:16M"
-          "sram_1=sram:0x08000000:64K"
-          "dram_2=dram:0x80000000:256M:clockfreq=333333333,train=hw,ctrlgear=1"
+          "flash=flash:0x20000000:16M"
+          "sram=sram:0x08000000:64K"
+          "dram=dram:0x80000000:256M:clockfreq=333333333,train=hw,ctrlgear=1"
         ];
         # PmodSD (SD card in SPI mode) on Pmod JA. `iface=pmod@ja` binds
         # cs/mosi/miso/sck to JA1..JA4 via the board's connector catalog. Weir
@@ -226,9 +226,9 @@ in
         clockFreq = 25000000;
         oscFreq = 100000000;
         memories = [
-          "flash_0=flash:0x20000000:16M"
-          "sram_1=sram:0x08000000:64K"
-          "dram_2=dram:0x80000000:256M:clockfreq=333333333,train=hw,ctrlgear=1"
+          "flash=flash:0x20000000:16M"
+          "sram=sram:0x08000000:64K"
+          "dram=dram:0x80000000:256M:clockfreq=333333333,train=hw,ctrlgear=1"
         ];
         # Native 4-bit SDIO host with an ADMA engine on the fabric.
         devices = delta-v1-base.devices ++ [
@@ -267,9 +267,9 @@ in
         clockFreq = 50000000;
         oscFreq = 100000000;
         memories = [
-          "flash_0=flash:0x20000000:32M"
-          "sram_1=sram:0x08000000:64K"
-          "dram_2=dram:0x80000000:512M:train=hw"
+          "flash=flash:0x20000000:32M"
+          "sram=sram:0x08000000:64K"
+          "dram=dram:0x80000000:512M:train=hw"
         ];
         devices = delta-v1-base.devices ++ [
           "sdio=sdio:0x10001000:dma=true"
@@ -311,9 +311,9 @@ in
         clockFreq = 25000000;
         oscFreq = 25000000;
         memories = [
-          "flash_0=flash:0x20000000:16M"
-          "sram_1=sram:0x08000000:64K"
-          "sdram_2=sdram:0x80000000:32M"
+          "flash=flash:0x20000000:16M"
+          "sram=sram:0x08000000:64K"
+          "sdram=sdram:0x80000000:32M"
         ];
         devices = delta-v1-base.devices ++ [
           "sdio=sdio:0x10001000:dma=true,samplefall=true"
@@ -364,7 +364,7 @@ in
       // {
         target = "sky130:hd";
         # HarborSram does not tile macros yet, so the ASIC has no RAM.
-        memories = [ "flash_0=flash:0x20000000:16M" ];
+        memories = [ "flash=flash:0x20000000:16M" ];
         # No PLL on an ASIC, so the clock pad takes the core rate.
         oscFreq = creek-v1-base.clockFreq;
         pdkRoot = "${sky130-pdk}/${sky130-pdk.pdkPath}";
@@ -383,7 +383,7 @@ in
       // {
         target = "gf180mcu:3v3";
         oscFreq = creek-v1-base.clockFreq;
-        memories = [ "flash_0=flash:0x20000000:16M" ];
+        memories = [ "flash=flash:0x20000000:16M" ];
         pdkRoot = "${gf180mcu-pdk}/${gf180mcu-pdk.pdkPath}";
       }
     );
@@ -448,9 +448,9 @@ in
         # The dram region pulls the board's full sdram_* pad constraint set
         # with it.
         memories = [
-          "flash_0=flash:0x20000000:16M"
-          "sram_1=sram:0x80000000:64K"
-          "dram_2=dram:0x90000000:128M"
+          "flash=flash:0x20000000:16M"
+          "sram=sram:0x80000000:64K"
+          "dram=dram:0x90000000:128M"
         ];
         # The full Stream V1 map waits on header pins and the TRNG and RCP
         # on ECP5.

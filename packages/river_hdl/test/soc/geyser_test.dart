@@ -18,7 +18,7 @@ RiverGenIpConfig _kc705(List<String> extra) => RiverGenIpConfig(
   boardName: 'kc705',
   bootProgram: 'xipboot',
   devices: parseRiverDevices([
-    'flash_0=flash:0x20000000:16M:ctrl=0x10009000',
+    'flash=flash:0x20000000:16M:ctrl=0x10009000',
     'sram_1=sram:0x08000000:64K',
     'sram_2=sram:0x80000000:64K',
     'clint=clint:0x02000000',
@@ -59,7 +59,7 @@ RiverGenIpConfig _arty(List<String> extra) => RiverGenIpConfig(
   boardName: 'arty-s7-50',
   bootProgram: 'xipboot',
   devices: parseRiverDevices([
-    'flash_0=flash:0x20000000:16M',
+    'flash=flash:0x20000000:16M',
     'sram_1=sram:0x08000000:64K',
     'sram_2=sram:0x80000000:64K',
     'clint=clint:0x02000000',
@@ -127,10 +127,10 @@ void main() {
     test('rejects a window on the flash port', () {
       expect(
         _issues([
-          'flash_0=flash:0x20000000:16M:ctrl=0x10009000',
+          'flash=flash:0x20000000:16M:ctrl=0x10009000',
           'geyser:0x10008000:leds=led[1]',
         ]),
-        contains('flash_0: ctrl: the write port overlaps geyser'),
+        contains('flash: ctrl: the write port overlaps geyser'),
       );
     });
 
