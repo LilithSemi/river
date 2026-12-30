@@ -487,6 +487,23 @@ ArgumentError _imsicTiedOff(String name) => ArgumentError(
   'port connected, and genip ties that port off.',
 );
 
+/// Connects the IMSIC CSR [port] of a core to its [hart] of the IMSIC.
+void _connectImsicHart(HarborImsicHart hart, RiverImsicCsrInterface port) {
+  hart.reqValid <= port.reqValid;
+  hart.reqLevel <= port.reqLevel;
+  hart.reqOp <= port.reqOp;
+  hart.reqIsel <= port.reqIsel;
+  hart.reqWdata <= port.reqWdata;
+  hart.respReady <= port.respReady;
+  hart.coreReset <= port.coreReset;
+  port.reqReady <= hart.reqReady;
+  port.respValid <= hart.respValid;
+  port.respRdata <= hart.respRdata;
+  port.respIllegal <= hart.respIllegal;
+  port.seip <= hart.seip;
+  port.meip <= (hart.meip ?? Const(0));
+}
+
 class RiverGenIpConfig {
   final String name;
   final List<String> cores;
@@ -855,6 +872,7 @@ class RiverGenIpConfig {
     required List<InterruptController> interrupts,
     required HarborClockConfig clock,
     required int resetVector,
+    bool aia = false,
   }) => RiverCoreConfigV1.fullPipelined(
     hartId: hartId,
     mmu: mmu,
@@ -862,6 +880,7 @@ class RiverGenIpConfig {
     clock: clock,
     resetVector: resetVector,
     stages: RiverPipelineStages.five,
+    aia: aia,
   );
 
   static const _coreModels = {
@@ -970,6 +989,14 @@ class RiverGenIpConfig {
               ? const [1, 2, 4, 8]
               : const [1, 2, 4],
         ),
+      if (_imsicMachineFiles case final m?)
+        HarborPmaRegion.io(
+          start: m.start,
+          size: m.size,
+          accessWidths: mxlen == RiscVMxlen.rv64
+              ? const [1, 2, 4, 8]
+              : const [1, 2, 4],
+        ),
     ]..sort((a, b) => a.start.compareTo(b.start));
     final pma = HarborPmaConfig(regions: regions);
     final errors = pma.validate();
@@ -988,6 +1015,21 @@ class RiverGenIpConfig {
       usbDfu ||
       flashFirmware != null ||
       flashFirmwarePath != null;
+
+  /// The imsic device. With one, genip connects the IMSIC CSR port of each
+  /// core, so each core must have Ssaia.
+  HarborDeviceSpec? get imsicDevice => _firstDeviceOfType('imsic');
+
+  /// The machine files of the imsic device, which are outside its range.
+  BusAddressRange? get _imsicMachineFiles {
+    final d = imsicDevice;
+    if (d == null || d.values['machine'] != true) return null;
+    final bits = HarborImsic.defaultHartIndexBits(cores.length);
+    return BusAddressRange(
+      d.get<int>('mbase'),
+      1 << (bits + HarborImsic.mStrideBits),
+    );
+  }
 
   RiverCoreConfig buildCoreConfig(
     HarborClockConfig clock,
@@ -1036,6 +1078,17 @@ class RiverGenIpConfig {
           resetVector: resetVector,
           regfileReadLatency: 2,
           stages: RiverPipelineStages.single,
+          aia: imsicDevice != null,
+        );
+      }
+      if (coreModel == 'rc1-f' && imsicDevice != null) {
+        return _fullFive(
+          hartId: hartId,
+          mmu: mmu,
+          interrupts: [],
+          clock: clock,
+          resetVector: resetVector,
+          aia: true,
         );
       }
       if (revision != null) {
@@ -1605,13 +1658,41 @@ class RiverGenIpConfig {
       );
     }
 
-    // genip ties the IMSIC CSR port of every core off. An IMSIC on the bus
-    // would then take MSIs that never reach a hart, and stopei would trap.
-    // A device of another type with an IMSIC compatible fails after it is
-    // built.
-    for (final d in mmioDevices) {
-      if (d.type == 'imsic') throw _imsicTiedOff(d.name);
+    // With an imsic device, each core connects its IMSIC CSR port to its
+    // hart of the IMSIC. Without one, genip ties the port off.
+    final imsicSpec = imsicDevice;
+    if (imsicSpec != null) {
+      final name = imsicSpec.name;
+      if (imsicSpec.get<String>('ports') != 'internal' ||
+          !imsicSpec.get<bool>('same-clock')) {
+        throw ArgumentError(
+          'Device "$name": genip connects each core to the IMSIC in the SoC, '
+          'so the device needs ports=internal and same-clock=true.',
+        );
+      }
+      if (clocks.containsKey('fabric')) {
+        throw ArgumentError(
+          'Device "$name": the IMSIC CSR port has no crossing between the core '
+          'clock and the fabric clock. Give the core and the bus one source.',
+        );
+      }
+      for (final (i, c) in coreConfigs.indexed) {
+        if (!c.hasSsaia) {
+          throw ArgumentError(
+            'Device "$name": core ${cores[i]} has no Ssaia, so it cannot '
+            'connect to the IMSIC. Use an rc1-f core.',
+          );
+        }
+      }
     }
+    final aplicSpec = _firstDeviceOfType('aplic');
+    if (aplicSpec != null && aplicSpec.get<String>('mode') != 'msi') {
+      throw ArgumentError(
+        'Device "${aplicSpec.name}": genip connects an APLIC in MSI mode '
+        'only. Use mode=msi and an imsic device.',
+      );
+    }
+    final imsicPorts = <int, RiverImsicCsrInterface>{};
 
     // The CLINT (if present) drives each hart's machine timer/software interrupt
     // lines. The core is built before the peripherals, so make a net per hart
@@ -1709,10 +1790,14 @@ class RiverGenIpConfig {
         timerPending: timerNet,
         swPending: swNet,
         timeIn: timeNet,
-        // No SoC has an IMSIC yet, so the *ireg and *topei accesses trap.
-        imsic: coreConfig.hasSsaia
+        // Without an IMSIC the *ireg and *topei accesses trap.
+        imsic: !coreConfig.hasSsaia
+            ? null
+            : imsicSpec == null
             ? RiverImsicCsrInterface.tiedOff(coreConfig.mxlen.size)
-            : null,
+            : imsicPorts[coreConfig.hartId] = RiverImsicCsrInterface(
+                coreConfig.mxlen.size,
+              ),
         fabricKind: fabricKind,
         crossFabricClock: clocks.containsKey('fabric'),
         invalValid: invalNets[hartIndex]?.valid,
@@ -1875,7 +1960,17 @@ class RiverGenIpConfig {
       masterStage: stageMasters,
     );
     for (final p in soc.peripherals) {
-      if (riverIsImsic(p)) throw _imsicTiedOff(p.name);
+      if (riverIsImsic(p) && !(p is HarborImsic && imsicSpec != null)) {
+        throw _imsicTiedOff(p.name);
+      }
+    }
+    for (final hart in soc.imsicHarts) {
+      final port = imsicPorts[hart.hart];
+      if (port == null) {
+        hart.tieOff();
+      } else {
+        _connectImsicHart(hart, port);
+      }
     }
     final peripheralsByName = {for (final p in soc.peripherals) p.name: p};
 
@@ -2014,6 +2109,11 @@ class RiverGenIpConfig {
             if (!driven.contains(net)) net <= Const(0);
           }
         }
+      }
+
+      // With an APLIC the IMSIC drives the core lines through its CSR port.
+      if (aplicSpec != null) {
+        _connectInterruptSources(soc, HarborInterruptRouting.forSoC(soc)!);
       }
 
       if (!hasDmaChannel) {
@@ -2241,22 +2341,23 @@ class RiverGenIpConfig {
       for (final dev in mmioDevices)
         if (clockDomainOf(dev) != null) dev.name,
     };
-    final plic = routing.plic;
-    if (crossed.isEmpty || plic == null) {
+    final BridgeModule? controller = routing.plic ?? routing.aplic;
+    final count = routing.plic?.sources ?? routing.aplic?.sources ?? 0;
+    if (crossed.isEmpty || controller == null) {
       routing.connectSoCSources(soc);
       return;
     }
     final sources = <int, BridgeModule>{};
     soc.interruptAssignments().forEach((module, index) {
-      if (index < 1 || index >= plic.sources) {
+      if (index < 1 || index >= count) {
         throw StateError(
           'Interrupt source $index of ${module.name} is not in the range of '
-          'the controller, 1 to ${plic.sources - 1}',
+          'the controller, 1 to ${count - 1}',
         );
       }
       sources[index] = module;
     });
-    for (var i = 0; i < plic.sources; i++) {
+    for (var i = 0; i < count; i++) {
       final source = sources[i];
       final Logic line;
       if (source == null) {
@@ -2270,7 +2371,7 @@ class RiverGenIpConfig {
       } else {
         line = source.output('interrupt');
       }
-      plic.input('src_irq_$i').srcConnection! <= line;
+      controller.input('src_irq_$i').srcConnection! <= line;
     }
   }
 

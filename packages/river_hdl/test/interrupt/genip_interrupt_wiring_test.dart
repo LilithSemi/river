@@ -118,25 +118,20 @@ void main() {
       );
     });
 
-    test('an IMSIC with a tied-off core port fails at build time', () async {
+    test('an IMSIC with a core that has no IMSIC port fails', () async {
       await expectLater(
         _config(
-          core: 'rc1-f',
-          // The device set has no IMSIC type yet, so build the spec as is.
-          extraSpecs: const [
-            HarborDeviceSpec(
-              name: 'imsic',
-              type: 'imsic',
-              address: 0x24000000,
-              size: 0x4000,
-            ),
+          core: 'rc1-s',
+          extraDevices: const [
+            'imsic=imsic:0x28000000:mbase=0x24000000,ports=internal,'
+                'same-clock=true',
           ],
         ).buildSoC(),
         throwsA(
           isA<ArgumentError>().having(
             (e) => e.message,
             'message',
-            contains('IMSIC CSR port'),
+            contains('has no Ssaia'),
           ),
         ),
       );
