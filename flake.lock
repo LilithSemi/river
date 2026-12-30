@@ -482,11 +482,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798271568,
-        "narHash": "sha256-lkyNBSiz+jqqSKIqA51o4Ybf10PH4QX/1DLleaiQvns=",
+        "lastModified": 1798492296,
+        "narHash": "sha256-wfkaIMiDJ76C68LxRL92aiUGMHSxGTriphwMrr6BC2Y=",
         "ref": "refs/heads/master",
-        "rev": "cbddc095b13e88b5f10f0f0f643790fc0a7b75a6",
-        "revCount": 176,
+        "rev": "809a4410cc2cd4eae5e0a717c0c443cdcceffa67",
+        "revCount": 223,
         "type": "git",
         "url": "https://git.lilithsemi.com/LilithSemi/weir"
       },
