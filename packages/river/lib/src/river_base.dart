@@ -643,6 +643,8 @@ class RiverCoreConfig {
     bool? rvfi,
     bool? decodedBuffer,
     BranchPredictor? branchPredictor,
+    bool? branchTargetBuffer,
+    bool? returnAddressStack,
   }) => RiverCoreConfig(
     vendorId: vendorId,
     archId: archId,
@@ -693,6 +695,9 @@ class RiverCoreConfig {
     isolateOrdinaryFence: isolateOrdinaryFence,
     hpmCounters: hpmCounters,
     rvfi: rvfi ?? this.rvfi,
+    pipelineStages: pipelineStages,
+    branchTargetBuffer: branchTargetBuffer ?? this.branchTargetBuffer,
+    returnAddressStack: returnAddressStack ?? this.returnAddressStack,
   );
 
   /// Adds Zihpm after Zicntr when the hart has performance counters, so the

@@ -290,7 +290,7 @@ class InOrderIdStage extends Module {
     fetchAccessFault = addInput('in_fetch_access_fault', fetchAccessFault);
     fetchFaultTval = addInput('in_fetch_fault_tval', fetchFaultTval, width: w);
     final rasIn = rasPtr == null
-        ? Const(0, width: InOrderPredictor.ptrBits)
+        ? null
         : addInput('in_ras_ptr', rasPtr, width: InOrderPredictor.ptrBits);
     stall = addInput('stall', stall);
     flush = addInput('flush', flush);
@@ -335,7 +335,7 @@ class InOrderIdStage extends Module {
         wire('fetch_fault', fetchFault),
         wire('fetch_access_fault', fetchAccessFault),
         wire('fetch_fault_tval', fetchFaultTval),
-        wire('ras_ptr', rasIn),
+        if (rasIn != null) wire('ras_ptr', rasIn),
       ], name: 'id_side'),
       name: 'side',
     );
@@ -483,8 +483,10 @@ class InOrderIdStage extends Module {
     addOutput('fetch_fault') <= v & fault;
     addOutput('fetch_access_fault') <= v & access;
     addOutput('fetch_fault_tval', width: w) <= side.field('fetch_fault_tval');
-    addOutput('ras_ptr', width: InOrderPredictor.ptrBits) <=
-        side.field('ras_ptr');
+    if (rasIn != null) {
+      addOutput('ras_ptr', width: InOrderPredictor.ptrBits) <=
+          side.field('ras_ptr');
+    }
 
     addOutput('dec_index', width: dec.index.width) <= dec.index;
     for (final e in dec.fields.entries) {

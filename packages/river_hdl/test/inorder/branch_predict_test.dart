@@ -175,7 +175,7 @@ void main() {
     expect(bad, greaterThan(0));
   }, timeout: slow);
 
-  test('rc1-f has no BTB and rc1-f-p5x has both parts', () {
+  test('the rc1-f configs have no BTB and fiveConfig turns both parts on', () {
     expect(rc1fConfig().branchTargetBuffer, isFalse);
     expect(rc1fConfig().returnAddressStack, isFalse);
     expect(fiveConfig().branchTargetBuffer, isTrue);

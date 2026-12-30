@@ -212,13 +212,16 @@ class InOrderIfStage extends Module {
             .named('taken');
     final target = (buf.pc0 + imm).named('target');
 
-    final jump0 = predictedJumps ? buf.output('jump0') : Const(0);
+    final jump0 = predictedJumps ? buf.output('jump0') : null;
     final cutBad = predictedJumps
         ? (buf.output('cut_bad') & ~kill).named('cut_bad')
-        : Const(0);
+        : null;
     // The queue head redirects only for a jump that the BTB did not give.
-    final headTaken = (accept & taken & ~jump0).named('head_taken');
-    bufRedirect <= kill | headTaken | cutBad;
+    final headTaken = predictedJumps
+        ? (accept & taken & ~jump0!).named('head_taken')
+        : accept & taken;
+    bufRedirect <=
+        (cutBad == null ? kill | headTaken : kill | headTaken | cutBad);
     bufRedirectPc <=
         mux<Logic>(
           trapTake,
@@ -226,7 +229,7 @@ class InOrderIfStage extends Module {
           mux<Logic>(
             redirectGo,
             redirectPc,
-            mux<Logic>(cutBad, buf.pc0, target),
+            cutBad == null ? target : mux<Logic>(cutBad, buf.pc0, target),
           ),
         );
 
@@ -241,11 +244,11 @@ class InOrderIfStage extends Module {
     pc <= buf.pc0;
     instr <= i;
     isCompressed <= comp;
-    predTaken <= taken | jump0;
+    predTaken <= (jump0 == null ? taken : taken | jump0);
     predTarget <=
-        (predictedJumps
-            ? mux<Logic>(jump0, buf.output('jump_target0'), target)
-            : target);
+        (jump0 == null
+            ? target
+            : mux<Logic>(jump0, buf.output('jump_target0'), target));
     fetchFault <= buf.fetchFault;
     fetchAccessFault <= buf.output('fetch_access_fault');
     fetchFaultTval <= buf.output('fetch_fault_tval');
@@ -258,19 +261,16 @@ class InOrderIfStage extends Module {
               .named('head_link');
       addOutput('lookup_pc', width: w) <= buf.output('lookup_pc');
       addOutput('jump_take') <= buf.output('jump_take');
-      addOutput('head_fix') <= headTaken | cutBad;
+      addOutput('head_fix') <= headTaken | cutBad!;
       addOutput('head_push') <=
           headTaken &
               ((isJal & linkRd) |
                   (w == 32 ? isCJump & cFunct3.eq(1) : Const(0)));
       addOutput('head_link', width: w) <= linkPc;
-      addOutput('cut_bad') <= cutBad;
+      addOutput('cut_bad') <= cutBad!;
       addOutput('cut_bad_pc', width: w) <= buf.pc0;
       addOutput('ras_ptr', width: InOrderPredictor.ptrBits) <=
           buf.output('tag0');
-    } else {
-      addOutput('ras_ptr', width: InOrderPredictor.ptrBits) <=
-          Const(0, width: InOrderPredictor.ptrBits);
     }
   }
 }

@@ -176,7 +176,8 @@ class InOrderExStage extends Module {
     this.aluFuncts,
     this.predictsJalr = false,
     super.name = 'inorder_ex',
-  }) : super(definitionName: 'InOrderExStage') {
+  }) : assert(!predictsJalr || rasPtr != null),
+       super(definitionName: 'InOrderExStage') {
     final w = mxlen.size;
     Logic wire(String n, Logic src, [int width = 1]) {
       final port = addInput('in_$n', src, width: width);
@@ -247,11 +248,7 @@ class InOrderExStage extends Module {
         Logic(name: 'src1', width: w)..gets(src1In),
         Logic(name: 'src2', width: w)..gets(src2In),
         if (isMul != null) ...[wire('is_mul', isMul), wire('is_div', isDiv!)],
-        wire(
-          'ras_ptr',
-          rasPtr ?? Const(0, width: InOrderPredictor.ptrBits),
-          InOrderPredictor.ptrBits,
-        ),
+        if (rasPtr != null) wire('ras_ptr', rasPtr, InOrderPredictor.ptrBits),
       ], name: 'id_ex'),
       name: 'id_ex',
     );
@@ -362,7 +359,6 @@ class InOrderExStage extends Module {
                   (actual ^ f('pred_taken')) |
                   (actual & target.neq(f('pred_target'))))
               .named('miss');
-    final jump = inOrderJumpInfo(f('instr'), comp, w);
 
     final addr = alu.addr;
     final size = f('mem_size');
@@ -403,11 +399,14 @@ class InOrderExStage extends Module {
     addOutput('fetch_fault') <= v & f('fetch_fault');
     addOutput('fetch_access_fault') <= v & f('fetch_access_fault');
     addOutput('fetch_fault_tval', width: w) <= f('fetch_fault_tval');
-    addOutput('ras_ptr', width: InOrderPredictor.ptrBits) <= f('ras_ptr');
-    addOutput('actual_taken') <= v & actual;
-    addOutput('pred_taken') <= v & f('pred_taken');
-    addOutput('is_call') <= v & (jal | jalr) & jump.isCall;
-    addOutput('is_ret') <= v & jalr & jump.isRet;
-    addOutput('is_backward') <= exImm[w - 1];
+    if (predictsJalr) {
+      final jump = inOrderJumpInfo(f('instr'), comp, w);
+      addOutput('ras_ptr', width: InOrderPredictor.ptrBits) <= f('ras_ptr');
+      addOutput('actual_taken') <= v & actual;
+      addOutput('pred_taken') <= v & f('pred_taken');
+      addOutput('is_call') <= v & (jal | jalr) & jump.isCall;
+      addOutput('is_ret') <= v & jalr & jump.isRet;
+      addOutput('is_backward') <= exImm[w - 1];
+    }
   }
 }

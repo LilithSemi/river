@@ -172,7 +172,7 @@ void main() {
       mmu: _mmu(),
       clock: fiveClock,
       resetVector: _device,
-    );
+    ).copyWith(branchTargetBuffer: true, returnAddressStack: true);
     expect(
       () => RiverCore(
         config,

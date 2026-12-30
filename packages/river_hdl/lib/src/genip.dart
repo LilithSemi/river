@@ -1115,8 +1115,6 @@ class RiverGenIpConfig {
           resetVector: resetVector,
           regfileReadLatency: 2,
           stages: RiverPipelineStages.single,
-          branchTargetBuffer: false,
-          returnAddressStack: false,
         );
       }
       if (revision != null) {
@@ -1139,8 +1137,9 @@ class RiverGenIpConfig {
     }
 
     final config = build(mmuWith(buildPmaConfig()));
-    // A core with the branch target buffer checks the execute attribute of
-    // each fetch, so the boot ROM needs an executable region.
+    // A BTB core checks the execute attribute of each fetch, so the boot ROM
+    // needs an executable region. Only BTB cores built outside the presets
+    // reach this.
     if (!config.branchTargetBuffer || !hasBootRom) return config;
     return build(mmuWith(buildPmaConfig(bootRomRegion: true)));
   }

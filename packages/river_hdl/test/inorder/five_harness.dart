@@ -27,14 +27,16 @@ RiverCoreConfig fiveConfig({
   bool branchTargetBuffer = true,
   bool returnAddressStack = true,
   HarborMmuConfig? mmu,
-}) => RiverCoreConfigV1.fullPipelined(
-  interrupts: [],
-  mmu: mmu ?? fiveMmu(),
-  clock: fiveClock,
-  regfileReadLatency: latency,
-  branchTargetBuffer: branchTargetBuffer,
-  returnAddressStack: returnAddressStack,
-);
+}) =>
+    RiverCoreConfigV1.fullPipelined(
+      interrupts: [],
+      mmu: mmu ?? fiveMmu(),
+      clock: fiveClock,
+      regfileReadLatency: latency,
+    ).copyWith(
+      branchTargetBuffer: branchTargetBuffer,
+      returnAddressStack: returnAddressStack,
+    );
 
 RiverCoreConfig rc1fConfig() =>
     RiverCoreConfigV1.full(interrupts: [], mmu: fiveMmu(), clock: fiveClock);

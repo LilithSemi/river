@@ -147,8 +147,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          returnAddressStack: false,
        );
 
-  /// rc1-f with a pipelined integer path. The rc1-f preset of genip uses
-  /// [RiverPipelineStages.five]. [full] is the serial microcode form.
+  /// rc1-f with a pipelined integer path. This core has no branch target
+  /// buffer and no return stack. [full] is the serial microcode form.
   RiverCoreConfigV1.fullPipelined({
     int vendorId = 0,
     int archId = riverArchId,
@@ -160,8 +160,6 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
     int? regfileReadLatency,
     RiverPipelineStages stages = RiverPipelineStages.five,
     bool aia = false,
-    bool branchTargetBuffer = true,
-    bool returnAddressStack = true,
   }) : this._full(
          vendorId: vendorId,
          archId: archId,
@@ -173,8 +171,8 @@ class RiverCoreConfigV1 extends RiverCoreConfig {
          regfileReadLatency: regfileReadLatency,
          aia: aia,
          stages: stages,
-         branchTargetBuffer: branchTargetBuffer,
-         returnAddressStack: returnAddressStack,
+         branchTargetBuffer: false,
+         returnAddressStack: false,
        );
 
   RiverCoreConfigV1._full({

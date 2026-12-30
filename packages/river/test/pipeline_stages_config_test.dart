@@ -45,6 +45,8 @@ void main() {
       clock: clock,
     );
     expect(p.pipelineStages, RiverPipelineStages.five);
+    expect(p.branchTargetBuffer, isFalse);
+    expect(p.returnAddressStack, isFalse);
     expect(p.impId, riverImpId(1, RiverCoreTier.full));
   });
 
