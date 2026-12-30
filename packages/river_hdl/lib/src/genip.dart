@@ -778,6 +778,52 @@ class RiverGenIpConfig {
   bool get userModeProbe =>
       _firstDeviceOfType('debug-jtag')?.get<bool>('userprobe') ?? false;
 
+  /// The boot flow chapter of the manual for the xipboot program, else null.
+  HarborDocSection? _bootFlowSection() {
+    final flash = flashRegion;
+    if (bootProgram != 'xipboot' || flash == null) return null;
+    final layout = harborFlashLayout(buildTarget(), flash.size!, null);
+    int at(String label) =>
+        flash.address! + layout.singleWhere((p) => p.label == label).offset;
+    String hex(int v) => '0x${v.toRadixString(16).padLeft(8, '0')}';
+    final stage = enableRcp;
+    return HarborDocSection(
+      title: 'Boot flow',
+      text:
+          'After the reset of the core, hart 0 starts in the boot ROM. The boot '
+          'ROM reads 256 bytes of the first stage loader, so that the flash '
+          'read path is ready. It sends a banner on the UART and jumps to the '
+          'first stage loader, which runs in place from the flash. a0 holds 0 '
+          '(the hart ID) and a1 holds 0 (no device tree). The first stage '
+          'loader of Weir brings up the DRAM, copies the main firmware from '
+          'the flash into the DRAM and measures it. Then it releases the other '
+          'harts with a software interrupt and jumps to the main firmware. '
+          '${stage ? 'It writes RCP STAGE 2 when it starts and MEMSIZE when '
+                    'the DRAM is up. ' : ''}'
+          'The main firmware brings up the boot storage and starts the boot '
+          'manager. '
+          '${stage ? 'It writes RCP STAGE 3. When RCP MODE.HOLD is 1, it runs '
+                    'the RCP command loop in place of the boot manager. A host '
+                    'stops a board before the OS starts as follows: it sets '
+                    'MODE.HOLD with scan bit 9, then it requests a core reset '
+                    'with bit 11 or a SoC reset with bit 12. MODE.HOLD stays '
+                    'set through both resets, and STAGE shows each step. ' : ''}'
+          'A halt in the first stage loader prints the cause on the UART.',
+      rows: [
+        ('Reset vector', hex(bootRomBase)),
+        (
+          'First stage loader',
+          '${hex(at('river-fsbl'))} (river-fsbl, in place)',
+        ),
+        ('Main firmware', '${hex(at('river-firmware'))} (river-firmware)'),
+        (
+          'Boot UART',
+          '${hex(_firstDeviceOfType('uart')!.address!)}, 115200 baud',
+        ),
+      ],
+    );
+  }
+
   /// True for `debug-jtag:rcp=true`: add a [RiverCtrlProto] device.
   bool get enableRcp =>
       _firstDeviceOfType('debug-jtag')?.get<bool>('rcp') ?? false;
@@ -1524,6 +1570,7 @@ class RiverGenIpConfig {
                   ? const ['lilith,store-bus-error-irq']
                   : const [],
               hartId: e.$2.hartId,
+              resetVector: e.$2.resetVector,
               isa: e.$2.isa.dtIsaString,
               isaBase: e.$2.isa.dtIsaBase,
               isaExtensions: e.$2.isa.dtIsaExtensions,
@@ -2177,6 +2224,7 @@ class RiverGenIpConfig {
       );
     }
     soc.addDocSection(_processorSection(coreConfigs));
+    if (_bootFlowSection() case final flow?) soc.addDocSection(flow);
     if (probe) return soc;
     finishFabric();
 
