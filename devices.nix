@@ -91,15 +91,27 @@ let
       "sram=sram:0x08000000:64K"
       "dram=dram:0x80000000:1G:train=hw"
     ];
-    devices = estuary-v1-base.devices ++ [
-      "sdio=sdio:0x10001000:dma=true,samplefall=false"
-      "debug-jtag:triggers=4,rcp=true"
-      "eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx"
-      "display=display:0x10006000:out=adv7511"
-      # led[0] shows the adv7511 ready bit. 0x10008000 overlaps the flash
-      # write port at 0x10009000, so the window is the next 8 KiB slot.
-      "geyser=geyser:0x1000a000:leds=led[1-7]"
-    ];
+    # The APLIC in MSI mode and the IMSIC take the place of the PLIC.
+    devices =
+      builtins.concatMap (
+        d:
+        if d == "plic=plic:0x04000000" then
+          [
+            "imsic=imsic:0x28000000:mbase=0x24000000,ports=internal,same-clock=true"
+            "aplic=aplic:0x0c000000"
+          ]
+        else
+          [ d ]
+      ) estuary-v1-base.devices
+      ++ [
+        "sdio=sdio:0x10001000:dma=true,samplefall=false"
+        "debug-jtag:triggers=4,rcp=true"
+        "eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx"
+        "display=display:0x10006000:out=adv7511"
+        # led[0] shows the adv7511 ready bit. 0x10008000 overlaps the flash
+        # write port at 0x10009000, so the window is the next 8 KiB slot.
+        "geyser=geyser:0x1000a000:leds=led[1-7]"
+      ];
     bootProgram = "xipboot";
     pins = [
       "clk=AD12 DIFF_SSTL15"
