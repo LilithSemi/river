@@ -38,8 +38,7 @@ pub fn findRcp(blob: []const u8) Error!RcpNode {
     var at: usize = 0;
     var node: RcpNode = .{};
     var is_rcp = false;
-    // Every token moves `at` forward by at least 4, so the loop ends.
-    while (true) {
+    while (at < structs.len) {
         if (at + 4 > structs.len) return error.BadDtb;
         const token = be32(structs, at);
         at += 4;
@@ -72,6 +71,7 @@ pub fn findRcp(blob: []const u8) Error!RcpNode {
             else => return error.BadDtb,
         }
     }
+    return error.BadDtb;
 }
 
 fn be32(bytes: []const u8, at: usize) u32 {
@@ -250,4 +250,46 @@ test "findRcp gives BadDtb for a jtag-ir cell that is not 4 bytes" {
     dtb.end();
     dtb.end();
     try testing.expectError(error.BadDtb, findRcp(dtb.finish()));
+}
+
+test "findRcp never panics when one byte of a blob is 0xff" {
+    var dtb: TestDtb = .{};
+    const blob = rcpTree(&dtb, "river,jtag-ir", 0x18);
+    var copy: [1024]u8 = undefined;
+    for (0..blob.len) |i| {
+        @memcpy(copy[0..blob.len], blob);
+        copy[i] = 0xff;
+        _ = findRcp(copy[0..blob.len]) catch |e| {
+            try testing.expect(e == error.BadDtb or e == error.NoRcpNode);
+        };
+    }
+}
+
+fn propBlob(dtb: *TestDtb) []const u8 {
+    dtb.begin("");
+    dtb.begin("rcp");
+    dtb.prop("compatible", "river,ctrl-proto\x00");
+    dtb.end();
+    dtb.end();
+    return dtb.finish();
+}
+
+test "findRcp gives BadDtb for a property length past the struct block" {
+    var dtb: TestDtb = .{};
+    const blob = propBlob(&dtb);
+    var copy: [1024]u8 = undefined;
+    @memcpy(copy[0..blob.len], blob);
+    const prop_at = std.mem.indexOfPos(u8, blob, header_len + 16, &.{ 0, 0, 0, token_prop }).?;
+    std.mem.writeInt(u32, copy[prop_at + 4 ..][0..4], 0x7fff_fff0, .big);
+    try testing.expectError(error.BadDtb, findRcp(copy[0..blob.len]));
+}
+
+test "findRcp gives BadDtb for a property name offset past the strings block" {
+    var dtb: TestDtb = .{};
+    const blob = propBlob(&dtb);
+    var copy: [1024]u8 = undefined;
+    @memcpy(copy[0..blob.len], blob);
+    const prop_at = std.mem.indexOfPos(u8, blob, header_len + 16, &.{ 0, 0, 0, token_prop }).?;
+    std.mem.writeInt(u32, copy[prop_at + 8 ..][0..4], 0x1000, .big);
+    try testing.expectError(error.BadDtb, findRcp(copy[0..blob.len]));
 }

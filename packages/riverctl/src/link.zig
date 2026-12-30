@@ -200,11 +200,17 @@ pub fn Channel(comptime Scanner: type) type {
 
 pub const Chain = jtag.Chain;
 
+/// A bus clock below this gives no TCK rate on the ASIC TAP.
+pub const min_bus_khz = 8;
+
+/// The bus clock that the limit assumes when none is known.
+pub const default_bus_khz = 12_000;
+
 /// The fastest safe TCK for the ASIC TAP. The TAP samples TCK on the bus
 /// clock, so TCK must be at most 1/8 of that clock. Without the bus clock,
 /// the limit is the one for a 12 MHz bus.
 pub fn asicMaxTckKhz(bus_khz: ?u32) u32 {
-    return (bus_khz orelse 12_000) / 8;
+    return (bus_khz orelse default_bus_khz) / 8;
 }
 
 pub const Options = struct {
@@ -231,7 +237,7 @@ pub const Link = struct {
         switch (chain) {
             .bscan => {
                 const part = jtag.knownPart(idcode) orelse {
-                    log.err("IDCODE 0x{x:0>8} is not a known Xilinx part", .{idcode});
+                    log.err("IDCODE 0x{x:0>8} is not a known Xilinx part. For an ASIC TAP give --jtag-ir or --board", .{idcode});
                     return error.WrongChain;
                 };
                 log.debug("found {s}, IDCODE 0x{x:0>8}", .{ part, idcode });

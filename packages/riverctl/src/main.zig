@@ -29,7 +29,8 @@ pub const usage =
     \\                                static address, and print IP, port and token
     \\
     \\options:
-    \\  --serial S      adapter serial string
+    \\  --serial S      adapter serial string. With --board it replaces the
+    \\                  table serial and the TAP fields still apply
     \\  --board NAME    adapter serial and TAP fields from the board table
     \\  --tck-khz N     JTAG clock in kHz (default 30000, or the ASIC TAP limit)
     \\  --jtag-ir N     use the River ASIC TAP with the RCP on instruction N
@@ -46,7 +47,7 @@ pub const usage =
     \\  --token HEX     session token for --connect, 32 hex characters
     \\  --help          show this text
     \\
-    \\--serial overrides --board. The board table is the file
+    \\--serial replaces only the adapter serial of --board. The board table is the file
     \\$XDG_CONFIG_HOME/riverctl/boards, else ~/.config/riverctl/boards.
     \\Each line holds a board name and an adapter serial, split by spaces:
     \\
@@ -138,7 +139,7 @@ fn parseArgs(args: []const []const u8) ParseError!Options {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             const khz = std.fmt.parseInt(u32, args[i], 10) catch return error.BadNumber;
-            if (khz < boards.min_bus_khz) return error.BadNumber;
+            if (khz < rcp_link.min_bus_khz) return error.BadNumber;
             options.bus_khz = khz;
         } else if (std.mem.eql(u8, arg, "--dtb")) {
             i += 1;
@@ -314,6 +315,9 @@ fn run(init: std.process.Init, options: Options, out: *std.Io.Writer) !bool {
 
     const chain = pickChain(options.jtag_ir orelse board.jtag_ir, dt_chain);
     const bus_khz = options.bus_khz orelse board.bus_khz;
+    if (chain == .asic and bus_khz == null) {
+        std.log.warn("no bus clock, the TCK limit assumes a {d} kHz bus. Give --bus-khz for another clock", .{rcp_link.default_bus_khz});
+    }
     const tck_khz = pickTck(chain, options.tck_khz, bus_khz) catch |e| {
         std.log.err("TCK is above {d} kHz, 1/8 of the ASIC bus clock. Give --bus-khz or a slower --tck-khz", .{
             rcp_link.asicMaxTckKhz(bus_khz),
@@ -466,13 +470,23 @@ fn pickTck(chain: rcp_link.Chain, requested: ?u32, bus_khz: ?u32) error{TckTooFa
     }
 }
 
+/// The board to use. `serial` replaces the serial of `entry` and keeps its
+/// TAP fields. Null when neither gives a serial.
+fn mergeBoard(serial: ?[]const u8, entry: ?boards.Entry) ?boards.Entry {
+    var merged: boards.Entry = entry orelse .{ .serial = serial orelse return null };
+    if (serial) |value| merged.serial = value;
+    return merged;
+}
+
 /// The caller owns `serial`.
 fn pickBoard(init: std.process.Init, options: Options) !boards.Entry {
     const gpa = init.gpa;
-    if (options.serial) |serial| return .{ .serial = try gpa.dupe(u8, serial) };
     const name = options.board orelse {
-        std.log.err("give --serial or --board", .{});
-        return error.NoAdapter;
+        const entry = mergeBoard(options.serial, null) orelse {
+            std.log.err("give --serial or --board", .{});
+            return error.NoAdapter;
+        };
+        return .{ .serial = try gpa.dupe(u8, entry.serial) };
     };
 
     const env = init.environ_map;
@@ -483,18 +497,16 @@ fn pickBoard(init: std.process.Init, options: Options) !boards.Entry {
         return e;
     };
     defer gpa.free(text);
-    const entry = boards.lookup(text, name) catch |e| {
+    const found = boards.lookup(text, name) catch |e| {
         std.log.err("board {s} has a bad field in {s}", .{ name, path });
         return e;
     } orelse {
         std.log.err("board {s} has no serial in {s}", .{ name, path });
         return error.UnknownBoard;
     };
-    return .{
-        .serial = try gpa.dupe(u8, entry.serial),
-        .jtag_ir = entry.jtag_ir,
-        .bus_khz = entry.bus_khz,
-    };
+    var entry = mergeBoard(options.serial, found).?;
+    entry.serial = try gpa.dupe(u8, entry.serial);
+    return entry;
 }
 
 const testing = std.testing;
@@ -559,7 +571,7 @@ test "the ASIC TCK is capped at 1/8 of the bus clock" {
     try testing.expectEqual(@as(u32, 1500), try pickTck(asic, 1500, 12000));
     try testing.expectError(error.TckTooFast, pickTck(asic, 1501, 12000));
     try testing.expectEqual(@as(u32, 6000), try pickTck(asic, null, 48000));
-    try testing.expectEqual(@as(u32, 1), try pickTck(asic, null, boards.min_bus_khz));
+    try testing.expectEqual(@as(u32, 1), try pickTck(asic, null, rcp_link.min_bus_khz));
 }
 
 test "the ASIC TCK without the bus clock refuses a rate above 1.5 MHz" {
@@ -690,4 +702,20 @@ test "netUp writes IP, port and token in the text riverctl prints" {
         \\token 000102030405060708090a0b0c0d0e0f
         \\
     , out.written());
+}
+
+test "mergeBoard lets --serial replace only the serial of a board" {
+    const board: boards.Entry = .{ .serial = "TABLE", .jtag_ir = 0x18, .bus_khz = 12000 };
+    const merged = mergeBoard("CLI", board).?;
+    try testing.expectEqualStrings("CLI", merged.serial);
+    try testing.expectEqual(@as(?u5, 0x18), merged.jtag_ir);
+    try testing.expectEqual(@as(?u32, 12000), merged.bus_khz);
+    try testing.expectEqualStrings("TABLE", mergeBoard(null, board).?.serial);
+}
+
+test "mergeBoard takes --serial alone with no board table" {
+    const merged = mergeBoard("CLI", null).?;
+    try testing.expectEqualStrings("CLI", merged.serial);
+    try testing.expectEqual(@as(?u5, null), merged.jtag_ir);
+    try testing.expectEqual(@as(?boards.Entry, null), mergeBoard(null, null));
 }

@@ -6,9 +6,7 @@
 //! `bus-khz=N` gives the SoC bus clock that the TAP samples TCK on.
 
 const std = @import("std");
-
-/// A bus clock below this gives no TCK rate on the ASIC TAP.
-pub const min_bus_khz = 8;
+const rcp_link = @import("rcp_link");
 
 pub const Entry = struct {
     serial: []const u8,
@@ -33,7 +31,7 @@ pub fn lookup(text: []const u8, name: []const u8) error{BadEntry}!?Entry {
                 entry.jtag_ir = std.fmt.parseInt(u5, value, 0) catch return error.BadEntry;
             } else if (std.mem.eql(u8, key, "bus-khz")) {
                 const khz = std.fmt.parseInt(u32, value, 10) catch return error.BadEntry;
-                if (khz < min_bus_khz) return error.BadEntry;
+                if (khz < rcp_link.min_bus_khz) return error.BadEntry;
                 entry.bus_khz = khz;
             } else {
                 return error.BadEntry;
