@@ -75,7 +75,8 @@ class RiverCore extends BridgeModule {
     // below for the bit map.
     bool userProbe = false,
     // A `debug_reset` input that resets the core with `reset`, for the
-    // dmcontrol.ndmreset of the Debug Module. Needs [withDebug].
+    // dmcontrol.ndmreset of the Debug Module. The `debug_in_reset` output is
+    // high while the core is in that reset. Needs [withDebug].
     bool debugReset = false,
     // Test-only backdoor: when high, an architectural regWritePort write also
     // seeds the OoO physical regfile. Asserted only while frozen during seeding;
@@ -122,8 +123,8 @@ class RiverCore extends BridgeModule {
     if (debugReset && !withDebug) {
       throw ArgumentError('debugReset needs withDebug');
     }
-    // The debug reset starts only when the data bus is idle, so no slave
-    // gives an ACK to the core after the reset.
+    // The debug reset starts only when the data bus is idle. While
+    // debug_reset is high, a bus request that has not started waits.
     Logic? debugResetIdle;
     var reset = input('reset');
     if (debugReset) {
@@ -134,6 +135,7 @@ class RiverCore extends BridgeModule {
         held < input('debug_reset') & (held | debugResetIdle),
       ]);
       reset = (input('reset') | held).named('hart_reset');
+      addOutput('debug_in_reset') <= held;
     }
 
     // Each block gets a local flop copy of reset, one cycle late on both
@@ -994,6 +996,10 @@ class RiverCore extends BridgeModule {
     final Logic busDataIn;
     // High when no posted write waits for its response.
     Logic busDrained = Const(1);
+    // The MMU request as the bus sees it.
+    var busStb = mmu.wbStb;
+    Logic gateStb(Logic started) =>
+        (mmu.wbStb & (started | ~input('debug_reset'))).named('busStb');
     // The last exclusive access on the bus had EXOKAY.
     Logic busExOkay = Const(0);
     // The line of the last exclusive read had a snoop invalidate after it.
@@ -1009,7 +1015,12 @@ class RiverCore extends BridgeModule {
         reset: resetBranch(),
         useErr: wbConfig.useErr,
       );
-      port.stb <= mmu.wbStb;
+      if (debugReset) {
+        final started = Logic(name: 'busStarted');
+        busStb = gateStb(started);
+        Sequential(clk, reset: resetBranch(), [started < busStb & ~port.ack]);
+      }
+      port.stb <= busStb;
       port.we <= mmu.wbWe;
       port.addr <= busAddress;
       port.dataOut <= mmu.wbDatMosi;
@@ -1033,8 +1044,18 @@ class RiverCore extends BridgeModule {
         name: 'dataBus',
         role: PairRole.provider,
       ).internalInterface!;
-      wb.cyc <= mmu.wbStb;
-      wb.stb <= mmu.wbStb;
+      final wbError = wb.err ?? Const(0);
+      if (debugReset) {
+        // A burst has started until its last ACK or an ERR.
+        final started = Logic(name: 'busStarted');
+        busStb = gateStb(started);
+        final last = mmu.wbLen.eq(0) | mmu.wbLast;
+        Sequential(clk, reset: resetBranch(), [
+          started < busStb & ~((wb.ack & last) | wbError),
+        ]);
+      }
+      wb.cyc <= busStb;
+      wb.stb <= busStb;
       wb.we <= mmu.wbWe;
       wb.adr <= mmu.wbAdr;
       wb.datMosi <= mmu.wbDatMosi;
@@ -1046,9 +1067,8 @@ class RiverCore extends BridgeModule {
             mux(mmu.wbLast, Const(7, width: 3), Const(2, width: 3)),
           );
       wb.bte! <= Const(0, width: 2);
-      final wbError = wb.err ?? Const(0);
-      busAck = mmu.wbStb & (wb.ack | wbError);
-      busErr = mmu.wbStb & wbError;
+      busAck = busStb & (wb.ack | wbError);
+      busErr = busStb & wbError;
       busDataIn = wb.datMiso;
     } else {
       // A write to idempotent memory ends when the bus takes it, and up to
@@ -1077,7 +1097,9 @@ class RiverCore extends BridgeModule {
       // Read beats still to come. They also come after an error, when the
       // MMU side has ended the request, and the port then drops them.
       final reading = Logic(name: 'busReading');
-      final stb = mmu.wbStb;
+      // A request has started when its address or its data went out.
+      if (debugReset) busStb = gateStb(sent | dataSent);
+      final stb = busStb;
       final write = stb & mmu.wbWe;
       Logic inMemory = Const(0);
       for (final region in config.mmu.pma.regions) {
@@ -2661,7 +2683,7 @@ class RiverCore extends BridgeModule {
               ~debugStop;
     }
     mmuTlbFlush <= flushControl.translationFlush;
-    debugResetIdle?.gets(~mmu.wbStb & busDrained);
+    debugResetIdle?.gets(~busStb & busDrained);
     loadMisaligned <= pipeline.output('misalignedLoad');
     loadSize <= pipeline.output('loadSize');
     if (useDCache) dFlush <= flushControl.dataFlush;

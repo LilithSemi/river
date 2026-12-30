@@ -88,6 +88,7 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
     createPort('reg_rdata', PortDirection.input, width: xlen);
     createPort('reg_ready', PortDirection.input);
     if (regError) createPort('reg_error', PortDirection.input);
+    if (resetHaltReq) createPort('hart_in_reset', PortDirection.input);
     // Core-facing: to the core.
     createPort('halt_req', PortDirection.output);
     createPort('resume_req', PortDirection.output);
@@ -203,6 +204,7 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
       userIr: rcpChain ? rcpIr : null,
       userTdo: rcpChain ? input('rcp_tdo') : null,
       resetHaltReq: resetHaltReq,
+      hartInReset: resetHaltReq ? input('hart_in_reset') : null,
     );
     if (pinJtag) {
       output('jtag_tdo') <= dm.tdo;

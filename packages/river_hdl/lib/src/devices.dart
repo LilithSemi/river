@@ -61,7 +61,9 @@ class RiverDebugJtagDevice extends HarborDevice {
     ),
     HarborDeviceParam.flag(
       'resethalt',
-      doc: 'Adds resethaltreq. The ndmreset of the debug module resets hart 0.',
+      doc:
+          'Adds resethaltreq. The ndmreset of the debug module resets hart 0 '
+          'only. It does not reset the other harts or the platform.',
     ),
   ];
 

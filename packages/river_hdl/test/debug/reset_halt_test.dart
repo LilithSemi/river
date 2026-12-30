@@ -14,6 +14,7 @@ const _clrResetHalt = 1 << 2;
 const _setResetHalt = 1 << 3;
 const _ackHaveReset = 1 << 28;
 const _resumeReq = 1 << 30;
+const _haltReq = 1 << 31;
 const _dcsr = 0x7b0;
 const _dpc = 0x7b1;
 
@@ -27,12 +28,34 @@ const _loop = {
 // addi x5, x5, 1, then an ebreak.
 const _ebreak = {_resetVector: 0x00128293, _resetVector + 4: 0x00100073};
 
+// addi x5, x5, 1, sw x5, 0x200(x0), then a jump back to the reset vector.
+const _store = {
+  _resetVector: 0x00128293,
+  _resetVector + 4: 0x20502023,
+  _resetVector + 8: 0xff9ff06f,
+};
+
 /// An rc1-n core and the debug module on its direct DMI port.
 class _Rig {
   final Logic clk;
   final RiverCore core;
   final Logic request, write, address, data, ack, memoryData, response;
   final Map<int, int> program;
+
+  // Cycles from a request to its ACK, after the first.
+  final int latency;
+
+  // The slave keeps the request and does not ACK it.
+  bool stall = false;
+
+  // Requests that the core dropped before the ACK.
+  final drops = <int>[];
+
+  // Requests that started while debug_reset was high.
+  final lateStarts = <int>[];
+
+  int? _left;
+  int _addr = 0;
 
   _Rig._(
     this.clk,
@@ -45,11 +68,13 @@ class _Rig {
     this.memoryData,
     this.response,
     this.program,
+    this.latency,
   );
 
   static Future<_Rig> build({
     required bool resetHaltReq,
     Map<int, int> program = _loop,
+    int latency = 0,
   }) async {
     final clk = SimpleClockGenerator(10).clk;
     final reset = Logic(name: 'reset_tb')..inject(1);
@@ -95,6 +120,7 @@ class _Rig {
       regReady: core.output('debug_reg_ready'),
       regRdata: core.output('debug_reg_rdata'),
       resetHaltReq: resetHaltReq,
+      hartInReset: core.output('debug_in_reset'),
     );
     for (final e in <String, Logic>{
       'clk': clk,
@@ -128,6 +154,7 @@ class _Rig {
       memoryData,
       response,
       program,
+      latency,
     );
     Simulator.setMaxSimTime(4000000);
     unawaited(Simulator.run());
@@ -146,14 +173,27 @@ class _Rig {
     await clk.nextNegedge;
     if (ack.value.toBool()) {
       ack.inject(0);
+      _left = null;
       return;
     }
-    if (!core.output('dataBus_CYC').value.toBool() ||
-        !core.output('dataBus_STB').value.toBool()) {
+    final stb =
+        core.output('dataBus_CYC').value.toBool() &&
+        core.output('dataBus_STB').value.toBool();
+    if (_left == null) {
+      if (!stb) return;
+      _addr = core.output('dataBus_ADR').value.toInt() & ~3;
+      if (core.input('debug_reset').value.toBool()) lateStarts.add(_addr);
+      _left = latency;
+    } else if (!stb) {
+      // The slave has the request and gives its ACK all the same.
+      drops.add(_addr);
+    }
+    if (stall) return;
+    if (_left! > 0) {
+      _left = _left! - 1;
       return;
     }
-    final addr = core.output('dataBus_ADR').value.toInt() & ~3;
-    memoryData.inject(program[addr] ?? 0x13);
+    memoryData.inject(program[_addr] ?? 0x13);
     ack.inject(1);
   }
 
@@ -209,6 +249,8 @@ class _Rig {
 
   Future<int> haveReset() async => ((await access(_dmstatus)) >> 18) & 3;
 
+  bool get waiting => _left != null;
+
   bool get halted => core.output('debug_halted').value.toBool();
 }
 
@@ -238,6 +280,7 @@ void main() {
     await rig.waitHalted();
     expect(await rig.reg(_dpc), _resetVector, reason: 'dpc');
     expect(await rig.reg(0x1005), 0, reason: 'x5 shows no instruction ran');
+    expect((await rig.reg(_dcsr) >> 6) & 7, 3, reason: 'dcsr.cause haltreq');
     expect(await rig.haveReset(), 3);
   });
 
@@ -288,5 +331,68 @@ void main() {
     await rig.pulseNdmreset();
     await rig.ticks(300);
     expect(rig.halted, isFalse);
+  });
+
+  test('ndmreset during a late bus access drops no request and starts '
+      'none', () async {
+    final rig = await _Rig.build(
+      resetHaltReq: true,
+      program: _store,
+      latency: 3,
+    );
+    await rig.access(_dmcontrol, _setResetHalt | _active);
+    for (var offset = 0; offset < 60; offset++) {
+      await rig.ticks(40 + offset);
+      await rig.pulseNdmreset();
+      await rig.waitHalted();
+      expect(await rig.reg(_dpc), _resetVector, reason: 'dpc at $offset');
+      expect(await rig.reg(0x1005), 0, reason: 'x5 at $offset');
+      await rig.access(_dmcontrol, _ackHaveReset | _active);
+      await rig.access(_dmcontrol, _resumeReq | _active);
+      var resumed = false;
+      for (var i = 0; i < 400 && !resumed; i++) {
+        resumed = ((await rig.access(_dmstatus)) & (1 << 17)) != 0;
+      }
+      expect(resumed, isTrue, reason: 'allresumeack at $offset');
+    }
+    expect(rig.drops, isEmpty, reason: 'requests dropped before the ACK');
+    expect(rig.lateStarts, isEmpty, reason: 'requests during debug_reset');
+  });
+
+  test('ndmreset on a bus that does not answer resets nothing and does not '
+      'halt the hart', () async {
+    final rig = await _Rig.build(resetHaltReq: true);
+    await rig.ticks(50);
+    await rig.access(_dmcontrol, _ackHaveReset | _active);
+    await rig.access(_dmcontrol, _setResetHalt | _active);
+    rig.stall = true;
+    for (var i = 0; i < 100 && !rig.waiting; i++) {
+      await rig.tick();
+    }
+    expect(rig.waiting, isTrue, reason: 'a request waits for its ACK');
+    await rig.access(_dmcontrol, _ndmreset | _active);
+    await rig.ticks(20);
+    final status = await rig.access(_dmstatus);
+    expect((status >> 18) & 3, 0, reason: 'havereset');
+    expect((status >> 12) & 3, 3, reason: 'allunavail and anyunavail');
+    await rig.access(_dmcontrol, _active);
+    expect(await rig.haveReset(), 0);
+    rig.stall = false;
+    await rig.ticks(300);
+    expect(rig.halted, isFalse);
+    expect(await rig.haveReset(), 0);
+  });
+
+  test('a haltreq held across ndmreset halts the hart at the reset '
+      'vector', () async {
+    final rig = await _Rig.build(resetHaltReq: true);
+    await rig.ticks(200);
+    await rig.access(_dmcontrol, _haltReq | _ndmreset | _active);
+    await rig.ticks(8);
+    await rig.access(_dmcontrol, _haltReq | _active);
+    await rig.waitHalted();
+    expect(await rig.reg(_dpc), _resetVector, reason: 'dpc');
+    expect(await rig.reg(0x1005), 0, reason: 'x5 shows no instruction ran');
+    expect((await rig.reg(_dcsr) >> 6) & 7, 3, reason: 'dcsr.cause haltreq');
   });
 }

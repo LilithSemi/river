@@ -54,6 +54,7 @@ class RiverDebugModule extends Module {
   /// Adds dmcontrol setresethaltreq and clrresethaltreq, and dmstatus
   /// hasresethaltreq, allhavereset and anyhavereset. A hart that leaves
   /// ndmreset with the request set halts before its first instruction.
+  /// Needs the hartInReset input, high while the hart is in that reset.
   final bool resetHaltReq;
 
   static const int _abits = 7;
@@ -125,6 +126,7 @@ class RiverDebugModule extends Module {
     this.userIr,
     Logic? userTdo,
     this.resetHaltReq = false,
+    Logic? hartInReset,
     super.name = 'river_debug',
   }) : super(definitionName: 'RiverDebugModule') {
     if (userIr != null && (directDmi || userTdo == null)) {
@@ -169,6 +171,12 @@ class RiverDebugModule extends Module {
         ? Const(0, width: xlen)
         : addInput('sba_rdata', sbaRdata, width: xlen);
     final sbaAckIn = sbaAck == null ? Const(0) : addInput('sba_ack', sbaAck);
+    if (resetHaltReq && hartInReset == null) {
+      throw ArgumentError('resetHaltReq needs hartInReset');
+    }
+    final hartInResetIn = resetHaltReq
+        ? addInput('hart_in_reset', hartInReset!)
+        : null;
 
     if (!directDmi) addOutput('tdo');
     addOutput('halt_req');
@@ -330,6 +338,11 @@ class RiverDebugModule extends Module {
 
     // dmstatus: version=2 (0.13.2), authenticated, all/anyhalted or
     // all/anyrunning, all/anyresumeack.
+    final hartState = mux<Logic>(
+      hartHaltedIn,
+      Const((1 << 9) | (1 << 8), width: 32),
+      Const((1 << 11) | (1 << 10), width: 32),
+    );
     final dmstatusBase =
         Const(2, width: 32) |
         Const(1 << 7, width: 32) |
@@ -338,11 +351,14 @@ class RiverDebugModule extends Module {
           Const((1 << 17) | (1 << 16), width: 32),
           Const(0, width: 32),
         ) |
-        mux(
-          hartHaltedIn,
-          Const((1 << 9) | (1 << 8), width: 32),
-          Const((1 << 11) | (1 << 10), width: 32),
-        );
+        (hartInResetIn == null
+            ? hartState
+            // allunavail and anyunavail (13 and 12) while ndmreset is set.
+            : mux<Logic>(
+                ndmresetReg | hartInResetIn,
+                Const((1 << 13) | (1 << 12), width: 32),
+                hartState,
+              ));
 
     // hasresethaltreq is bit 5, allhavereset and anyhavereset are 19 and 18.
     final dmstatusVal = !resetHaltReq
@@ -520,11 +536,12 @@ class RiverDebugModule extends Module {
         ],
         orElse: [
           if (!directDmi) tckPrev < tck,
-          // The hart is in reset while ndmreset is set.
+          // The hart reset starts when the bus of the hart is idle. Only a
+          // reset that started sets havereset and the reset halt.
           if (resetHaltReq) ...[
             If(hartHaltedIn, then: [resetHaltPending < 0]),
             If(
-              ndmresetReg,
+              hartInResetIn!,
               then: [
                 haveReset < 1,
                 If(resetHaltReqReg, then: [resetHaltPending < 1]),

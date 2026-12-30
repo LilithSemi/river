@@ -2326,6 +2326,8 @@ class RiverGenIpConfig {
     }
     if (enableResetHalt) {
       core.input('debug_reset').srcConnection! <= dbg.output('ndmreset');
+      dbg.input('hart_in_reset').srcConnection! <=
+          core.output('debug_in_reset');
     }
 
     // No top-level JTAG pads: the TAP comes off the FPGA config JTAG (ECP5
