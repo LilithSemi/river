@@ -392,6 +392,7 @@
                       inherit ip;
                       inherit (cfg) topCell pdk clockPeriodNs;
                     }
+                    // lib.optionalAttrs (cfg ? clockPort) { inherit (cfg) clockPort; }
                     // lib.optionalAttrs (cfg ? fab) { inherit (cfg) fab fabSlot; }
                   );
                 };

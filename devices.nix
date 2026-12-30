@@ -464,7 +464,9 @@ in
         fabSlot = "1x1";
       }
     );
-    topCell = stream-v1-base.socName;
+    # A pad ring makes chip_top the flow top. Harbor names the SDC after the SoC.
+    topCell = "chip_top";
+    clockPort = "clk_PAD";
     clockPeriodNs = 1.0e9 / stream-v1-base.clockFreq;
     pdk = gf180mcu-pdk;
     fab = asix.fabs.wafer-space.gf180mcuD;
