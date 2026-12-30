@@ -1,3 +1,6 @@
+@Timeout(Duration(minutes: 10))
+library;
+
 import 'dart:async';
 
 import 'package:river/river.dart';
@@ -18,8 +21,25 @@ final _bus = WishboneConfig(addressWidth: 32, dataWidth: 32, selWidth: 4);
 class _PinHost {
   static const _hold = 4;
   final Logic clk, tck, tms, tdi, tdo;
+  final bool offEdge;
 
-  _PinHost(this.clk, this.tck, this.tms, this.tdi, this.tdo);
+  _PinHost(
+    this.clk,
+    this.tck,
+    this.tms,
+    this.tdi,
+    this.tdo, {
+    this.offEdge = false,
+  });
+
+  // A TCK phase of 33 time units is 3 clk cycles and a little more, so the
+  // pin edges move across the clk edges.
+  Future<void> _phase() async {
+    if (!offEdge) return _cycles(_hold);
+    final done = Completer<void>();
+    Simulator.registerAction(Simulator.time + 33, done.complete);
+    await done.future;
+  }
 
   Future<void> _cycles(int n) async {
     for (var i = 0; i < n; i++) {
@@ -32,10 +52,10 @@ class _PinHost {
     tck.inject(0);
     tms.inject(tmsv);
     tdi.inject(tdiv);
-    await _cycles(_hold);
+    await _phase();
     final out = tdo.value.toInt();
     tck.inject(1);
-    await _cycles(_hold);
+    await _phase();
     return out;
   }
 
@@ -60,6 +80,16 @@ class _PinHost {
     await _clk(1);
     await _clk(0);
     return captured;
+  }
+
+  Future<void> shiftAndAbort() async {
+    await _clk(1);
+    await _clk(0);
+    await _clk(0);
+    for (var i = 0; i < 3; i++) {
+      await _clk(0, 1);
+    }
+    await resetTap();
   }
 
   Future<int> scanIr(int value) async {
@@ -100,7 +130,7 @@ void main() {
     await Simulator.reset();
   });
 
-  Future<_PinHost> start() async {
+  Future<_PinHost> start({bool offEdge = false}) async {
     final clk = SimpleClockGenerator(10).clk;
     final reset = Logic(name: 'reset_tb')..inject(1);
     final tck = Logic(name: 'tck_tb')..inject(0);
@@ -157,7 +187,14 @@ void main() {
     for (var i = 0; i < 8; i++) {
       await clk.nextPosedge;
     }
-    final host = _PinHost(clk, tck, tms, tdi, dbg.output('jtag_tdo'));
+    final host = _PinHost(
+      clk,
+      tck,
+      tms,
+      tdi,
+      dbg.output('jtag_tdo'),
+      offEdge: offEdge,
+    );
     await host.resetTap();
     return host;
   }
@@ -233,5 +270,101 @@ void main() {
     final word = await host.scanDr(32, 0);
     expect(word & 1, 1);
     expect((word >> 1) & 0xFF, 0xA5);
+  });
+
+  RiverCtrlProto rcpFor({int? depth, int? ir, HarborDeviceTarget? target}) =>
+      RiverCtrlProto(
+        baseAddress: _rcpBase,
+        socName: 'stream-v1',
+        coreType: 0,
+        hartCount: 1,
+        fabricKind: HarborFabricKind.wishbone,
+        busAddressWidth: 32,
+        busDataWidth: 32,
+        fifoDepth: depth,
+        jtagIr: ir,
+        target: target,
+      );
+
+  test('the RCP FIFO defaults to 32 entries on an ASIC', () {
+    expect(rcpFor(target: _asic).fifoDepth, 32);
+    expect(rcpFor().fifoDepth, 512);
+    expect(rcpFor(depth: 64, target: _asic).fifoDepth, 64);
+    expect(() => rcpFor(depth: 128, target: _asic), throwsArgumentError);
+    unawaited(Simulator.run());
+  });
+
+  test('addRiverCtrlProto checks the TAP chain and the IR', () {
+    final soc = HarborSoC(
+      name: 'chk',
+      compatible: 'test,chk',
+      target: const HarborSimTarget(frequency: 12000000),
+    );
+    final plain = RiverDebugSubsystem(_bus, xlen: 32, target: _asic);
+    expect(
+      () => addRiverCtrlProto(
+        soc,
+        rcpFor(ir: RiverDebugSubsystem.rcpIr, target: _asic),
+        Logic(),
+        jtag: plain,
+      ),
+      throwsArgumentError,
+    );
+    final chain = RiverDebugSubsystem(
+      _bus,
+      xlen: 32,
+      target: _asic,
+      rcpChain: true,
+    );
+    expect(
+      () => addRiverCtrlProto(
+        soc,
+        rcpFor(ir: 0x23, target: _asic),
+        Logic(),
+        jtag: chain,
+      ),
+      throwsArgumentError,
+    );
+    unawaited(Simulator.run());
+  });
+
+  test('the captured IR is 00001', () async {
+    final host = await start();
+    expect(await host.scanIr(0x01), 1);
+  });
+
+  test('BYPASS captures 0 and delays TDI by one bit', () async {
+    final host = await start();
+    await host.scanIr(0x1F);
+    expect(await host.scanDr(8, 0xA5), 0x4A);
+    expect(await host.scanDr(9, 0x1A5), 0x14A);
+  });
+
+  test('five TMS high resets the TAP from Shift-DR', () async {
+    final host = await start();
+    await host.scanIr(RiverDebugSubsystem.rcpIr);
+    await host.shiftAndAbort();
+    expect(await host.scanDr(32, 0), 0x10000001);
+  });
+
+  test('two RCP scans run back to back', () async {
+    final host = await start();
+    await host.scanIr(RiverDebugSubsystem.rcpIr);
+    final a = await host.scanDr(32, 0);
+    final b = await host.scanDr(32, 0);
+    expect(a >> 20, RiverCtrlProto.captureMagic);
+    expect(b >> 20, RiverCtrlProto.captureMagic);
+  });
+
+  test('TCK edges between clk edges with 3 clk phases', () async {
+    final host = await start(offEdge: true);
+    expect(await host.scanDr(32, 0), 0x10000001);
+    await host.scanIr(RiverDebugSubsystem.rcpIr);
+    final first = await host.scanDr(32, 0);
+    expect(first >> 20, RiverCtrlProto.captureMagic);
+    await host.scanDr(32, 1 | 0x5A << 1);
+    await host.idle(8);
+    final next = await host.scanDr(32, 0);
+    expect(next >> 20, RiverCtrlProto.captureMagic);
   });
 }

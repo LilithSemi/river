@@ -23,7 +23,8 @@ import 'sba_waist.dart';
 ///
 /// On an ASIC target the TAP has four pins, `jtag_tck`, `jtag_tms`,
 /// `jtag_tdi` and `jtag_tdo`, and no TRST. Two flops on `clk` sample the
-/// inputs, so TCK must be slower than a quarter of `clk`.
+/// inputs. Run TCK at `clk`/8 or slower, with each TCK phase at least 3 `clk`
+/// cycles (1.5 MHz at a 12 MHz `clk`).
 class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
   /// The instruction of the RCP chain on the ASIC TAP.
   static const rcpIr = 0x18;
@@ -122,7 +123,7 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
       final sync = HarborCdcSync(width: 3, name: 'jtag_sync');
       addSubModule(sync);
       sync.input('async_in').srcConnection! <=
-          [input('jtag_tdi'), input('jtag_tms'), input('jtag_tck')].swizzle();
+          [input('jtag_tdi'), input('jtag_tms'), input('jtag_tck')].concat();
       sync.input('dst_clk').srcConnection! <= input('clk');
       sync.input('dst_reset').srcConnection! <= input('reset');
       pins = sync.syncOut;

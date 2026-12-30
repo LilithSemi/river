@@ -85,15 +85,25 @@ class RiverCtrlProto extends BridgeModule
     required int busAddressWidth,
     required int busDataWidth,
     this.jtagChain = 3,
-    this.fifoDepth = 512,
+    int? fifoDepth,
     this.chipId,
     this.jtagIr,
     HarborDeviceTarget? target,
     String name = 'rcp',
-  }) : super('RiverCtrlProto', name: name) {
-    if (fifoDepth < 2 || fifoDepth > 512 || fifoDepth & (fifoDepth - 1) != 0) {
+  }) : fifoDepth = fifoDepth ?? (target is HarborAsicTarget ? 32 : 512),
+       super('RiverCtrlProto', name: name) {
+    if (target is HarborAsicTarget && this.fifoDepth > 64) {
       throw ArgumentError.value(
-        fifoDepth,
+        this.fifoDepth,
+        'fifoDepth',
+        'must be 64 or less on an ASIC because the FIFOs are flops',
+      );
+    }
+    if (this.fifoDepth < 2 ||
+        this.fifoDepth > 512 ||
+        this.fifoDepth & (this.fifoDepth - 1) != 0) {
+      throw ArgumentError.value(
+        this.fifoDepth,
         'fifoDepth',
         'must be a power of two in 2..512',
       );
@@ -197,13 +207,13 @@ class RiverCtrlProto extends BridgeModule
       name: 'clk_reset',
     );
 
-    final ptrWidth = fifoDepth.bitLength;
+    final ptrWidth = this.fifoDepth.bitLength;
     const countWidth = 10;
 
     HarborCdcFifo makeFifo(String fifoName) {
       final f = HarborCdcFifo(
         dataWidth: 8,
-        depth: fifoDepth,
+        depth: this.fifoDepth,
         target: target,
         // An ASIC FIFO is flops. Its SRAM macros need a clock of their own.
         blockRam: target is! HarborAsicTarget,
@@ -259,7 +269,7 @@ class RiverCtrlProto extends BridgeModule
     Logic freeOf(Logic pushed, Logic popped, Logic inReset) => mux(
       inReset,
       Const(0, width: countWidth),
-      (Const(fifoDepth, width: ptrWidth) - (pushed - popped)).zeroExtend(
+      (Const(this.fifoDepth, width: ptrWidth) - (pushed - popped)).zeroExtend(
         countWidth,
       ),
     );
@@ -398,7 +408,9 @@ class RiverCtrlProto extends BridgeModule
     final rxNotEmpty = (~rx.output('rd_empty') & ~clkReset).named(
       'rx_not_empty',
     );
-    final txHalfEmpty = (txFree.gte(fifoDepth ~/ 2)).named('tx_half_empty');
+    final txHalfEmpty = (txFree.gte(
+      this.fifoDepth ~/ 2,
+    )).named('tx_half_empty');
     final irqSt = [txHalfEmpty, rxNotEmpty].concat().named('irq_st');
 
     final irqEn = Logic(name: 'irq_en', width: 2);
@@ -602,6 +614,18 @@ RiverCtrlProtoReset addRiverCtrlProto(
   Logic resetRequest, {
   RiverDebugSubsystem? jtag,
 }) {
+  if (jtag != null) {
+    if (!jtag.rcpChain) {
+      throw ArgumentError.value(jtag, 'jtag', 'has no RCP chain');
+    }
+    if (rcp.jtagIr != RiverDebugSubsystem.rcpIr) {
+      throw ArgumentError.value(
+        rcp.jtagIr,
+        'jtagIr',
+        'must be ${RiverDebugSubsystem.rcpIr} to match the TAP',
+      );
+    }
+  }
   soc.addPeripheral(rcp);
 
   final (clk, reset) = soc.defaultClock;
