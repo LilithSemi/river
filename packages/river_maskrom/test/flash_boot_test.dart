@@ -24,6 +24,15 @@ RiverCoreConfig _nano() => RiverCoreConfigV1.nano(
   resetVector: _romBase,
 );
 
+// Stores a0, a1 and the entry address in the RAM, then spins.
+const _regImage = <int>[
+  0x80000337, // lui  x6, 0x80000
+  0x00a32223, // sw   x10, 4(x6)
+  0x00b32423, // sw   x11, 8(x6)
+  0x00532623, // sw   x5, 12(x6)
+  0x0000006f, // jal  x0, 0
+];
+
 // Stores the sentinel at the start of the RAM, then spins.
 const _image = <int>[
   0x80000337, // lui  x6, 0x80000
@@ -53,6 +62,17 @@ int _word(List<int> data, int offset) =>
     data[offset + 1] << 8 |
     data[offset + 2] << 16 |
     data[offset + 3] << 24;
+
+/// The address of the park label in the ROM.
+Future<int> _parkPc() async {
+  final rom = RiverFlashBoot(
+    isa: _nano().isa,
+    flashBase: _flashBase,
+    flashSize: _flashSize,
+  );
+  await rom.build();
+  return _romBase + rom.emitToSection().symbols[RiverFlashBoot.parkLabel]!;
+}
 
 /// Runs the ROM until the PC stays the same. Gives that PC and the RAM.
 Future<(int, Sram)> _boot(void Function(List<int> flash) fill) async {
@@ -87,10 +107,10 @@ void _header(List<int> flash, int magic, int length) {
   _putWord(flash, 4, length);
 }
 
-void _validImage(List<int> flash) {
-  _header(flash, RiverFlashBoot.magic, _image.length * 4);
-  for (var i = 0; i < _image.length; i++) {
-    _putWord(flash, RiverFlashBoot.headerBytes + 4 * i, _image[i]);
+void _validImage(List<int> flash, [List<int> image = _image]) {
+  _header(flash, RiverFlashBoot.magic, image.length * 4);
+  for (var i = 0; i < image.length; i++) {
+    _putWord(flash, RiverFlashBoot.headerBytes + 4 * i, image[i]);
   }
 }
 
@@ -113,7 +133,7 @@ void main() {
 
   test('a blank flash parks in the ROM', () async {
     final (pc, ram) = await _boot((f) => f.fillRange(0, f.length, 0xff));
-    expect(pc, inInclusiveRange(_romBase, _romBase + 0x3ff));
+    expect(pc, await _parkPc());
     expect(_word(ram.data, 0), 0);
   });
 
@@ -122,7 +142,7 @@ void main() {
       _validImage(f);
       _putWord(f, 0, RiverFlashBoot.magic ^ 1);
     });
-    expect(pc, inInclusiveRange(_romBase, _romBase + 0x3ff));
+    expect(pc, await _parkPc());
   });
 
   test('a zero length parks in the ROM', () async {
@@ -130,7 +150,7 @@ void main() {
       _validImage(f);
       _putWord(f, 4, 0);
     });
-    expect(pc, inInclusiveRange(_romBase, _romBase + 0x3ff));
+    expect(pc, await _parkPc());
   });
 
   test('a length past the flash parks in the ROM', () async {
@@ -138,7 +158,7 @@ void main() {
       _validImage(f);
       _putWord(f, 4, _flashSize - RiverFlashBoot.headerBytes + 1);
     });
-    expect(pc, inInclusiveRange(_romBase, _romBase + 0x3ff));
+    expect(pc, await _parkPc());
   });
 
   test('a length that fills the flash runs the image', () async {
@@ -147,6 +167,22 @@ void main() {
       _putWord(f, 4, _flashSize - RiverFlashBoot.headerBytes);
     });
     expect(pc, _flashBase + RiverFlashBoot.headerBytes + 16);
+  });
+
+  test('a0 and a1 are 0 at the image entry', () async {
+    final (pc, ram) = await _boot((f) => _validImage(f, _regImage));
+    expect(pc, _flashBase + RiverFlashBoot.headerBytes + 16);
+    expect(_word(ram.data, 4), 0);
+    expect(_word(ram.data, 8), 0);
+    expect(_word(ram.data, 12), _flashBase + RiverFlashBoot.headerBytes);
+  });
+
+  test('a length near 2^32 parks in the ROM', () async {
+    final (pc, _) = await _boot((f) {
+      _validImage(f);
+      _putWord(f, 4, 0xfffffff8);
+    });
+    expect(pc, await _parkPc());
   });
 
   test('a flash no larger than the header is an error', () {

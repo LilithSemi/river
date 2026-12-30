@@ -9,6 +9,9 @@ import 'package:river_adl/river_adl.dart';
 /// blank header it stays in a loop at [parkLabel], where a debugger can halt
 /// the hart.
 ///
+/// At the jump a0 and a1 are 0. Every other register, sp included, is
+/// undefined, so the startup code of the image must set sp.
+///
 /// The flash controller needs no setup for XIP. It holds the first read
 /// until its startup sequence ends.
 class RiverFlashBoot extends Module {
