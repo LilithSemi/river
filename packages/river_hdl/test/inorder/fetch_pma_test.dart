@@ -1,4 +1,5 @@
 import 'package:river/river.dart';
+import 'package:river_hdl/river_hdl.dart';
 import 'package:rohd/rohd.dart';
 import 'package:test/test.dart';
 
@@ -42,8 +43,9 @@ void main() {
       l.value.isValid && l.value.toInt() >> 12 == page >> 12;
 
   // Runs [p] to [end]. Gives the cycles with a bus access to the device
-  // page, and the cycles with a fetch request to [vaPage].
-  Future<(FiveRun, List<int>, List<int>)> run(
+  // page, the cycles with a fetch request to [vaPage], and the cycles where
+  // a page walk starts.
+  Future<(FiveRun, List<int>, List<int>, List<int>)> run(
     FiveProg p,
     int end,
     Map<Register, int> init, {
@@ -51,12 +53,23 @@ void main() {
   }) async {
     final hits = <int>[];
     final asks = <int>[];
+    final walks = <int>[];
+    Logic? walking;
+    var walked = false;
     final r = await runFive(
       p,
       end,
       config: fiveConfig(mmu: _mmu()),
       init: init,
       onCycle: (core, cycle) {
+        walking ??= core.subModules
+            .whereType<RiverMmu>()
+            .first
+            .internalSignals
+            .firstWhere((s) => s.name == 'walking');
+        final now = high(walking!);
+        if (now && !walked) walks.add(cycle);
+        walked = now;
         if (high(core.output('dataBus_CYC')) &&
             inPage(core.output('dataBus_ADR'), _device)) {
           hits.add(cycle);
@@ -67,14 +80,14 @@ void main() {
         }
       },
     );
-    return (r, hits, asks);
+    return (r, hits, asks, walks);
   }
 
   test('a jump to a device region traps with an access fault', () async {
     final p = FiveProg();
     p.emit(csr(_mtvec, 22, 1, 0)); // csrw mtvec, x22
     p.emit(lui(_device >> 12, 7)); // lui x7, device
-    p.emit(iimm(0x10, 7, 0, 7)); // addi x7, x7, 0x10
+    p.emit(iimm(0x12, 7, 0, 7)); // addi x7, x7, 0x12
     p.emit(jalr(0, 7, 0)); // jalr x0, 0(x7)
     p.emit(iimm(1, 0, 0, 29)); // addi x29, x0, 1, must not run
     p.at = _handler;
@@ -82,11 +95,11 @@ void main() {
     p.emit(csr(_mepc, 0, 2, 27));
     p.emit(csr(_mtval, 0, 2, 28));
     final end = p.emit(nop);
-    final (r, hits, _) = await run(p, end + 4, {Register.x22: _handler});
+    final (r, hits, _, _) = await run(p, end + 4, {Register.x22: _handler});
     expect(hits, isEmpty, reason: 'the fetch must not go to the bus');
     expect(regOf(r.core, 26), 1, reason: 'mcause');
-    expect(regOf(r.core, 27), _device + 0x10, reason: 'mepc');
-    expect(regOf(r.core, 28), _device + 0x10, reason: 'mtval');
+    expect(regOf(r.core, 27), _device + 0x12, reason: 'mepc');
+    expect(regOf(r.core, 28), _device + 0x12, reason: 'mtval');
     expect(regOf(r.core, 29), 0);
   }, timeout: slow);
 
@@ -119,7 +132,7 @@ void main() {
       p.emit(iimm(0x180, 0, 0, 7)); // addi x7, x0, 0x180
       p.emit(csr(_mepc, 25, 1, 0)); // csrw mepc, x25
       p.emit(_mret);
-      final (r, hits, asks) = await run(p, end + 4, {
+      final (r, hits, asks, walks) = await run(p, end + 4, {
         Register.x20: (1 << 63) | 0x8,
         Register.x22: _handler,
         Register.x23: 0x100,
@@ -139,7 +152,39 @@ void main() {
       );
       expect(hits, isEmpty, reason: 'the first fetch must not go to the bus');
       expect(regOf(r.core, 26), 1, reason: 'mcause of the first jump');
+      expect(
+        r.retired[_handler + 4]!.length,
+        1,
+        reason: 'the predicted fetch must not trap',
+      );
+      expect(
+        walks.where((c) => c > again),
+        isEmpty,
+        reason: 'a blocked fetch must keep the TLBs',
+      );
     },
     timeout: slow,
   );
+
+  test('a reset vector in no executable region throws', () {
+    final config = RiverCoreConfigV1.fullPipelined(
+      interrupts: [],
+      mmu: _mmu(),
+      clock: fiveClock,
+      resetVector: _device,
+    );
+    expect(
+      () => RiverCore(
+        config,
+        busConfig: WishboneConfig(addressWidth: 64, dataWidth: 64, selWidth: 8),
+      ),
+      throwsA(
+        isA<ArgumentError>().having(
+          (e) => e.message,
+          'message',
+          contains('reset vector 0x10000000'),
+        ),
+      ),
+    );
+  });
 }

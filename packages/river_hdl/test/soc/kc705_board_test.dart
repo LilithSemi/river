@@ -232,4 +232,53 @@ void main() {
     final page = pma.lookup(0x80000000 + size - 4096)!;
     expect(page.memoryType, HarborPmaMemoryType.io);
   });
+
+  // The argv of the KC705 preset with the five stage core.
+  test('the five stage preset boots from an executable boot rom', () {
+    final clocks = RiverClockPlan([RiverClockSpec(name: 'bus', freq: 75000000)])
+        .lower(
+          coreClock: 'bus',
+          devices: parseRiverDevices([
+            'flash_0=flash:0x20000000:16M:ctrl=0x10009000',
+            'sram_1=sram:0x08000000:64K',
+            'dram_2=dram:0x80000000:1G:train=hw',
+            'clint=clint:0x02000000',
+            'plic=plic:0x04000000',
+            'uart=uart:0x10000000',
+            'reset=reset:0x10003000',
+            'watchdog=watchdog:0x10004000',
+            'sdio=sdio:0x10001000:dma=true,samplefall=false',
+            'debug-jtag:triggers=4,rcp=true',
+            'eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx,ref-clock=eth_ref',
+            'display=display:0x10006000:out=adv7511',
+          ], board: 'kc705'),
+        );
+    final cfg = RiverGenIpConfig(
+      name: 'estuary_v1',
+      cores: const ['rc1-f'],
+      interconnect: 'axi',
+      clockFrequency: clocks.coreHz,
+      clocks: clocks.clocks,
+      gatedClocks: clocks.gated,
+      oscFrequencyOverride: 200000000,
+      devices: clocks.devices,
+      target: Target.parse('spartan7:xc7k325t:ffg900:speed=2'),
+      boardName: 'kc705',
+      bootProgram: 'xipboot',
+    );
+    final core = cfg.buildCoreConfig(
+      HarborClockConfig(
+        name: 'sysclk',
+        rate: HarborFixedClockRate(cfg.clockFrequency),
+      ),
+      'rc1-f',
+    );
+    expect(core.branchTargetBuffer, isTrue);
+    expect(core.resetVector, 0x10000);
+    final rom = core.mmu.pma.lookup(0x10000);
+    expect(rom, isNotNull, reason: 'the boot rom needs a pma region');
+    expect(rom!.executable, isTrue);
+    expect(rom.writable, isFalse);
+    expect(rom.memoryType, HarborPmaMemoryType.io);
+  });
 }

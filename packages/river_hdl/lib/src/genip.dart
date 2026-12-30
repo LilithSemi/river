@@ -629,6 +629,9 @@ class RiverGenIpConfig {
   /// Address of the on-chip boot ROM (maskrom / boot demo).
   static const int bootRomBase = 0x00010000;
 
+  /// Bytes of the boot ROM address window.
+  static const int bootRomSize = 0x10000;
+
   /// Diagnostic: the baked `ddrtest` writes/reads ONLY the first DRAM word
   /// (isolates a broken read path from BL8-line DM-mask clobber).
   final bool ddrSingleWord;
@@ -985,8 +988,18 @@ class RiverGenIpConfig {
   /// cacheable, so each access is one beat at the flash controller.
   /// Pseudo-devices are deliberately absent: `flash-firmware` names an offset
   /// INSIDE a flash region, so emitting a window for it would overlap.
-  HarborPmaConfig buildPmaConfig() {
+  ///
+  /// [bootRomRegion] adds the boot ROM window. The ROM gives one beat for
+  /// each request, so its region is io, and it is executable.
+  HarborPmaConfig buildPmaConfig({bool bootRomRegion = false}) {
     final regions = <HarborPmaRegion>[
+      if (bootRomRegion)
+        const HarborPmaRegion(
+          start: bootRomBase,
+          size: bootRomSize,
+          memoryType: HarborPmaMemoryType.io,
+          writable: false,
+        ),
       for (final m in memories)
         if (m.type == 'flash')
           // The flash controller has a register port, which takes one beat
@@ -1045,6 +1058,16 @@ class RiverGenIpConfig {
     return pma;
   }
 
+  /// True when genip attaches a boot ROM at [bootRomBase] and the core
+  /// resets into it.
+  bool get hasBootRom =>
+      maskromPath != null ||
+      bootProgram != null ||
+      bootImage != null ||
+      usbDfu ||
+      flashFirmware != null ||
+      flashFirmwarePath != null;
+
   RiverCoreConfig buildCoreConfig(
     HarborClockConfig clock,
     String coreModel, {
@@ -1055,14 +1078,14 @@ class RiverGenIpConfig {
     // Sv39 page-table-walk datapath + satp/SUM/MXR hookups, leaving only the
     // bare bus arbiter. Used for machine-mode bring-up bitstreams.
     final pagingOn = enableMmu && mxlen == RiscVMxlen.rv64;
-    final mmu = HarborMmuConfig(
+    HarborMmuConfig mmuWith(HarborPmaConfig pma) => HarborMmuConfig(
       mxlen: mxlen,
       pagingModes: pagingOn
           ? const [RiscVPagingMode.bare, RiscVPagingMode.sv39]
           : const [RiscVPagingMode.bare],
       tlbLevels: const [],
       pmp: HarborPmpConfig.none,
-      pma: buildPmaConfig(),
+      pma: pma,
       hasSupervisorUserMemory: pagingOn,
       hasMakeExecutableReadable: pagingOn,
     );
@@ -1072,58 +1095,60 @@ class RiverGenIpConfig {
       throw UnsupportedError('Unknown core model: $coreModel');
     }
 
-    final resetVector =
-        (maskromPath != null ||
-            bootProgram != null ||
-            bootImage != null ||
-            usbDfu ||
-            flashFirmware != null ||
-            flashFirmwarePath != null)
+    final resetVector = hasBootRom
         ? bootRomBase
         : (memories.isNotEmpty ? memories.first.address! : 0);
     if (revision != null && coreModel != 'rc1-n') {
       throw ArgumentError('--revision needs an rc1-n core, got $coreModel');
     }
-    // Use the ECP5 RAM output register for the full core. The five stage
-    // decode reads with a latency of 0 or 1 only, so ECP5 keeps one stage.
-    if (coreModel == 'rc1-f' &&
-        effectiveTarget is FpgaTarget &&
-        (effectiveTarget as FpgaTarget).vendor == 'ecp5') {
-      return RiverCoreConfigV1.fullPipelined(
+    RiverCoreConfig build(HarborMmuConfig mmu) {
+      // Use the ECP5 RAM output register for the full core. The five stage
+      // decode reads with a latency of 0 or 1 only, so ECP5 keeps one stage.
+      if (coreModel == 'rc1-f' &&
+          effectiveTarget is FpgaTarget &&
+          (effectiveTarget as FpgaTarget).vendor == 'ecp5') {
+        return RiverCoreConfigV1.fullPipelined(
+          hartId: hartId,
+          mmu: mmu,
+          interrupts: [],
+          clock: clock,
+          resetVector: resetVector,
+          regfileReadLatency: 2,
+          stages: RiverPipelineStages.single,
+          branchTargetBuffer: false,
+          returnAddressStack: false,
+        );
+      }
+      if (revision != null) {
+        return RiverCoreConfigV1.nano(
+          hartId: hartId,
+          mmu: mmu,
+          interrupts: [],
+          clock: clock,
+          resetVector: resetVector,
+          revision: revision!,
+        );
+      }
+      return factory(
         hartId: hartId,
         mmu: mmu,
         interrupts: [],
         clock: clock,
         resetVector: resetVector,
-        regfileReadLatency: 2,
-        stages: RiverPipelineStages.single,
-        branchTargetBuffer: false,
-        returnAddressStack: false,
       );
     }
-    if (revision != null) {
-      return RiverCoreConfigV1.nano(
-        hartId: hartId,
-        mmu: mmu,
-        interrupts: [],
-        clock: clock,
-        resetVector: resetVector,
-        revision: revision!,
-      );
-    }
-    return factory(
-      hartId: hartId,
-      mmu: mmu,
-      interrupts: [],
-      clock: clock,
-      resetVector: resetVector,
-    );
+
+    final config = build(mmuWith(buildPmaConfig()));
+    // A core with the branch target buffer checks the execute attribute of
+    // each fetch, so the boot ROM needs an executable region.
+    if (!config.branchTargetBuffer || !hasBootRom) return config;
+    return build(mmuWith(buildPmaConfig(bootRomRegion: true)));
   }
 
   /// The smallest bus address width that holds each device, and 32 or more.
   /// A core gives an access fault for a physical address above it.
   int get busAddressWidth {
-    var top = BigInt.from(bootRomBase + 0x10000);
+    var top = BigInt.from(bootRomBase + bootRomSize);
     for (final d in devices) {
       // The address of a flash-firmware device is an offset in the flash.
       if (d.address == null || d.type == 'flash-firmware') continue;

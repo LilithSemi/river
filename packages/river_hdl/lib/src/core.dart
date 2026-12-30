@@ -172,6 +172,17 @@ class RiverCore extends BridgeModule {
     if (five && config.rvfi) {
       throw UnsupportedError('the five stage pipeline has no rvfi trace');
     }
+    // The MMU checks the execute attribute of each fetch, so the reset fetch
+    // must be in an executable region. mtvec resets to 0 with no config value.
+    final regions = config.mmu.pma.regions;
+    if (config.branchTargetBuffer &&
+        regions.isNotEmpty &&
+        !regions.any((r) => r.executable && r.contains(config.resetVector))) {
+      throw ArgumentError(
+        'the reset vector 0x${config.resetVector.toRadixString(16)} is in no '
+        'executable PMA region, so the first fetch gives an access fault',
+      );
+    }
     final fiveIdPc = five
         ? Logic(name: 'fiveIdPc', width: config.mxlen.size)
         : null;

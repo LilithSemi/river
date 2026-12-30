@@ -105,7 +105,7 @@ class RiverMmu extends Module {
     // Defaults off until the fetch consumer wires ifetch_fault to cause 12.
     bool translateFetch = false,
     // Checks the physical address of each fetch against the PMA execute
-    // attribute.
+    // attribute. An empty PMA list means no check.
     bool checkFetchExecute = false,
     // Pulsed when the core executes sfence.vma (or fence.i, which over-flushes
     // harmlessly): invalidates the single-entry fetch TLB so a page-table edit
@@ -843,6 +843,7 @@ class RiverMmu extends Module {
     // A fetch from a region that is not executable, or from no region, ends
     // as an access fault with no bus access. A config with no PMA regions
     // has no check.
+    Logic? blockedFetch;
     if (checkFetchExecute && mmuConfig.pma.regions.isNotEmpty) {
       Logic executable = Const(0);
       for (final region in mmuConfig.pma.regions) {
@@ -850,13 +851,13 @@ class RiverMmu extends Module {
           executable |= riverAddressInRange(adrR, region.start, region.size);
         }
       }
-      blockedRead =
-          blockedRead |
+      blockedFetch =
           (cycR &
                   arbState.eq(2) &
                   ~executable &
                   (hasPaging ? ~walking : Const(1)))
               .named('blockedFetch');
+      blockedRead = blockedRead | blockedFetch;
     }
 
     // Each table entry of a walk loads the fill fields. The last load is the
@@ -1137,8 +1138,13 @@ class RiverMmu extends Module {
                   if (hasPaging) ...[
                     walking < 0,
                     walkArmed < 0,
-                    ...ftlb.flush(),
-                    ...dtlb.flush(),
+                    // A wrong-path prediction can cause a blocked fetch, so
+                    // only a bus error empties the TLBs.
+                    if (blockedFetch == null) ...[
+                      ...ftlb.flush(),
+                      ...dtlb.flush(),
+                    ] else
+                      If(errLive, then: [...ftlb.flush(), ...dtlb.flush()]),
                   ],
                   if (hasTwoStage) ...[
                     gWalking < 0,
