@@ -97,6 +97,29 @@ void main() {
   );
 
   test(
+    'the asic TAP takes the pin reset and the RCP the SoC reset',
+    () async {
+      final soc = await _asic(
+        pdk!,
+        'debug-jtag:rcp=true',
+        revision: 1,
+      ).buildSoC();
+      final dbg = soc.subModules.whereType<RiverDebugSubsystem>().single;
+      final rcp = soc.peripherals.whereType<RiverCtrlProto>().single;
+      final domain = soc.clockDomain('bus')!;
+      expect(_sources(dbg.input('reset')), contains(soc.pinResetOf('bus')));
+      expect(_sources(rcp.input('reset')), contains(domain.reset));
+      expect(_sources(dbg.input('reset')), isNot(contains(domain.reset)));
+      expect(
+        soc.subModules.map((m) => m.name),
+        contains('debug_jtag_reset_guard'),
+      );
+    },
+    skip: skip,
+    timeout: const Timeout(Duration(minutes: 30)),
+  );
+
+  test(
     '--revision sets the CHIPID word of the RCP',
     () async {
       final cfg = _asic(pdk!, 'debug-jtag:rcp=true', revision: 3);
@@ -152,3 +175,8 @@ void flashBootTests() {
     );
   }, skip: skip);
 }
+
+// The nets that drive [l] through plain connections, nearest first.
+List<Logic> _sources(Logic l) => [
+  for (Logic? s = l.srcConnection; s != null; s = s.srcConnection) s,
+];

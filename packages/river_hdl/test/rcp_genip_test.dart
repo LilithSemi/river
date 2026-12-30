@@ -50,6 +50,26 @@ void main() {
     expect(sv, contains('module RiverCtrlProtoReset'));
   }, timeout: const Timeout(Duration(minutes: 30)));
 
+  test('a SoC reset request does not reach the debug master', () async {
+    final soc = await _kc705('debug-jtag:rcp=true').buildSoC();
+    final dbg = soc.subModules.whereType<RiverDebugSubsystem>().single;
+    final rcp = soc.peripherals.whereType<RiverCtrlProto>().single;
+    expect(_cone(rcp.input('reset')), contains(rcp.socResetReq));
+    expect(_cone(dbg.input('reset')), isNot(contains(rcp.socResetReq)));
+    expect(
+      soc.subModules.map((m) => m.name),
+      contains('debug_jtag_reset_guard'),
+    );
+  }, timeout: const Timeout(Duration(minutes: 30)));
+
+  test('a SoC with one reset gives the debug master no guard', () async {
+    final soc = await _kc705('debug-jtag:triggers=4').buildSoC();
+    expect(
+      soc.subModules.map((m) => m.name),
+      isNot(contains('debug_jtag_reset_guard')),
+    );
+  }, timeout: const Timeout(Duration(minutes: 30)));
+
   test('a sim target builds with the scan ports exposed', () async {
     final soc = await _kc705(
       'debug-jtag:rcp=true',
@@ -170,4 +190,21 @@ void main() {
       ),
     );
   });
+}
+
+// The signals that can change [from], through every module on the way.
+Set<Logic> _cone(Logic from) {
+  final seen = <Logic>{};
+  final todo = [from];
+  while (todo.isNotEmpty) {
+    final l = todo.removeLast();
+    if (!seen.add(l)) continue;
+    final src = l.srcConnection;
+    if (src != null) {
+      todo.add(src);
+    } else if (l.isOutput && l.parentModule != null) {
+      todo.addAll(l.parentModule!.inputs.values);
+    }
+  }
+  return seen;
 }

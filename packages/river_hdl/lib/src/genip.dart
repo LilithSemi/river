@@ -2380,7 +2380,13 @@ class RiverGenIpConfig {
       rcpChain: enableRcp && _rcpOnDebugTap(target),
       resetHaltReq: enableResetHalt,
     );
-    soc.addMaster(dbg, busInterfaceName: 'bus');
+    // A SoC reset request or a soft reset does not reset the TAP, the DM or
+    // the SBA port. An SBA access in flight then ends with a bus error.
+    soc.addMaster(
+      dbg,
+      busInterfaceName: 'bus',
+      resetSource: HarborMasterResetSource.hard,
+    );
 
     // Under Verilator the TAP is not tunnelled through a config-JTAG
     // primitive, so its pins are real top-level ports for the generated
