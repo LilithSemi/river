@@ -77,7 +77,7 @@ class RiverCore extends BridgeModule {
     bool userProbe = false,
     // A `debug_reset` input that resets the core with `reset`, for the
     // dmcontrol.ndmreset of the Debug Module. The `debug_in_reset` output is
-    // high while the core is in that reset. Needs [withDebug].
+    // high while the core is in that reset or in `reset`. Needs [withDebug].
     bool debugReset = false,
     // Test-only backdoor: when high, an architectural regWritePort write also
     // seeds the OoO physical regfile. Asserted only while frozen during seeding;
@@ -138,7 +138,7 @@ class RiverCore extends BridgeModule {
         lateReset: target is HarborFpgaTarget,
       );
       reset = hold.hartReset;
-      addOutput('debug_in_reset') <= hold.held;
+      addOutput('debug_in_reset') <= hold.hartReset;
       debugResetHold = hold;
     }
 

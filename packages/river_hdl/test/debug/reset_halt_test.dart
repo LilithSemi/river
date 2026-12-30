@@ -176,6 +176,9 @@ class _Rig {
   final Logic clk;
   final RiverCore core;
   final Logic request, write, address, data, ack, memoryData, response;
+
+  // A reset of the core only, as a SoC reset that the DM survives.
+  final Logic socReset;
   final Map<int, int> program;
 
   // Cycles from a request to its ACK, after the first.
@@ -212,6 +215,7 @@ class _Rig {
     this.ack,
     this.memoryData,
     this.response,
+    this.socReset,
     this.program,
     this.latency,
   );
@@ -230,6 +234,7 @@ class _Rig {
     final data = Logic(name: 'data_tb', width: 32)..inject(0);
     final ack = Logic(name: 'ack_tb')..inject(0);
     final memoryData = Logic(name: 'memory_data_tb', width: 32)..inject(0);
+    final socReset = Logic(name: 'soc_reset_tb')..inject(0);
     final core = RiverCore(
       RiverCoreConfigV1.nano(
         interrupts: [],
@@ -271,7 +276,7 @@ class _Rig {
     );
     for (final e in <String, Logic>{
       'clk': clk,
-      'reset': reset,
+      'reset': reset | socReset,
       'debug_reset': dm.ndmreset,
       'debug_halt_req': dm.haltReq,
       'debug_resume_req': dm.resumeReq,
@@ -300,6 +305,7 @@ class _Rig {
       ack,
       memoryData,
       response,
+      socReset,
       program,
       latency,
     );
@@ -401,6 +407,12 @@ class _Rig {
     await access(_dmcontrol, _active);
   }
 
+  Future<void> pulseSocReset() async {
+    socReset.inject(1);
+    await ticks(4);
+    socReset.inject(0);
+  }
+
   Future<int> haveReset() async => ((await access(_dmstatus)) >> 18) & 3;
 
   bool get waiting => _left != null;
@@ -435,6 +447,30 @@ void main() {
     expect(await rig.reg(_dpc), _resetVector, reason: 'dpc');
     expect(await rig.reg(0x1005), 0, reason: 'x5 shows no instruction ran');
     expect((await rig.reg(_dcsr) >> 6) & 7, 3, reason: 'dcsr.cause haltreq');
+    expect(await rig.haveReset(), 3);
+  });
+
+  test('a SoC reset that the DM survives sets havereset', () async {
+    final rig = await _Rig.build(resetHaltReq: true);
+    await rig.ticks(200);
+    await rig.access(_dmcontrol, _ackHaveReset | _active);
+    expect(await rig.haveReset(), 0);
+    await rig.pulseSocReset();
+    await rig.ticks(20);
+    expect(await rig.access(_dmcontrol) & _active, _active, reason: 'dmactive');
+    expect(await rig.haveReset(), 3);
+    expect(rig.halted, isFalse);
+  });
+
+  test('a SoC reset with resethaltreq set halts the hart at the reset '
+      'vector', () async {
+    final rig = await _Rig.build(resetHaltReq: true);
+    await rig.ticks(200);
+    await rig.access(_dmcontrol, _setResetHalt | _active);
+    await rig.pulseSocReset();
+    await rig.waitHalted();
+    expect(await rig.reg(_dpc), _resetVector, reason: 'dpc');
+    expect(await rig.reg(0x1005), 0, reason: 'x5 shows no instruction ran');
     expect(await rig.haveReset(), 3);
   });
 
