@@ -13,3 +13,4 @@ export 'src/serial_monitor.dart';
 export 'src/timer_poll_demo.dart';
 export 'src/trap_wfi_test.dart';
 export 'src/maskrom.dart';
+export 'src/flash_boot.dart';
