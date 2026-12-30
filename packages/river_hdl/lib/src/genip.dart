@@ -2381,7 +2381,7 @@ class RiverGenIpConfig {
       resetHaltReq: enableResetHalt,
     );
     // A SoC reset request or a soft reset does not reset the TAP, the DM or
-    // the SBA port. An SBA access in flight then ends with a bus error.
+    // the SBA port. An SBA access that it cuts ends with sberror 7.
     soc.addMaster(
       dbg,
       busInterfaceName: 'bus',

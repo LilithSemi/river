@@ -115,6 +115,7 @@ class RiverDebugModule extends Module {
     Logic? regError,
     Logic? sbaRdata,
     Logic? sbaAck,
+    Logic? sbaErr,
     this.xlen = 64,
     bool directDmi = false,
     Logic? dmiRequest,
@@ -171,6 +172,8 @@ class RiverDebugModule extends Module {
         ? Const(0, width: xlen)
         : addInput('sba_rdata', sbaRdata, width: xlen);
     final sbaAckIn = sbaAck == null ? Const(0) : addInput('sba_ack', sbaAck);
+    // The access of this ack failed. sberror gets 7 and sbdata keeps its value.
+    final sbaErrIn = sbaErr == null ? Const(0) : addInput('sba_err', sbaErr);
     if (resetHaltReq && hartInReset == null) {
       throw ArgumentError('resetHaltReq needs hartInReset');
     }
@@ -379,13 +382,16 @@ class RiverDebugModule extends Module {
     final sbStartAddr = Logic(name: 'sb_start_addr', width: xlen);
     final sbStartWdata = Logic(name: 'sb_start_wdata', width: xlen);
 
+    // No new access starts while sberror is set.
+    final sbGo = (sbStart & sbError.eq(0)).named('sb_go');
+
     // sbcs read word: sbversion=1, sbaccess size, sbasize=xlen, busy, error,
     // the supported access-size flags.
     final sbcsVal =
         Const(1 << 29, width: 32) |
         (sbAccessSize.zeroExtend(32) << 17) |
         Const(xlen << 5, width: 32) |
-        ((sbBusy | sbStart).zeroExtend(32) << 21) |
+        ((sbBusy | sbGo).zeroExtend(32) << 21) |
         (sbError.zeroExtend(32) << 12) |
         (sbAutoincr.zeroExtend(32) << 16) |
         (sbReadOnAddr.zeroExtend(32) << 20) |
@@ -463,7 +469,7 @@ class RiverDebugModule extends Module {
     output('sba_req') <= sbState.eq(sbReqState);
     // Busy while an abstract command or a system-bus access is mid-flight.
     output('dm_busy') <=
-        deactivating | cmdPending | cmdActive | sbStart | ~sbState.eq(sbIdle);
+        deactivating | cmdPending | cmdActive | sbGo | ~sbState.eq(sbIdle);
     output('sba_we') <= sbWeReg;
     output('sba_addr') <= sbAddrReg;
     output('sba_wdata') <= sbWdataReg;
@@ -826,7 +832,7 @@ class RiverDebugModule extends Module {
           Case(sbState, [
             CaseItem(Const(sbIdle, width: 2), [
               If(
-                sbStart,
+                sbGo,
                 then: [
                   sbState < Const(sbReqState, width: 2),
                   sbBusy < Const(1),
@@ -842,16 +848,22 @@ class RiverDebugModule extends Module {
                 then: [
                   sbState < Const(sbDrain, width: 2),
                   If(
-                    ~sbWeReg,
-                    then: [
-                      sbdata0 < sbaRdataIn.getRange(0, 32),
-                      if (xlen == 64) sbdata1 < sbaRdataIn.getRange(32, 64),
-                    ],
-                  ),
-                  If(
-                    sbAutoincr,
-                    then: [
-                      sbaddress < (sbAddrReg + sbBytes(sbAccessSize, xlen)),
+                    sbaErrIn,
+                    then: [sbError < Const(7, width: 3)],
+                    orElse: [
+                      If(
+                        ~sbWeReg,
+                        then: [
+                          sbdata0 < sbaRdataIn.getRange(0, 32),
+                          if (xlen == 64) sbdata1 < sbaRdataIn.getRange(32, 64),
+                        ],
+                      ),
+                      If(
+                        sbAutoincr,
+                        then: [
+                          sbaddress < (sbAddrReg + sbBytes(sbAccessSize, xlen)),
+                        ],
+                      ),
                     ],
                   ),
                 ],
@@ -915,7 +927,7 @@ class RiverDebugModule extends Module {
             ],
           ),
           If(
-            deactivating & ~commandBusy & ~sbStart & sbState.eq(sbIdle),
+            deactivating & ~commandBusy & ~sbGo & sbState.eq(sbIdle),
             then: resetDm(),
           ),
         ],

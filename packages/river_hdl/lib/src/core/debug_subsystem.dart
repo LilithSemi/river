@@ -229,6 +229,7 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
       regError: regError ? input('reg_error') : null,
       sbaRdata: sbaRdata,
       sbaAck: sbaAck,
+      sbaErr: bus.err,
       xlen: xlen,
       idcode: idcode,
       userIr: rcpChain && asicJtag ? rcpIr : null,
