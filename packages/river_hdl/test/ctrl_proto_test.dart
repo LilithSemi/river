@@ -186,7 +186,27 @@ void main() {
   test('without a chip ID the CHIPID word reads 0', () async {
     final h = await _Harness.start();
     expect(await h.read(RiverCtrlProto.regChipId), 0);
+    expect(
+      h.dut.svdPeripheral.registers!.registers.map((r) => r.name),
+      isNot(contains('CHIPID')),
+    );
   });
+
+  for (final width in [32, 64]) {
+    test('the register map matches the bus on a $width-bit bus', () async {
+      final h = await _Harness.start(dataWidth: width, chipId: 0x00010103);
+      final map = h.dut.svdPeripheral.registers!;
+      expect(map.check(), isEmpty);
+      for (final r in map.registers) {
+        if (!r.readable || r.readHook || r.count > 1) continue;
+        var expected = BigInt.zero;
+        for (final f in r.fields) {
+          if (f.access.readable) expected |= f.resetBits;
+        }
+        expect(await h.read(r.offset), expected.toInt(), reason: r.name);
+      }
+    });
+  }
 
   test('MAGIC and VERSION read back', () async {
     final h = await _Harness.start();

@@ -5,6 +5,7 @@ import 'package:rohd/rohd.dart';
 import 'package:rohd_bridge/rohd_bridge.dart';
 
 import 'core/debug_subsystem.dart';
+import 'ctrl_proto_registers.dart';
 
 /// The River control protocol device: a byte FIFO pair between a JTAG user
 /// chain and an MMIO page.
@@ -27,7 +28,10 @@ import 'core/debug_subsystem.dart';
 /// After a reset, the FIFOs stay empty and refuse data until TCK runs for
 /// some cycles. The MODE bit survives every reset except `por`.
 class RiverCtrlProto extends BridgeModule
-    with HarborDeviceTreeNodeProvider, HarborAcpiDeviceProvider {
+    with
+        HarborDeviceTreeNodeProvider,
+        HarborAcpiDeviceProvider,
+        HarborSvdPeripheralProvider {
   static const compatible = 'river,ctrl-proto';
 
   /// MAGIC reads "RCP1" in little endian.
@@ -540,6 +544,20 @@ class RiverCtrlProto extends BridgeModule
       else
         'river,jtag-ir': jtagIr!,
     },
+  );
+
+  @override
+  HarborSvdPeripheral get svdPeripheral => HarborSvdPeripheral(
+    name: 'RCP',
+    baseAddress: baseAddress,
+    size: windowBytes,
+    description: 'River control protocol',
+    registers: riverCtrlProtoRegisters(
+      coreType: coreType,
+      hartCount: hartCount,
+      fifoDepth: fifoDepth,
+      chipId: chipId,
+    ),
   );
 
   @override
