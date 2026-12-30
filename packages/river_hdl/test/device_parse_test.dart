@@ -319,11 +319,11 @@ void main() {
     );
 
     List<String> roLabels(List<String>? readOnly) => [
-      for (final p in flashLayout(
+      for (final p in harborFlashLayout(
         const HarborFpgaTarget.ecp5(device: 'lfe5u-85f', package: 'CABGA381'),
         16 << 20,
-        readOnly: readOnly,
-      ).partitions)
+        readOnly,
+      ))
         if (p.osReadOnly) p.label,
     ];
 
@@ -369,8 +369,8 @@ void main() {
         device: 'lfe5u-85f',
         package: 'CABGA381',
       );
-      final a = flashLayout(target, 16 << 20).partitions;
-      final b = flashLayout(target, 16 << 20, readOnly: const []).partitions;
+      final a = harborFlashLayout(target, 16 << 20, null);
+      final b = harborFlashLayout(target, 16 << 20, const []);
       expect(
         [for (final p in b) (p.label, p.offset, p.size)],
         [for (final p in a) (p.label, p.offset, p.size)],
@@ -397,7 +397,7 @@ void main() {
 
     test('an ASIC layout has no fpga-bitstream partition', () {
       expect(
-        () => flashLayout(null, 16 << 20, readOnly: ['fpga-bitstream']),
+        () => harborFlashLayout(null, 16 << 20, ['fpga-bitstream']),
         throwsArgumentError,
       );
     });

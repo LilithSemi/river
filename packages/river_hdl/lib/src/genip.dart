@@ -34,90 +34,6 @@ enum UsbDfuMode {
   software,
 }
 
-/// Target-aware flash partition layout. Pure, so the DT `fixed-partitions` node
-/// and xipboot's jump target computed from it stay in agreement across call
-/// sites. An FPGA reserves slot 0 for the config bitstream (master-SPI self-boot
-/// from flash); an ASIC has no fabric to configure, so the FSBL is the reset
-/// payload at offset 0.
-///
-/// [readOnly] names the partitions the operating system sees as read-only and
-/// replaces the default, which is `river-vars`. A label can drop its `river-`
-/// prefix. An unknown label throws.
-({int fsblOffset, int firmwareOffset, List<HarborFlashPartition> partitions})
-flashLayout(Object? target, int flashSize, {List<String>? readOnly}) {
-  // The uncompressed 7-series bitstream size is FIXED per device (the full
-  // configuration memory), design-independent. Round the reserved slot up to
-  // 1 MiB so the FSBL clears it.
-  const bitstreamBytes = <String, int>{'xc7s50': 2192012, 'xc7k325t': 11443612};
-  final isFpga = target is HarborFpgaTarget;
-  final bitSlot = isFpga
-      ? (((bitstreamBytes[target.device] ?? 0x300000) + 0xfffff) & ~0xfffff)
-      : 0;
-  final fsblOffset = bitSlot;
-  const fsblSize = 0x100000; // 1 MiB, generous for the XIP FSBL
-  final firmwareOffset = fsblOffset + fsblSize;
-  const firmwareSize = 0x200000;
-  // The firmware keeps the EFI variables here. Two copies of the store and
-  // the keys for secure boot fit in four 64 KiB blocks.
-  final varsOffset = firmwareOffset + firmwareSize;
-  const varsSize = 0x40000;
-  if (varsOffset + varsSize > flashSize) {
-    throw ArgumentError.value(
-      flashSize,
-      'flashSize',
-      'too small for the partitions, which end at ${varsOffset + varsSize}',
-    );
-  }
-  final defaults = [
-    if (isFpga)
-      HarborFlashPartition(label: 'fpga-bitstream', offset: 0, size: bitSlot),
-    HarborFlashPartition(
-      label: 'river-fsbl',
-      offset: fsblOffset,
-      size: fsblSize,
-    ),
-    HarborFlashPartition(
-      label: 'river-firmware',
-      offset: firmwareOffset,
-      size: firmwareSize,
-    ),
-    HarborFlashPartition(
-      label: 'river-vars',
-      offset: varsOffset,
-      size: varsSize,
-      osReadOnly: true,
-    ),
-  ];
-  final labels = [for (final p in defaults) p.label];
-  final ro = <String>{};
-  for (final name in readOnly ?? const <String>[]) {
-    final label = labels.contains(name) ? name : 'river-$name';
-    if (!labels.contains(label)) {
-      throw ArgumentError.value(
-        name,
-        'readOnly',
-        'unknown flash partition, known: ${labels.join(', ')}',
-      );
-    }
-    ro.add(label);
-  }
-  return (
-    fsblOffset: fsblOffset,
-    firmwareOffset: firmwareOffset,
-    partitions: readOnly == null
-        ? defaults
-        : [
-            for (final p in defaults)
-              HarborFlashPartition(
-                label: p.label,
-                offset: p.offset,
-                size: p.size,
-                osReadOnly: ro.contains(p.label),
-              ),
-          ],
-  );
-}
-
 /// Target for RTL generation, either FPGA or ASIC.
 ///
 /// FPGA format: `ecp5:lfe5u-45f:CABGA381` or `ice40:up5k:sg48`
@@ -2937,12 +2853,12 @@ class RiverGenIpConfig {
         if (flash == null) {
           throw StateError('xipboot boot program needs a flash region');
         }
-        // Use the HARBOR target (buildTarget()), not the genip `target` field:
-        // flashLayout keys FPGA-vs-ASIC on `is HarborFpgaTarget`, and the field
-        // is genip's own Target type, so it would wrongly fall to the ASIC
-        // offset 0 and xipboot would jump into the bitstream slot instead of the
-        // relocated FSBL. Matches the flash/DT site (buildSoC uses buildTarget()).
-        final fsblOffset = flashLayout(buildTarget(), flash.size!).fsblOffset;
+        // Harbor writes the DT partitions from the same layout and target.
+        final fsblOffset = harborFlashLayout(
+          buildTarget(),
+          flash.size!,
+          null,
+        ).singleWhere((p) => p.label == 'river-fsbl').offset;
         final stackMem = memories.firstWhere(
           (m) => m.type != 'flash',
           orElse: () => flash,
