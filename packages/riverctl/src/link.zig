@@ -58,6 +58,7 @@ comptime {
 pub const batch_max = fifo_depth;
 pub const rx_capacity = 4096;
 const mode_attempts = 8;
+const reselect_attempts = 8;
 const send_stall_ms = 2000;
 
 comptime {
@@ -84,6 +85,9 @@ pub fn Channel(comptime Scanner: type) type {
         // only make it larger.
         free: u16 = 0,
         mode: bool = false,
+        // The IR to load again after a SoC reset, for a TAP that the reset
+        // also resets. Null for a TAP that the SoC reset leaves alone.
+        reselect_ir: ?u6 = null,
 
         pub fn init(scanner: Scanner, rx_buf: []u8) Self {
             return .{ .scanner = scanner, .rx = .initBuffer(rx_buf) };
@@ -185,6 +189,24 @@ pub fn Channel(comptime Scanner: type) type {
         /// Pulses the whole-SoC reset. See `dropAfterReset`.
         pub fn resetSoc(self: *Self) !void {
             try self.pulseReset(.{ .soc_reset_req = true });
+            if (self.reselect_ir) |ir| try self.reselect(ir);
+        }
+
+        // The SoC reset leaves the TAP in Test-Logic-Reset with IDCODE
+        // selected. Select the RCP again and wait for its capture magic.
+        fn reselect(self: *Self, ir: u6) !void {
+            try self.scanner.reset();
+            try self.scanner.irScan(ir);
+            for (0..reselect_attempts) |_| {
+                self.poll(1) catch |err| switch (err) {
+                    error.WrongChain => continue,
+                    else => return err,
+                };
+                while (self.rx.popFront()) |_| {}
+                self.free = 0;
+                return;
+            }
+            return error.WrongChain;
         }
 
         // The reset empties both device FIFOs, so the bytes held here go
@@ -254,6 +276,7 @@ pub const Link = struct {
         try tap.irScan(rcp_ir);
 
         var self: Link = .{ .alloc = alloc, .rx_buf = rx_buf, .channel = .init(tap, rx_buf) };
+        if (chain == .asic) self.channel.reselect_ir = rcp_ir;
         self.channel.poll(1) catch |err| {
             if (err == error.WrongChain) log.err("IR 0x{x:0>2} has no river,ctrl-proto device", .{rcp_ir});
             return err;
@@ -314,6 +337,12 @@ const FakeDevice = struct {
     resets: u32 = 0,
     core_resets: u32 = 0,
     soc_resets: u32 = 0,
+    // A SoC reset leaves the TAP in Test-Logic-Reset with IDCODE selected.
+    tap_resets_on_soc: bool = false,
+    rcp_selected: bool = true,
+    tap_resets: u32 = 0,
+    ir_scans: u32 = 0,
+    last_ir: u6 = 0,
 
     fn scan(self: *FakeDevice, outs: []const u32, ins: []u32) !void {
         self.round_trips += 1;
@@ -322,6 +351,10 @@ const FakeDevice = struct {
             if (self.reset_at_scan == self.scans) self.softReset();
             self.scans += 1;
             const host: HostWord = @bitCast(out);
+            if (!self.rcp_selected) {
+                in.* = 0;
+                continue;
+            }
             const in_reset = self.reset_scans > 0;
             const free: u10 = if (in_reset) 0 else @intCast(fifo_depth - self.level);
             const board_valid = !in_reset and self.board_at < self.board.len;
@@ -357,8 +390,19 @@ const FakeDevice = struct {
             if (host.soc_reset_req) {
                 self.soc_resets += 1;
                 self.softReset();
+                if (self.tap_resets_on_soc) self.rcp_selected = false;
             }
         }
+    }
+
+    fn reset(self: *FakeDevice) !void {
+        self.tap_resets += 1;
+    }
+
+    fn irScan(self: *FakeDevice, value: u6) !void {
+        self.ir_scans += 1;
+        self.last_ir = value;
+        self.rcp_selected = value == 0x18;
     }
 
     fn softReset(self: *FakeDevice) void {
@@ -522,6 +566,37 @@ test "resetCores sends one core pulse, drops the board bytes held and the next s
 
 test "resetSoc sends one SoC pulse, drops the board bytes held and the next send still works" {
     try expectResetDropsHeldBytes(false);
+}
+
+test "an ASIC SoC reset selects the RCP again and the next send works" {
+    var fake: FakeDevice = .{ .tap_resets_on_soc = true };
+    var rx_buf: [rx_capacity]u8 = undefined;
+    var channel = testChannel(&fake, &rx_buf);
+    channel.reselect_ir = 0x18;
+    try channel.resetSoc();
+    try std.testing.expectEqual(@as(u32, 1), fake.tap_resets);
+    try std.testing.expectEqual(@as(u32, 1), fake.ir_scans);
+    try std.testing.expectEqual(@as(u6, 0x18), fake.last_ir);
+    try channel.send("after");
+    try std.testing.expectEqualStrings("after", fake.taken[0..fake.taken_len]);
+}
+
+test "a SoC reset on the ASIC TAP without a reselect loses the link" {
+    var fake: FakeDevice = .{ .tap_resets_on_soc = true };
+    var rx_buf: [rx_capacity]u8 = undefined;
+    var channel = testChannel(&fake, &rx_buf);
+    try channel.resetSoc();
+    try std.testing.expectError(error.WrongChain, channel.poll(1));
+}
+
+test "a core reset and a BSCANE2 SoC reset scan no IR" {
+    var fake: FakeDevice = .{};
+    var rx_buf: [rx_capacity]u8 = undefined;
+    var channel = testChannel(&fake, &rx_buf);
+    try channel.resetCores();
+    try channel.resetSoc();
+    try std.testing.expectEqual(@as(u32, 0), fake.tap_resets);
+    try std.testing.expectEqual(@as(u32, 0), fake.ir_scans);
 }
 
 test "the mode bit survives both resets" {
