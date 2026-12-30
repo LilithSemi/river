@@ -1,0 +1,88 @@
+import 'dart:io';
+
+import 'package:harbor/harbor.dart';
+import 'package:river_hdl/river_hdl.dart';
+import 'package:rohd/rohd.dart';
+import 'package:test/test.dart';
+
+// The delta-v1-nexys-video build of devices.nix with a DVI display. A small
+// on-chip sram takes the place of the DDR3, so the build is fast.
+RiverGenIpConfig _nexys(String display) => RiverGenIpConfig(
+  name: 'delta_v1',
+  cores: const ['rc1-f'],
+  clockFrequency: 50000000,
+  oscFrequencyOverride: 100000000,
+  target: Target.parse('spartan7:xc7a200t:sbg484:speed=1:nofsm'),
+  boardName: 'nexys-video',
+  bootProgram: 'xipboot',
+  devices: parseRiverDevices([
+    'flash=flash:0x20000000:32M',
+    'sram=sram:0x08000000:64K',
+    'sram_2=sram:0x80000000:64K',
+    'clint=clint:0x02000000',
+    'plic=plic:0x04000000',
+    'uart=uart:0x10000000',
+    display,
+  ], board: 'nexys-video'),
+);
+
+void main() {
+  tearDownAll(Simulator.reset);
+
+  group('a nexys-video build with out=dvi on a fabric memory', () {
+    late Directory dir;
+    late HarborSoC soc;
+    late String xdc;
+    late String dts;
+
+    setUpAll(() async {
+      dir = Directory.systemTemp.createTempSync('river_nexys_display_');
+      soc = await _nexys(
+        'display=display:0x10006000:out=dvi,memory=sram_2',
+      ).buildSoC();
+      await soc.generateAll(dir);
+      xdc = File('${dir.path}/delta_v1.xdc').readAsStringSync();
+      dts = File('${dir.path}/delta_v1.dts').readAsStringSync();
+    });
+
+    tearDownAll(() => dir.deleteSync(recursive: true));
+
+    test('the display scans the fabric', () {
+      expect(soc.subModules.whereType<HarborScanoutDisplay>(), hasLength(1));
+    });
+
+    test('the dts has the 640x480 rgb565 display', () {
+      expect(
+        dts,
+        matches(
+          RegExp(r'compatible = "harbor,display";\s*reg = <0x10006000 '),
+        ),
+      );
+      expect(dts, contains('harbor,hactive = <640>;'));
+      expect(dts, contains('harbor,vactive = <480>;'));
+      // The PLL gives 25.2 MHz for the 640x480 mode.
+      expect(dts, contains('harbor,pixel-clock-hz = <25200000>;'));
+      expect(dts, contains('harbor,formats = "r5g6b5";'));
+    });
+
+    test('the tmds pins are on the board sites', () {
+      final pins = HarborBoard.get('nexys-video').pins;
+      for (var i = 0; i < 4; i++) {
+        for (final pin in ['gpdi_dp[$i]', 'gpdi_dn[$i]']) {
+          final site = pins[pin]!.split(' ').first;
+          expect(xdc, contains('PACKAGE_PIN $site'), reason: pin);
+          expect(xdc, contains(pin), reason: pin);
+        }
+      }
+    });
+  }, timeout: const Timeout(Duration(minutes: 30)));
+
+  test('out=dvi on a fabric memory runs at 640x480 only', () {
+    expect(
+      () => _nexys(
+        'display=display:0x10006000:out=dvi,memory=sram_2,res=1024x768',
+      ).buildSoC(),
+      throwsA(predicate((e) => e.toString().contains('runs at 640x480'))),
+    );
+  });
+}

@@ -218,7 +218,12 @@ bool _isAdv7511(HarborDeviceSpec d) =>
     d.type == 'display' &&
     d.get<String>('out') == HarborDisplayInterface.adv7511.name;
 
-/// The memory device that the adv7511 display [spec] scans.
+/// True when the display [d] scans a fabric memory: always for adv7511, and
+/// for dvi with memory=.
+bool _isFabricScan(HarborDeviceSpec d) =>
+    _isAdv7511(d) || (d.type == 'display' && d.get<String?>('memory') != null);
+
+/// The memory device that the fabric display [spec] scans.
 HarborDeviceSpec? _scanMemory(
   HarborDeviceSpec spec,
   Iterable<HarborDeviceSpec> devices,
@@ -293,13 +298,10 @@ class RiverDisplayDevice extends HarborDevice {
     HarborDeviceSpec spec,
     HarborDeviceContext ctx,
   ) {
-    if (!_isAdv7511(spec)) {
-      return [
-        ..._harbor.check(spec, ctx),
-        if (spec.get<String?>('memory') != null)
-          spec.issue('only out=adv7511 takes memory', key: 'memory'),
-      ];
-    }
+    if (!_isFabricScan(spec)) return _harbor.check(spec, ctx);
+    final adv = _isAdv7511(spec);
+    final out = adv ? 'out=adv7511' : 'out=dvi';
+    final fixedRes = adv ? '1024x768' : '640x480';
     final name = spec.get<String?>('memory');
     final mem = _scanMemory(spec, ctx.devices);
     final res = spec.get<String?>('res');
@@ -307,16 +309,16 @@ class RiverDisplayDevice extends HarborDevice {
       if (ctx.devices.isNotEmpty && mem == null)
         spec.issue(
           name == null
-              ? 'out=adv7511 needs a dram device to scan, or memory='
+              ? '$out needs a dram device to scan, or memory='
               : 'there is no memory device $name',
           key: 'memory',
         ),
       if (mem != null && mem.type != 'dram' && mem.type != 'sram')
         spec.issue('${mem.name} is not a dram or an sram', key: 'memory'),
-      if (res != null && res != '1024x768')
-        spec.issue('out=adv7511 runs at 1024x768', key: 'res'),
+      if (res != null && res != fixedRes)
+        spec.issue('$out runs at $fixedRes', key: 'res'),
       if (spec.get<String>('format') != HarborPixelFormat.rgb565.name)
-        spec.issue('out=adv7511 scans rgb565', key: 'format'),
+        spec.issue('$out scans rgb565', key: 'format'),
       if (_spdShare(ctx) != null)
         for (final d in ctx.devices)
           if (d.address != null &&
@@ -332,7 +334,8 @@ class RiverDisplayDevice extends HarborDevice {
 
   @override
   HarborDeviceParts build(HarborDeviceSpec spec, HarborDeviceContext ctx) {
-    if (!_isAdv7511(spec)) return _harbor.build(spec, ctx);
+    if (!_isFabricScan(spec)) return _harbor.build(spec, ctx);
+    final adv = _isAdv7511(spec);
     final mem = _scanMemory(spec, ctx.devices)!;
     final shared = _spdShare(ctx)?.name == mem.name;
     final addressWidth = ctx.busAddressWidth ?? 32;
@@ -349,10 +352,15 @@ class RiverDisplayDevice extends HarborDevice {
         final display = soc.addFabricScanoutDisplay(
           // A DDR3 can keep the top of the dram for its own windows.
           memory: BusAddressRange(mem.address!, ddr?.usableSize ?? mem.size!),
-          timing: const HarborDisplayTiming.xga1024x768(),
+          // TMDS from LVCMOS33 pins runs at the 640x480 bit rate.
+          timing: adv
+              ? const HarborDisplayTiming.xga1024x768()
+              : const HarborDisplayTiming.vga640x480(),
           formats: const [HarborPixelFormat.rgb565],
           baseAddress: spec.address!,
-          output: HarborDisplayInterface.adv7511,
+          output: adv
+              ? HarborDisplayInterface.adv7511
+              : HarborDisplayInterface.dvi,
           adv7511StatusPin: null,
           sharedI2c: shared,
           busAddressWidth: addressWidth,
@@ -369,7 +377,7 @@ class RiverDisplayDevice extends HarborDevice {
           );
         }
         // A geyser drives the board LEDs and takes the ready bit.
-        if (!ctx.devices.any((d) => d.type == 'geyser')) {
+        if (adv && !ctx.devices.any((d) => d.type == 'geyser')) {
           _driveBoardLeds(soc, ctx.board, display.adv7511Ready);
         }
       },
