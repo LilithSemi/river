@@ -2653,34 +2653,36 @@ class RiverCore extends BridgeModule {
       guestAccessWire <= virt! | pipeline.memGuest;
     }
 
-    // Drive the CSR file's trap/return controls from the pipeline retire-cycle
-    // outputs. `committing` matches the PC-latch gate so each event fires once.
+    // One-shot commit: pipelineEnable is 1 only on the first done cycle.
+    final committing = (csrs != null || withDebug)
+        ? ~interruptHold & pipeline.done & pipelineEnable
+        : Const(0);
+    // An ebreak commits as a breakpoint trap (cause 3). If dcsr.ebreak* is set
+    // for the current privilege, redirect it to Debug Mode: suppress the
+    // architectural trap and let the halt FSM latch dpc/cause. A core with
+    // no CSR file has dcsr too, so this does not depend on the CSR file.
+    Logic trapSuppress = Const(0);
+    if (withDebug) {
+      final ebreakForMode =
+          (mode.eq(Const(PrivilegeMode.machine.id, width: 3)) &
+              debugDcsr![15]) |
+          (mode.eq(Const(PrivilegeMode.supervisor.id, width: 3)) &
+              debugDcsr[13]) |
+          (mode.eq(Const(PrivilegeMode.user.id, width: 3)) & debugDcsr[12]);
+      // On five the long-op unit decides an ebreak entry, so an interrupt
+      // with cause 3 is not taken for one.
+      ebreakDebug! <=
+          (five
+              ? committing & pipeline.output('ebreak_enter')
+              : committing &
+                    pipeline.trap &
+                    pipeline.trapCause.eq(Const(3, width: 6)) &
+                    ebreakForMode);
+      trapSuppress = ebreakDebug;
+      if (fiveEbreak != null) fiveEbreak <= ebreakForMode;
+    }
+    // Drive the CSR file trap and return controls from the pipeline retire outputs.
     if (csrs != null) {
-      // One-shot commit: pipelineEnable is 1 only on the first done cycle.
-      final committing = ~interruptHold & pipeline.done & pipelineEnable;
-      // An ebreak commits as a breakpoint trap (cause 3). If dcsr.ebreak* is set
-      // for the current privilege, redirect it to Debug Mode: suppress the
-      // architectural trap and let the halt FSM latch dpc/cause.
-      Logic trapSuppress = Const(0);
-      if (withDebug) {
-        final ebreakForMode =
-            (mode.eq(Const(PrivilegeMode.machine.id, width: 3)) &
-                debugDcsr![15]) |
-            (mode.eq(Const(PrivilegeMode.supervisor.id, width: 3)) &
-                debugDcsr[13]) |
-            (mode.eq(Const(PrivilegeMode.user.id, width: 3)) & debugDcsr[12]);
-        // On five the long-op unit decides an ebreak entry, so an interrupt
-        // with cause 3 is not taken for one.
-        ebreakDebug! <=
-            (five
-                ? committing & pipeline.output('ebreak_enter')
-                : committing &
-                      pipeline.trap &
-                      pipeline.trapCause.eq(Const(3, width: 6)) &
-                      ebreakForMode);
-        trapSuppress = ebreakDebug;
-        if (fiveEbreak != null) fiveEbreak <= ebreakForMode;
-      }
       csrTrapActive <= committing & pipeline.trap & ~trapSuppress;
       csrTrapTargetIsM <=
           pipeline.nextMode.eq(Const(PrivilegeMode.machine.id, width: 3));
