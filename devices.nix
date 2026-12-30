@@ -286,6 +286,8 @@ in
         devices = delta-v1-base.devices ++ [
           "sdio=sdio:0x10001000:dma=true"
           "debug-jtag:triggers=4,rcp=true"
+          # TMDS from the FPGA pins to the HDMI TX port, scanned from the DDR3.
+          "display=display:0x10006000:out=dvi,memory=dram"
         ];
         bootProgram = "xipboot";
         pins = [
