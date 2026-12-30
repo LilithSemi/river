@@ -620,6 +620,12 @@ class RiverCoreConfig {
     if (branchTargetBuffer && pipelineStages == RiverPipelineStages.single) {
       throw ArgumentError('branchTargetBuffer needs the five stage pipeline');
     }
+    // No test covers a guest fetch with the predictor.
+    if (branchTargetBuffer && hasHypervisor) {
+      throw ArgumentError(
+        'branchTargetBuffer does not support the H extension',
+      );
+    }
     if (returnAddressStack && !branchTargetBuffer) {
       throw ArgumentError('returnAddressStack needs branchTargetBuffer');
     }

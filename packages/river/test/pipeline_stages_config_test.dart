@@ -106,4 +106,28 @@ void main() {
       ),
     );
   });
+
+  test('a branch target buffer with the H extension is rejected', () {
+    expect(
+      () => RiverCoreConfig(
+        clock: clock,
+        mxlen: RiscVMxlen.rv64,
+        extensions: [rvH],
+        interrupts: const [],
+        mmu: mmu,
+        type: RiverCoreType.general,
+        executionMode: ExecutionMode.inOrder,
+        microcodeMode: MicrocodeMode.execOnly,
+        pipelineStages: RiverPipelineStages.five,
+        branchTargetBuffer: true,
+      ),
+      throwsA(
+        isA<ArgumentError>().having(
+          (e) => e.message,
+          'message',
+          contains('branchTargetBuffer'),
+        ),
+      ),
+    );
+  });
 }
