@@ -47,11 +47,18 @@ RiverGenIpConfig _estuary(List<String> cores) => RiverGenIpConfig(
   ],
 );
 
-// The DTS, the top SystemVerilog and the DDR3 and SRAM slaves of one
-// generated build.
-Future<({String dts, String top, HarborDdr3 ddr, HarborSram sram})> _generate(
-  List<String> cores,
-) async {
+// The DTS, the top SystemVerilog, the DDR3 and SRAM slaves and the manual
+// master of each hart of one generated build.
+Future<
+  ({
+    String dts,
+    String top,
+    HarborDdr3 ddr,
+    HarborSram sram,
+    List<String?> hartMasters,
+  })
+>
+_generate(List<String> cores) async {
   final dir = Directory.systemTemp.createTempSync('river_two_core_');
   try {
     final soc = await _estuary(cores).buildSoC();
@@ -61,6 +68,7 @@ Future<({String dts, String top, HarborDdr3 ddr, HarborSram sram})> _generate(
       top: File('${dir.path}/rtl/estuary_v1.sv').readAsStringSync(),
       ddr: soc.peripherals.whereType<HarborDdr3>().single,
       sram: soc.peripherals.whereType<HarborSram>().single,
+      hartMasters: [for (final h in soc.docFacts().harts) h.master],
     );
   } finally {
     dir.deleteSync(recursive: true);
@@ -81,6 +89,7 @@ void main() {
     expect(monitor.slots, 2);
     expect([for (final r in monitor.runs) r.$2], [1, 1]);
     expect(out.sram.exclusive, monitor);
+    expect(out.hartMasters, ['snoop', 'snoop']);
     // Only hart 0 has the debug ports, so no debug input is left open.
     expect(out.top, isNot(contains('.debug_halt_req()')));
     expect(out.top, isNot(contains('.debug_reg_write()')));
@@ -91,5 +100,6 @@ void main() {
     expect(_cpuCount(out.dts), 1);
     expect(out.ddr.exclusive, isNull);
     expect(out.sram.exclusive, isNull);
+    expect(out.hartMasters, ['river_core']);
   }, timeout: const Timeout(Duration(hours: 2)));
 }
