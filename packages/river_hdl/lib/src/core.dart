@@ -5,6 +5,7 @@ import 'package:river/river.dart';
 import 'data_port.dart';
 
 import 'core/csr.dart';
+import 'core/debug_reset_hold.dart';
 import 'core/fence_flush_control.dart';
 import 'core/imsic_port.dart';
 import 'formal/rvfi.dart';
@@ -124,18 +125,21 @@ class RiverCore extends BridgeModule {
       throw ArgumentError('debugReset needs withDebug');
     }
     // The debug reset starts only when the data bus is idle. While
-    // debug_reset is high, a bus request that has not started waits.
-    Logic? debugResetIdle;
+    // debug_reset is high, and until the core flops take the reset, a bus
+    // request that has not started waits.
+    RiverDebugResetHold? debugResetHold;
     var reset = input('reset');
     if (debugReset) {
       createPort('debug_reset', PortDirection.input);
-      debugResetIdle = Logic(name: 'debug_reset_idle');
-      final held = Logic(name: 'debug_reset_held');
-      Sequential(clk, reset: input('reset'), [
-        held < input('debug_reset') & (held | debugResetIdle),
-      ]);
-      reset = (input('reset') | held).named('hart_reset');
-      addOutput('debug_in_reset') <= held;
+      final hold = RiverDebugResetHold(
+        clk,
+        input('reset'),
+        input('debug_reset'),
+        lateReset: target is HarborFpgaTarget,
+      );
+      reset = hold.hartReset;
+      addOutput('debug_in_reset') <= hold.held;
+      debugResetHold = hold;
     }
 
     // Each block gets a local flop copy of reset, one cycle late on both
@@ -998,8 +1002,7 @@ class RiverCore extends BridgeModule {
     Logic busDrained = Const(1);
     // The MMU request as the bus sees it.
     var busStb = mmu.wbStb;
-    Logic gateStb(Logic started) =>
-        (mmu.wbStb & (started | ~input('debug_reset'))).named('busStb');
+    Logic gateStb(Logic started) => debugResetHold!.gate(mmu.wbStb, started);
     // The last exclusive access on the bus had EXOKAY.
     Logic busExOkay = Const(0);
     // The line of the last exclusive read had a snoop invalidate after it.
@@ -2683,7 +2686,7 @@ class RiverCore extends BridgeModule {
               ~debugStop;
     }
     mmuTlbFlush <= flushControl.translationFlush;
-    debugResetIdle?.gets(~busStb & busDrained);
+    debugResetHold?.idle.gets(~busStb & busDrained);
     loadMisaligned <= pipeline.output('misalignedLoad');
     loadSize <= pipeline.output('loadSize');
     if (useDCache) dFlush <= flushControl.dataFlush;

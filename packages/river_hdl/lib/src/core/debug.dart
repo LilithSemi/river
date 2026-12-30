@@ -353,7 +353,8 @@ class RiverDebugModule extends Module {
         ) |
         (hartInResetIn == null
             ? hartState
-            // allunavail and anyunavail (13 and 12) while ndmreset is set.
+            // allunavail and anyunavail (13 and 12) while ndmreset is set or
+            // the hart is in reset.
             : mux<Logic>(
                 ndmresetReg | hartInResetIn,
                 Const((1 << 13) | (1 << 12), width: 32),

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:river/river.dart';
 import 'package:river_hdl/river_hdl.dart';
+import 'package:river_hdl/src/core/debug_reset_hold.dart';
 import 'package:rohd/rohd.dart';
 import 'package:test/test.dart';
 
@@ -35,6 +36,141 @@ const _store = {
   _resetVector + 8: 0xff9ff06f,
 };
 
+// c.nop, an addi x5, x5, 1 across the word edge, then a c.j to the reset
+// vector. The fetch of the second word starts 3 cycles after an ACK.
+const _straddle = {_resetVector: 0x82930001, _resetVector + 4: 0xbfed0012};
+
+final _fpga = HarborFpgaTarget(
+  name: 'check',
+  vendor: HarborFpgaVendor.ecp5,
+  device: 'check',
+  package: 'check',
+);
+
+/// A test master on the debug reset hold of the core. It starts a new
+/// request in the cycle after each ACK.
+class _HoldRig {
+  final Logic clk, reset, debugReset, ack, stb, held;
+
+  // The slave keeps the request and does not ACK it.
+  bool stall = false;
+
+  // Requests that the master dropped before the ACK.
+  final drops = <int>[];
+
+  int cycle = 0;
+  bool sawHeld = false;
+  void Function()? _next;
+  int? _left;
+  int _start = 0;
+
+  _HoldRig._(
+    this.clk,
+    this.reset,
+    this.debugReset,
+    this.ack,
+    this.stb,
+    this.held,
+  );
+
+  static Future<_HoldRig> build({required bool fpga}) async {
+    final clk = SimpleClockGenerator(10).clk;
+    final reset = Logic(name: 'reset_tb')..inject(1);
+    final debugResetNext = Logic(name: 'debug_reset_next')..inject(0);
+    final ack = Logic(name: 'ack_tb')..inject(0);
+    final top = _HoldTop(clk, reset, debugResetNext, ack, fpga: fpga);
+    await top.build();
+    final rig = _HoldRig._(
+      clk,
+      reset,
+      debugResetNext,
+      ack,
+      top.output('stb'),
+      top.output('held'),
+    );
+    Simulator.setMaxSimTime(100000);
+    unawaited(Simulator.run());
+    for (var i = 0; i < 3; i++) {
+      await clk.nextNegedge;
+    }
+    reset.inject(0);
+    return rig;
+  }
+
+  Future<void> tick() async {
+    await clk.nextNegedge;
+    cycle++;
+    _next?.call();
+    _next = null;
+    if (held.value.toBool()) sawHeld = true;
+    if (ack.value.toBool()) {
+      ack.inject(0);
+      _left = null;
+    }
+    final request = stb.value.toBool();
+    if (_left == null) {
+      if (!request) return;
+      _start = cycle;
+      _left = 1;
+    } else if (!request) {
+      drops.add(_start);
+    }
+    // The ACK of a stalled request comes at the negedge after the stall.
+    if (stall) {
+      _left = 0;
+      return;
+    }
+    if (_left! > 0) {
+      _left = _left! - 1;
+      return;
+    }
+    ack.inject(1);
+  }
+
+  Future<void> ticks(int n) async {
+    for (var i = 0; i < n; i++) {
+      await tick();
+    }
+  }
+
+  // debug_reset takes [value] at the clock edge after the next negedge.
+  Future<void> setDebugReset(int value) async {
+    _next = () => debugReset.inject(value);
+    await tick();
+  }
+
+  bool get waiting => _left != null;
+}
+
+class _HoldTop extends Module {
+  _HoldTop(
+    Logic clk,
+    Logic reset,
+    Logic debugResetNext,
+    Logic ack, {
+    required bool fpga,
+  }) : super(name: 'hold_top') {
+    clk = addInput('clk', clk);
+    reset = addInput('reset', reset);
+    ack = addInput('ack', ack);
+    final debugReset = flop(
+      clk,
+      addInput('debug_reset_next', debugResetNext),
+      reset: reset,
+    );
+    final hold = RiverDebugResetHold(clk, reset, debugReset, lateReset: fpga);
+    // The core flops take this copy of the reset on an FPGA.
+    final coreReset = fpga ? ~flop(clk, ~hold.hartReset) : hold.hartReset;
+    final want = Logic(name: 'want');
+    final started = Logic(name: 'started');
+    final stb = hold.gate(want, started);
+    Sequential(clk, reset: coreReset, [want < 1, started < stb & ~ack]);
+    hold.idle <= ~stb;
+    addOutput('stb') <= stb;
+    addOutput('held') <= hold.held;
+  }
+}
+
 /// An rc1-n core and the debug module on its direct DMI port.
 class _Rig {
   final Logic clk;
@@ -53,6 +189,15 @@ class _Rig {
 
   // Requests that started while debug_reset was high.
   final lateStarts = <int>[];
+
+  // The slave stalls the request that starts when [starts] gets to this.
+  int? stallAt;
+
+  // Requests that started.
+  int starts = 0;
+
+  // DMI input changes for the next negedge.
+  void Function()? _dmi;
 
   int? _left;
   int _addr = 0;
@@ -75,6 +220,7 @@ class _Rig {
     required bool resetHaltReq,
     Map<int, int> program = _loop,
     int latency = 0,
+    HarborDeviceTarget? target,
   }) async {
     final clk = SimpleClockGenerator(10).clk;
     final reset = Logic(name: 'reset_tb')..inject(1);
@@ -99,6 +245,7 @@ class _Rig {
         ),
         resetVector: _resetVector,
       ),
+      target: target,
       withDebug: true,
       debugReset: true,
       busConfig: WishboneConfig(addressWidth: 32, dataWidth: 32, selWidth: 4),
@@ -158,8 +305,9 @@ class _Rig {
     );
     Simulator.setMaxSimTime(4000000);
     unawaited(Simulator.run());
+    // On an FPGA target the bus is X until the reset copies take reset.
     for (var i = 0; i < 3; i++) {
-      await rig.tick();
+      await clk.nextNegedge;
     }
     reset.inject(0);
     for (var i = 0; i < 6; i++) {
@@ -171,16 +319,18 @@ class _Rig {
 
   Future<void> tick() async {
     await clk.nextNegedge;
+    _dmi?.call();
+    _dmi = null;
     if (ack.value.toBool()) {
       ack.inject(0);
       _left = null;
-      return;
     }
     final stb =
         core.output('dataBus_CYC').value.toBool() &&
         core.output('dataBus_STB').value.toBool();
     if (_left == null) {
       if (!stb) return;
+      if (++starts == stallAt) stall = true;
       _addr = core.output('dataBus_ADR').value.toInt() & ~3;
       if (core.input('debug_reset').value.toBool()) lateStarts.add(_addr);
       _left = latency;
@@ -203,13 +353,17 @@ class _Rig {
     }
   }
 
+  // The DMI inputs change on a negedge, whenever the caller starts.
   Future<int> access(int addr, [int? value]) async {
-    address.inject(addr);
-    data.inject(value ?? 0);
-    write.inject(value == null ? 0 : 1);
-    request.inject(1);
+    _dmi = () {
+      address.inject(addr);
+      data.inject(value ?? 0);
+      write.inject(value == null ? 0 : 1);
+      request.inject(1);
+    };
     await tick();
-    request.inject(0);
+    _dmi = () => request.inject(0);
+    await tick();
     return value == null ? response.value.toInt() : 0;
   }
 
@@ -376,6 +530,11 @@ void main() {
     expect((status >> 18) & 3, 0, reason: 'havereset');
     expect((status >> 12) & 3, 3, reason: 'allunavail and anyunavail');
     await rig.access(_dmcontrol, _active);
+    expect(
+      ((await rig.access(_dmstatus)) >> 12) & 3,
+      0,
+      reason: 'unavail after ndmreset clears',
+    );
     expect(await rig.haveReset(), 0);
     rig.stall = false;
     await rig.ticks(300);
@@ -395,4 +554,64 @@ void main() {
     expect(await rig.reg(0x1005), 0, reason: 'x5 shows no instruction ran');
     expect((await rig.reg(_dcsr) >> 6) & 7, 3, reason: 'dcsr.cause haltreq');
   });
+
+  for (final fpga in [false, true]) {
+    final on = fpga ? 'an FPGA' : 'an ASIC';
+    for (final gap in [0, 1, 2]) {
+      test('a request that starts in the cycle after an ACK $gap cycles '
+          'before ndmreset clears is not dropped on $on', () async {
+        final rig = await _HoldRig.build(fpga: fpga);
+        await rig.ticks(10);
+        rig.stall = true;
+        await rig.ticks(2);
+        expect(rig.waiting, isTrue, reason: 'a request waits for its ACK');
+        await rig.setDebugReset(1);
+        await rig.ticks(5);
+        expect(rig.sawHeld, isFalse, reason: 'held with the bus busy');
+        rig.stall = false;
+        await rig.ticks(gap);
+        await rig.setDebugReset(0);
+        await rig.ticks(20);
+        expect(rig.sawHeld, gap > 0, reason: 'the hart reset');
+        expect(rig.drops, isEmpty, reason: 'requests dropped before the ACK');
+        expect(rig.waiting, isTrue, reason: 'requests start after the reset');
+      });
+    }
+
+    test('short ndmreset pulses next to a fetch drop no request on '
+        '$on', () async {
+      final rig = await _Rig.build(
+        resetHaltReq: true,
+        program: _straddle,
+        latency: 1,
+        target: fpga ? _fpga : null,
+      );
+      await rig.access(_dmcontrol, _setResetHalt | _active);
+      await rig.access(_dmcontrol, _ackHaveReset | _active);
+      var resets = 0;
+      for (var offset = 0; offset < 60; offset++) {
+        await rig.ticks(offset);
+        await rig.access(_dmcontrol, _ndmreset | _active);
+        await rig.access(_dmcontrol, _active);
+        if (await rig.haveReset() == 0) continue;
+        resets++;
+        await rig.waitHalted();
+        expect(await rig.reg(_dpc), _resetVector, reason: 'dpc at $offset');
+        // On an FPGA target the addi can write x5 in a short reset.
+        if (!fpga) {
+          expect(await rig.reg(0x1005), 0, reason: 'x5 at $offset');
+        }
+        await rig.access(_dmcontrol, _ackHaveReset | _active);
+        await rig.access(_dmcontrol, _resumeReq | _active);
+        var resumed = false;
+        for (var i = 0; i < 400 && !resumed; i++) {
+          resumed = ((await rig.access(_dmstatus)) & (1 << 17)) != 0;
+        }
+        expect(resumed, isTrue, reason: 'allresumeack at $offset');
+      }
+      expect(resets, greaterThan(0));
+      expect(rig.drops, isEmpty, reason: 'requests dropped before the ACK');
+      expect(rig.lateStarts, isEmpty, reason: 'requests during debug_reset');
+    });
+  }
 }

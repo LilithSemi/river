@@ -63,7 +63,9 @@ class RiverDebugJtagDevice extends HarborDevice {
       'resethalt',
       doc:
           'Adds resethaltreq. The ndmreset of the debug module resets hart 0 '
-          'only. It does not reset the other harts or the platform.',
+          'only. It does not reset the other harts or the platform. When the '
+          'bus does not drain, openocd reset halt can report a halt at a pc '
+          'that is not the reset vector.',
     ),
   ];
 
