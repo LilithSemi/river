@@ -26,6 +26,8 @@ RiverGenIpConfig _asic(
 );
 
 void main() {
+  group('flashboot', flashBootTests);
+
   final pdk = Platform.environment['GF180_PDK_ROOT'];
   final skip = pdk == null ? 'GF180_PDK_ROOT is not set' : null;
   tearDown(() async => Simulator.reset());
@@ -100,4 +102,39 @@ void main() {
     skip: skip,
     timeout: const Timeout(Duration(minutes: 30)),
   );
+}
+
+void flashBootTests() {
+  final pdk = Platform.environment['GF180_PDK_ROOT'];
+  final skip = pdk == null ? 'GF180_PDK_ROOT is not set' : null;
+
+  RiverGenIpConfig flashBoot(List<String> devices) => RiverGenIpConfig(
+    name: 'asic_boot',
+    cores: const ['rc1-n'],
+    interconnect: 'wishbone',
+    clockFrequency: 12000000,
+    target: Target.parse('gf180mcu:3v3'),
+    pdkRoot: pdk,
+    bootProgram: 'flashboot',
+    devices: parseRiverDevices(devices),
+  );
+
+  test(
+    'flashboot puts a 1 KiB ROM at 0x10000 with no uart or RAM',
+    () async {
+      final soc = await flashBoot(['flash_0=flash:0x20000000:16M']).buildSoC();
+      final rom = soc.peripherals.whereType<HarborMaskRom>().single;
+      expect(rom.baseAddress, 0x00010000);
+      expect(rom.size, lessThanOrEqualTo(1024));
+    },
+    skip: skip,
+    timeout: const Timeout(Duration(minutes: 30)),
+  );
+
+  test('flashboot needs a flash region', () async {
+    await expectLater(
+      flashBoot(['sram_1=sram:0x80000000:4K']).buildSoC(),
+      throwsStateError,
+    );
+  }, skip: skip);
 }

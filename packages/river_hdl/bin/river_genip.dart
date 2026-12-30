@@ -133,6 +133,7 @@ Future<void> main(List<String> arguments) async {
         'dramstress64',
         'dramstresshi',
         'xipboot',
+        'flashboot',
       ],
     )
     ..addOption(

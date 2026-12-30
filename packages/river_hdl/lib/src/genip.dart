@@ -2561,6 +2561,20 @@ class RiverGenIpConfig {
   /// through RAM. `monitor` ([RiverSerialMonitor]) additionally loads
   /// checksummed payloads into RAM over the UART and jumps to them.
   Future<Uint8List> _buildBootProgram(RiverCoreConfig coreConfig) async {
+    // The flash boot program needs no uart and no RAM.
+    if (bootProgram == 'flashboot') {
+      final flash = flashRegion;
+      if (flash == null) {
+        throw StateError('flashboot boot program needs a flash region');
+      }
+      final program = RiverFlashBoot(
+        isa: coreConfig.isa,
+        flashBase: flash.address!,
+        flashSize: flash.size!,
+      );
+      await program.build();
+      return Uint8List.fromList(program.generateBinary());
+    }
     final uart = mmioDevices.firstWhere(
       (d) => d.type == 'uart',
       orElse: () => throw StateError('boot program needs a uart device'),
