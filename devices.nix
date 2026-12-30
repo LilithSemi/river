@@ -288,6 +288,8 @@ in
           "debug-jtag:triggers=4,rcp=true"
           # TMDS from the FPGA pins to the HDMI TX port, scanned from the DDR3.
           "display=display:0x10006000:out=dvi,memory=dram"
+          # The PIC24 USB HID bridge gives a PS/2 keyboard or mouse.
+          "ps2=ps2:0x10005000"
         ];
         bootProgram = "xipboot";
         pins = [

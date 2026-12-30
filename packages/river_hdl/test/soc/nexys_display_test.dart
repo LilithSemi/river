@@ -7,24 +7,26 @@ import 'package:test/test.dart';
 
 // The delta-v1-nexys-video build of devices.nix with a DVI display. A small
 // on-chip sram takes the place of the DDR3, so the build is fast.
-RiverGenIpConfig _nexys(String display) => RiverGenIpConfig(
-  name: 'delta_v1',
-  cores: const ['rc1-f'],
-  clockFrequency: 50000000,
-  oscFrequencyOverride: 100000000,
-  target: Target.parse('spartan7:xc7a200t:sbg484:speed=1:nofsm'),
-  boardName: 'nexys-video',
-  bootProgram: 'xipboot',
-  devices: parseRiverDevices([
-    'flash=flash:0x20000000:32M',
-    'sram=sram:0x08000000:64K',
-    'sram_2=sram:0x80000000:64K',
-    'clint=clint:0x02000000',
-    'plic=plic:0x04000000',
-    'uart=uart:0x10000000',
-    display,
-  ], board: 'nexys-video'),
-);
+RiverGenIpConfig _nexys(String display, {List<String> extra = const []}) =>
+    RiverGenIpConfig(
+      name: 'delta_v1',
+      cores: const ['rc1-f'],
+      clockFrequency: 50000000,
+      oscFrequencyOverride: 100000000,
+      target: Target.parse('spartan7:xc7a200t:sbg484:speed=1:nofsm'),
+      boardName: 'nexys-video',
+      bootProgram: 'xipboot',
+      devices: parseRiverDevices([
+        'flash=flash:0x20000000:32M',
+        'sram=sram:0x08000000:64K',
+        'sram_2=sram:0x80000000:64K',
+        'clint=clint:0x02000000',
+        'plic=plic:0x04000000',
+        'uart=uart:0x10000000',
+        display,
+        ...extra,
+      ], board: 'nexys-video'),
+    );
 
 void main() {
   tearDownAll(Simulator.reset);
@@ -54,9 +56,7 @@ void main() {
     test('the dts has the 640x480 rgb565 display', () {
       expect(
         dts,
-        matches(
-          RegExp(r'compatible = "harbor,display";\s*reg = <0x10006000 '),
-        ),
+        matches(RegExp(r'compatible = "harbor,display";\s*reg = <0x10006000 ')),
       );
       expect(dts, contains('harbor,hactive = <640>;'));
       expect(dts, contains('harbor,vactive = <480>;'));
@@ -73,6 +73,42 @@ void main() {
           expect(xdc, contains('PACKAGE_PIN $site'), reason: pin);
           expect(xdc, contains(pin), reason: pin);
         }
+      }
+    });
+  }, timeout: const Timeout(Duration(minutes: 30)));
+
+  group('a nexys-video build with a ps2 host', () {
+    late Directory dir;
+    late String xdc;
+    late String dts;
+
+    setUpAll(() async {
+      dir = Directory.systemTemp.createTempSync('river_nexys_ps2_');
+      final soc = await _nexys(
+        'display=display:0x10006000:out=dvi,memory=sram_2',
+        extra: ['ps2=ps2:0x10005000'],
+      ).buildSoC();
+      await soc.generateAll(dir);
+      xdc = File('${dir.path}/delta_v1.xdc').readAsStringSync();
+      dts = File('${dir.path}/delta_v1.dts').readAsStringSync();
+    });
+
+    tearDownAll(() => dir.deleteSync(recursive: true));
+
+    test('the dts has the ps2 host', () {
+      expect(
+        dts,
+        matches(RegExp(r'compatible = "harbor,ps2";\s*reg = <0x10005000 ')),
+      );
+    });
+
+    test('the ps2 pins are on the board sites', () {
+      for (final (pin, site) in const [
+        ('ps2_clk', 'W17'),
+        ('ps2_data', 'N13'),
+      ]) {
+        expect(xdc, contains('PACKAGE_PIN $site'), reason: pin);
+        expect(xdc, contains(pin), reason: pin);
       }
     });
   }, timeout: const Timeout(Duration(minutes: 30)));
