@@ -36,4 +36,67 @@ void main() {
       throwsArgumentError,
     );
   }, skip: skip);
+
+  test('--revision needs an rc1-n core on an ecp5 target', () async {
+    final cfg = RiverGenIpConfig(
+      name: 'rev_ecp5',
+      cores: ['rc1-f'],
+      interconnect: 'wishbone',
+      clockFrequency: 12000000,
+      target: Target.parse('ecp5:lfe5u-45f:CABGA381'),
+      revision: 1,
+      devices: parseRiverDevices([
+        'sram_1=sram:0x80000000:4K',
+        'uart=uart:0x10000000',
+      ]),
+    );
+    await expectLater(cfg.buildSoC(), throwsArgumentError);
+  });
+
+  test(
+    'an asic SoC has four JTAG pins and the RCP on the TAP',
+    () async {
+      final soc = await _asic(
+        pdk!,
+        'debug-jtag:rcp=true,rcp-depth=16',
+      ).buildSoC();
+      await soc.build();
+      for (final p in ['jtag_tck', 'jtag_tms', 'jtag_tdi']) {
+        expect(soc.tryInput(p), isNotNull, reason: p);
+      }
+      expect(soc.tryOutput('jtag_tdo'), isNotNull);
+      expect(soc.tryInput('jtag_trst'), isNull);
+      expect(soc.inputs.keys.where((n) => n.startsWith('rcp_bscan')), isEmpty);
+      final dts = soc.generateDts();
+      expect(dts, contains('river,jtag-ir = <24>'));
+      expect(dts, contains('river,fifo-depth = <16>'));
+      expect(dts, isNot(contains('river,jtag-chain')));
+      final sv = soc.dumpSystemVerilog();
+      expect(sv, isNot(contains('BSCANE2')));
+      expect(sv, isNot(contains('JTAGG')));
+    },
+    skip: skip,
+    timeout: const Timeout(Duration(minutes: 30)),
+  );
+
+  test(
+    '--revision sets the CHIPID word of the RCP',
+    () async {
+      final cfg = _asic(pdk!, 'debug-jtag:rcp=true', revision: 3);
+      final soc = await cfg.buildSoC();
+      final rcp = soc.peripherals.whereType<RiverCtrlProto>().single;
+      final core = cfg.buildCoreConfig(
+        HarborClockConfig(
+          name: 'sysclk',
+          rate: HarborFixedClockRate(cfg.clockFrequency),
+        ),
+        'rc1-n',
+        hartId: 0,
+      );
+      expect(rcp.chipId, core.impId);
+      expect(rcp.chipId! & 0xff, 3);
+    },
+    skip: skip,
+    timeout: const Timeout(Duration(minutes: 30)),
+  );
 }

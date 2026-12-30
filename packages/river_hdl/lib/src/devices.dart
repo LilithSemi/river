@@ -54,6 +54,11 @@ class RiverDebugJtagDevice extends HarborDevice {
       'rcp-addr',
       doc: 'Base address of the control protocol device.',
     ),
+    HarborDeviceParam.integer(
+      'rcp-depth',
+      doc: 'Bytes in each FIFO of the control protocol device.',
+      min: 2,
+    ),
   ];
 
   @override

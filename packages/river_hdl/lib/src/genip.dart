@@ -846,6 +846,10 @@ class RiverGenIpConfig {
       _firstDeviceOfType('debug-jtag')?.get<int?>('rcp-addr') ??
       riverRcpDefaultAddress;
 
+  /// FIFO depth of the [RiverCtrlProto] device (`debug-jtag:rcp-depth=N`).
+  /// Null selects the device default for the target.
+  int? get rcpDepth => _firstDeviceOfType('debug-jtag')?.get<int?>('rcp-depth');
+
   // --- flash-firmware (derived from a `flash-firmware` device) ---
 
   /// Built-in firmware program baked into flash (the device `program` param).
@@ -1072,6 +1076,9 @@ class RiverGenIpConfig {
             flashFirmwarePath != null)
         ? bootRomBase
         : (memories.isNotEmpty ? memories.first.address! : 0);
+    if (revision != null && coreModel != 'rc1-n') {
+      throw ArgumentError('--revision needs an rc1-n core, got $coreModel');
+    }
     // Use the ECP5 RAM output register for the full core. The five stage
     // decode reads with a latency of 0 or 1 only, so ECP5 keeps one stage.
     if (coreModel == 'rc1-f' &&
@@ -1088,9 +1095,6 @@ class RiverGenIpConfig {
       );
     }
     if (revision != null) {
-      if (coreModel != 'rc1-n') {
-        throw ArgumentError('--revision needs an rc1-n core, got $coreModel');
-      }
       return RiverCoreConfigV1.nano(
         hartId: hartId,
         mmu: mmu,
@@ -2091,13 +2095,16 @@ class RiverGenIpConfig {
     } else if (usbDfu && usbDfuMode == UsbDfuMode.software) {
       _integrateUsbDfuSoftware(soc, busConfig, target);
     }
-    if (enableDebug) _integrateDebugJtag(soc, busConfig, debugCore!, target);
+    final dbg = enableDebug
+        ? _integrateDebugJtag(soc, busConfig, debugCore!, target)
+        : null;
     if (rcpResetRequest != null) {
       _integrateRcp(
         soc,
         busConfig,
         target,
         rcpResetRequest,
+        jtag: target is HarborAsicTarget ? dbg : null,
         chipId: revision == null ? null : coreConfigs.first.impId,
       );
     }
@@ -2246,7 +2253,7 @@ class RiverGenIpConfig {
   /// Wire the JTAG debug subsystem as a second fabric master: connect its
   /// core-facing control ports to the [core]'s `withDebug` ports and expose the
   /// JTAG pins (tck/tms/tdi/tdo/trst_n) as top-level SoC pads.
-  void _integrateDebugJtag(
+  RiverDebugSubsystem _integrateDebugJtag(
     HarborSoC soc,
     WishboneConfig busConfig,
     RiverCore core,
@@ -2259,6 +2266,7 @@ class RiverGenIpConfig {
       fabricKind: fabricKind,
       target: target,
       regError: core.tryOutput('debug_reg_error') != null,
+      rcpChain: enableRcp && target is HarborAsicTarget,
     );
     soc.addMaster(dbg, busInterfaceName: 'bus');
 
@@ -2272,6 +2280,18 @@ class RiverGenIpConfig {
         'jtag_tms',
         'jtag_tdi',
         'jtag_trst',
+        'jtag_tdo',
+      ]) {
+        soc.exposePin(dbg, pin, externalName: pin);
+      }
+    }
+
+    // An ASIC has four JTAG pads and no TRST.
+    if (target is HarborAsicTarget) {
+      for (final pin in const [
+        'jtag_tck',
+        'jtag_tms',
+        'jtag_tdi',
         'jtag_tdo',
       ]) {
         soc.exposePin(dbg, pin, externalName: pin);
@@ -2297,6 +2317,7 @@ class RiverGenIpConfig {
     // JTAGG or Xilinx BSCANE2 on USER1, selected by target) inside the
     // subsystem. OpenOCD reaches it over the config TAP with
     // `riscv use_bscan_tunnel`.
+    return dbg;
   }
 
   /// Adds the [RiverCtrlProto] device on the bus clock. Its `reset_req`
@@ -2322,9 +2343,11 @@ class RiverGenIpConfig {
       busAddressWidth: busConfig.addressWidth,
       busDataWidth: busConfig.dataWidth,
       chipId: chipId,
+      fifoDepth: rcpDepth,
+      jtagIr: jtag == null ? null : RiverDebugSubsystem.rcpIr,
       target: target,
     );
-    addRiverCtrlProto(soc, rcp, resetRequest);
+    addRiverCtrlProto(soc, rcp, resetRequest, jtag: jtag);
   }
 
   /// Integrates the USB DFU subsystem into [soc]: instantiates the subsystem
