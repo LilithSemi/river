@@ -91,10 +91,6 @@ class InOrderPipeline extends RiverCommitPipeline {
     int? fetchLineBytes,
     bool branchTargetBuffer = false,
     bool returnAddressStack = false,
-    // The BTB and the stack predict a target only in these regions, or when
-    // [fetchTranslated] is high.
-    List<HarborPmaRegion> fetchRegions = const [],
-    Logic? fetchTranslated,
     int counterWidth = 32,
     List<String> staticInstructions = const [],
     Logic? mideleg,
@@ -644,8 +640,6 @@ class InOrderPipeline extends RiverCommitPipeline {
         badValid: fetch.output('cut_bad'),
         badPc: fetch.output('cut_bad_pc'),
         clear: lo.fence | lo.xlateFence,
-        translated: opt('fetchTranslated', fetchTranslated) ?? Const(0),
-        fetchRegions: fetchRegions,
       );
       jumpHit <= pred.hit;
       jumpEnd <= pred.end;

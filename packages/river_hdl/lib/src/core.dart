@@ -876,6 +876,9 @@ class RiverCore extends BridgeModule {
       // 0x8aaxxxxx). Fetch page-fault (ifetch_fault) reporting through the icache
       // is still a gap, but a valid mapping (the common case) now translates.
       translateFetch: config.mmu.hasPaging,
+      // A predicted target can be any address, so the MMU stops a fetch
+      // from memory that is not executable.
+      checkFetchExecute: config.branchTargetBuffer,
       tlbFlush: config.mmu.hasPaging ? mmuTlbFlush : null,
       dtlbFlushOnPrivChange: config.mmu.hasPaging ? dtlbFlushOnPriv : null,
       physicalL1: physicalCaches ? l1 : null,
@@ -2423,13 +2426,6 @@ class RiverCore extends BridgeModule {
         fetchLineBytes: null,
         branchTargetBuffer: config.branchTargetBuffer,
         returnAddressStack: config.returnAddressStack,
-        fetchRegions: config.mmu.pma.regions,
-        // A fetch below M-mode with satp not bare goes through the page
-        // tables, and the MMU faults on a page that is not executable.
-        fetchTranslated: config.mmu.hasPaging
-            ? ~mode.eq(Const(PrivilegeMode.machine.id, width: 3)) &
-                  satpModeWire.neq(0)
-            : null,
         staticInstructions: staticInstructions,
         mideleg: csrs?.mideleg,
         medeleg: csrs?.medeleg,

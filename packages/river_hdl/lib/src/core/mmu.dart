@@ -104,6 +104,9 @@ class RiverMmu extends Module {
     // the page table (X-permission + U-bit fetch rule, faulting to ifetch_fault).
     // Defaults off until the fetch consumer wires ifetch_fault to cause 12.
     bool translateFetch = false,
+    // Checks the physical address of each fetch against the PMA execute
+    // attribute.
+    bool checkFetchExecute = false,
     // Pulsed when the core executes sfence.vma (or fence.i, which over-flushes
     // harmlessly): invalidates the single-entry fetch TLB so a page-table edit
     // that does not change satp is observed by the next fetch.
@@ -835,6 +838,25 @@ class RiverMmu extends Module {
               dportAddr.neq(dportAddr.getRange(0, entry.$2).signExtend(xlen));
         }
       }
+    }
+
+    // A fetch from a region that is not executable, or from no region, ends
+    // as an access fault with no bus access. A config with no PMA regions
+    // has no check.
+    if (checkFetchExecute && mmuConfig.pma.regions.isNotEmpty) {
+      Logic executable = Const(0);
+      for (final region in mmuConfig.pma.regions) {
+        if (region.executable && region.size > 0) {
+          executable |= riverAddressInRange(adrR, region.start, region.size);
+        }
+      }
+      blockedRead =
+          blockedRead |
+          (cycR &
+                  arbState.eq(2) &
+                  ~executable &
+                  (hasPaging ? ~walking : Const(1)))
+              .named('blockedFetch');
     }
 
     // Each table entry of a walk loads the fill fields. The last load is the
