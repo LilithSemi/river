@@ -39,6 +39,19 @@ void main() {
     );
   }, skip: skip);
 
+  test('rcp=true on an asic target without --revision throws', () async {
+    await expectLater(
+      _asic(pdk!, 'debug-jtag:rcp=true').buildSoC(),
+      throwsA(
+        isA<ArgumentError>().having(
+          (e) => e.toString(),
+          'message',
+          contains('--revision'),
+        ),
+      ),
+    );
+  }, skip: skip);
+
   test('--revision needs an rc1-n core on an ecp5 target', () async {
     final cfg = RiverGenIpConfig(
       name: 'rev_ecp5',
@@ -61,6 +74,7 @@ void main() {
       final soc = await _asic(
         pdk!,
         'debug-jtag:rcp=true,rcp-depth=16,resethalt=true',
+        revision: 1,
       ).buildSoC();
       await soc.build();
       for (final p in ['jtag_tck', 'jtag_tms', 'jtag_tdi']) {

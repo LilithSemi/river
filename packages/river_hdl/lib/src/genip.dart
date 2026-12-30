@@ -1461,6 +1461,12 @@ class RiverGenIpConfig {
       fullAddress: coreConfigs.any((c) => c.hasHypervisor),
     );
     final target = buildTarget();
+    if (enableRcp && target is HarborAsicTarget && revision == null) {
+      throw ArgumentError(
+        'debug-jtag:rcp=true on an ASIC target needs --revision, else the '
+        'GDS has no CHIPID word',
+      );
+    }
     final rcpResetRequest = enableRcp ? Logic(name: 'rcp_reset_request') : null;
 
     // The PLIC context plan: one context per privilege level that claims
