@@ -2120,10 +2120,66 @@ class RiverGenIpConfig {
         chipId: revision == null ? null : coreConfigs.first.impId,
       );
     }
+    soc.addDocSection(_processorSection(coreConfigs));
     if (probe) return soc;
     finishFabric();
 
     return soc;
+  }
+
+  /// The processor chapter of the manual: the core, its caches and the
+  /// target that the build is for.
+  HarborDocSection _processorSection(List<RiverCoreConfig> configs) {
+    final c = configs.first;
+    String cache(HarborCacheConfig? k, String policy) => k == null
+        ? 'none'
+        : '${k.size ~/ 1024} KiB, direct mapped, ${k.lineSize}-byte lines'
+              '$policy';
+    final t = effectiveTarget;
+    final toolchain = switch (t) {
+      FpgaTarget(vivado: true) => 'Vivado',
+      FpgaTarget(vendor: 'spartan7') => 'openXC7 (yosys and nextpnr)',
+      FpgaTarget() => 'yosys and nextpnr',
+      AsicTarget() => 'OpenROAD',
+      _ => 'simulation',
+    };
+    final part = switch (t) {
+      FpgaTarget(:final device, :final package, :final speedGrade) =>
+        '$device $package${speedGrade == null ? '' : ' speed grade $speedGrade'}',
+      AsicTarget(:final pdk, :final variant) => '$pdk $variant',
+      _ => 'none',
+    };
+    final modes = [
+      'machine',
+      if (c.hasSupervisor) 'supervisor',
+      if (c.hasUser) 'user',
+    ];
+    return HarborDocSection(
+      title: 'Processor',
+      text:
+          'The ${coreDisplayName(cores.first)} core runs at '
+          '${clockFrequency / 1e6} MHz. The table gives the configuration that '
+          'this manual describes.',
+      rows: [
+        ('Core', coreDisplayName(cores.first)),
+        ('Harts', '${configs.length}'),
+        ('ISA', c.isa.dtIsaString),
+        ('mimpid', '0x${c.impId.toRadixString(16)}'),
+        ('Pipeline', '${c.pipelineStages.name} stage, in order'),
+        ('Privilege modes', modes.join(', ')),
+        ('Paging', c.mmu.hasPaging ? 'Sv39' : 'none'),
+        ('Performance counters', '${c.hpmCounters}'),
+        ('L1 instruction cache', cache(c.l1cache?.i, '')),
+        (
+          'L1 data cache',
+          cache(c.l1cache?.d, ', write-through, no write allocate'),
+        ),
+        ('Core clock', '${clockFrequency / 1e6} MHz'),
+        ('Target', part),
+        if (boardName != null) ('Board', boardName!),
+        ('Toolchain', toolchain),
+      ],
+    );
   }
 
   /// The device tree geometry of an L1 cache, or null with no cache.
