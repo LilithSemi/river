@@ -7,7 +7,7 @@ on:
     branches:
       - master
     tags:
-      - "*"
+      - "v[0-9]*"
 
 jobs:
   list:
@@ -17,6 +17,7 @@ jobs:
       contents: write
     outputs:
       presets: ${{ steps.eval.outputs.presets }}
+      tag: ${{ steps.release.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/determinate-nix-action@v3
@@ -26,13 +27,38 @@ jobs:
             'p: map (n: builtins.substring 0 (builtins.stringLength n - 10) n)
               (builtins.filter (n: builtins.match ".*-datasheet" n != null) (builtins.attrNames p))')
           echo "presets=$presets" >> "$GITHUB_OUTPUT"
-      - name: Make the release of the tag
-        if: startsWith(github.ref, 'refs/tags/')
+      # A push to master gets a prerelease named by its flakever version. A
+      # tag that a person pushes gets a full release. The release stays a
+      # draft until every PDF is on it.
+      - id: release
+        if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes ""
+          set -eu
+          if [ "$GITHUB_REF" = refs/heads/master ]; then
+            tag=$(nix eval --raw .#packages.aarch64-linux.default.version)
+            remote=$(git ls-remote --tags origin "refs/tags/$tag" | awk '{ print $1 }')
+            if [ -n "$remote" ] && [ "$remote" != "$GITHUB_SHA" ]; then
+              echo "::error::the tag $tag points at $remote, not $GITHUB_SHA" >&2
+              exit 1
+            fi
+            if [ -z "$remote" ]; then
+              git tag "$tag" "$GITHUB_SHA"
+              git push origin "refs/tags/$tag"
+            fi
+            flags="--prerelease"
+          else
+            tag=$GITHUB_REF_NAME
+            flags="--verify-tag"
+          fi
+          draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
+          case "$draft" in
+            "") gh release create "$tag" --draft $flags --title "$tag" --notes "" ;;
+            true) echo "the draft release of $tag exists" ;;
+            false) echo "the release of $tag is published, so it stays as it is"; exit 0 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   datasheet:
     needs: list
@@ -53,9 +79,31 @@ jobs:
         with:
           name: ${{ matrix.preset }}-datasheet
           path: result/${{ matrix.preset }}.pdf
-      # A tag gives each PDF a fixed public URL on its release.
-      - name: Attach the manual to the release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Attach the manual to the draft release
+        if: needs.list.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" result/${{ matrix.preset }}.pdf --clobber
+        run: gh release upload "${{ needs.list.outputs.tag }}" result/${{ matrix.preset }}.pdf --clobber
+
+  # Old releases are never deleted, so a published datasheet link stays good.
+  publish:
+    needs: [list, datasheet]
+    if: needs.list.outputs.tag != ''
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "${{ needs.list.outputs.tag }}" --repo "$GITHUB_REPOSITORY" --draft=false
+      - name: Rebuild the documentation site
+        env:
+          HOOK: ${{ secrets.NETLIFY_BUILD_HOOK }}
+        run: |
+          set -eu
+          if [ -z "${HOOK:-}" ]; then
+            echo "no NETLIFY_BUILD_HOOK is set"
+            exit 0
+          fi
+          curl -fsS -X POST -d '{}' "$HOOK" > /dev/null
