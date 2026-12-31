@@ -479,6 +479,7 @@ class AsicTarget extends Target {
           ports: pads.ports(),
           library: library,
           overrides: pads.ring(),
+          rule: pads.powerRule,
           slot: slot,
         );
       } on ArgumentError catch (e) {
@@ -604,8 +605,11 @@ class RiverGenIpConfig {
   final String? maskromPath;
   final String? pdkRoot;
 
-  /// ASIC pad table rows, `name:kind:edge:position[:width]`.
+  /// ASIC pad table rows, `name[[bit]]:kind:edge:position[:width[:enable]]`.
   final List<String> pads;
+
+  /// Signal pads on a side for each more I/O supply pair of the pad ring.
+  final int padIoPairSignals;
 
   /// Fab slot of the pad ring, for example `1x1`.
   final String? fabSlot;
@@ -662,6 +666,7 @@ class RiverGenIpConfig {
     this.maskromPath,
     this.pdkRoot,
     this.pads = const [],
+    this.padIoPairSignals = 8,
     this.fabSlot,
     this.bootProgram,
     this.enableMmu = true,
@@ -1358,7 +1363,7 @@ class RiverGenIpConfig {
     pins: fpgaPinMap,
     pdkRoot: pdkRoot,
     pads: effectiveTarget is AsicTarget && pads.isNotEmpty
-        ? RiverPadTable.parse(pads)
+        ? RiverPadTable.parse(pads, ioPairSignals: padIoPairSignals)
         : null,
     fabSlot: effectiveTarget is AsicTarget ? fabSlot : null,
   );

@@ -91,7 +91,15 @@ Future<void> main(List<String> arguments) async {
       'pdk-root',
       help: 'PDK installation root (required for ASIC targets)',
     )
-    ..addMultiOption('pad', help: 'ASIC pad: name:kind:edge:position[:width]')
+    ..addMultiOption(
+      'pad',
+      help: 'ASIC pad: name[[bit]]:kind:edge:position[:width[:enable]]',
+    )
+    ..addOption(
+      'pad-io-pair-signals',
+      help: 'Signal pads on a pad ring side for each more I/O supply pair',
+      defaultsTo: '8',
+    )
     ..addOption('fab-slot', help: 'Fab slot for the pad ring, for example 1x1')
     ..addMultiOption(
       'pin',
@@ -259,6 +267,7 @@ Future<void> main(List<String> arguments) async {
     pdkRoot: args.option('pdk-root'),
     pads: args.multiOption('pad'),
     fabSlot: args.option('fab-slot'),
+    padIoPairSignals: int.parse(args.option('pad-io-pair-signals')!),
     bootProgram: args.option('boot-program'),
     ddrSingleWord: args.flag('ddr-single-word'),
     fabricPipeline: args.option('fabric-pipeline') == null
