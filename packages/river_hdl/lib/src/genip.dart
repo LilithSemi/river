@@ -1142,6 +1142,11 @@ class RiverGenIpConfig {
     }
 
     final config = build(mmuWith(buildPmaConfig()));
+    // An MCU core has no L1 and no trap CSRs, so PMA regions only add the
+    // misaligned load unit.
+    if (config.type == RiverCoreType.mcu) {
+      return build(mmuWith(const HarborPmaConfig()));
+    }
     // A BTB core checks the execute attribute of each fetch, so the boot ROM
     // needs an executable region. Only BTB cores built outside the presets
     // reach this.
