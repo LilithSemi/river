@@ -2018,7 +2018,8 @@ class RiverCore extends BridgeModule {
       final useXilinxRom =
           target is HarborFpgaTarget &&
           (target.vendor == HarborFpgaVendor.openXc7 ||
-              target.vendor == HarborFpgaVendor.vivado);
+              target.vendor == HarborFpgaVendor.vivado ||
+              target.vendor == HarborFpgaVendor.ice40);
 
       if (useEbrRom) {
         final rom = Ecp5InitRom(
@@ -2145,7 +2146,8 @@ class RiverCore extends BridgeModule {
       final useXilinxRom =
           target is HarborFpgaTarget &&
           (target.vendor == HarborFpgaVendor.openXc7 ||
-              target.vendor == HarborFpgaVendor.vivado);
+              target.vendor == HarborFpgaVendor.vivado ||
+              target.vendor == HarborFpgaVendor.ice40);
 
       if (useEbrRom) {
         final rom = Ecp5InitRom(
