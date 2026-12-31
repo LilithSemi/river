@@ -25,6 +25,10 @@ void main() {
         'a:power:south:1',
         'a:output:south:x',
         'a:output:south:1:0',
+        'a:output:south:1:1:dir',
+        'a:bidir:south:1:1:',
+        'a[x]:output:south:1',
+        'a[]:output:south:1',
       ]) {
         expect(() => RiverPad.parse(s), throwsFormatException, reason: s);
       }
@@ -68,6 +72,70 @@ void main() {
       expect(ports.single.outputEnable, 'spi_io_oe');
       expect(ports.single.inputName, 'spi_io_in');
       expect(ports.single.width, 4);
+    });
+    test('a bidir pad can name its enable port', () {
+      final p = RiverPad.parse('gpio_gpio:bidir:east:0:32:dir');
+      expect(p.corePorts, ['gpio_gpio_out', 'gpio_gpio_dir', 'gpio_gpio_in']);
+      expect(RiverPadTable([p]).ports().single.outputEnable, 'gpio_gpio_dir');
+    });
+    test('slices of one port join into one pad port', () {
+      final t = RiverPadTable.parse([
+        'gpio_gpio[0]:bidir:east:0:20:dir',
+        'gpio_gpio[20]:bidir:north:5:12:dir',
+      ]);
+      expect(t.check(), isEmpty);
+      final port = t.ports().single;
+      expect(port.name, 'gpio_gpio');
+      expect(port.width, 32);
+      expect(port.outputEnable, 'gpio_gpio_dir');
+      expect(t.ring().pads.map((p) => p.signalName), [
+        for (var b = 0; b < 32; b++) 'gpio_gpio[$b]',
+      ]);
+      expect(t.ring().pads[20].edge, HarborIoPadEdge.north);
+      expect(t.ring().pads[20].position, 5);
+      expect(
+        t.checkTop(['gpio_gpio_out', 'gpio_gpio_dir', 'gpio_gpio_in']),
+        isEmpty,
+      );
+    });
+    test('slices with a gap or an overlap are an issue', () {
+      expect(
+        RiverPadTable.parse([
+          'g[0]:output:east:0:4',
+          'g[5]:output:east:8:2',
+        ]).check(),
+        contains(contains('g bits 4 to 4 have no pad')),
+      );
+      expect(
+        RiverPadTable.parse([
+          'g[0]:output:east:0:4',
+          'g[3]:output:east:8:2',
+        ]).check(),
+        contains(contains('g bit 3 is in the pad table twice')),
+      );
+    });
+    test('slices of one port must agree on the kind', () {
+      expect(
+        RiverPadTable.parse([
+          'g[0]:output:east:0:4',
+          'g[4]:input:east:8:2',
+        ]).check(),
+        contains(contains('g slices differ in kind or enable')),
+      );
+    });
+    test('the power rule takes the io pair spacing', () {
+      expect(
+        RiverPadTable.parse([
+          'clk:clock:west:5',
+        ], ioPairSignals: 16).powerRule.signalPadsPerExtraIoPair,
+        16,
+      );
+      expect(
+        RiverPadTable.parse([
+          'clk:clock:west:5',
+        ]).powerRule.signalPadsPerExtraIoPair,
+        8,
+      );
     });
     test('the ring pins each port at its site', () {
       final ring = RiverPadTable.parse(['uart_tx:output:south:3']).ring();
