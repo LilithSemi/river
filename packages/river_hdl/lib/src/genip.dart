@@ -1515,6 +1515,7 @@ class RiverGenIpConfig {
 
     final soc = HarborSoC(
       name: name,
+      displayName: displayName,
       model: displayName,
       manufacturer: 'Lilith Semiconductor',
       compatible: 'lilith,${name.replaceAll('_', '-')}',

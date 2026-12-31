@@ -31,6 +31,7 @@ void main() {
   test('the processor chapter gives the core, caches and target', () async {
     final soc = await _config().buildSoC();
     final rows = _rows(soc);
+    expect(soc.docFacts().title, 'Estuary V1');
     expect(rows['Core'], 'River RC1.f');
     expect(rows['Harts'], '1');
     expect(rows['ISA'], startsWith('rv64imafdc'));
