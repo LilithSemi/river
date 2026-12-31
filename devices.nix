@@ -405,10 +405,7 @@ in
       // {
         socName = "stream_v1_lite";
         target = "ice40:up5k:sg48";
-        memories = [
-          "flash_0=flash:0x20000000:16M"
-          "sram_1=sram:0x80000000:128K"
-        ];
+        memories = [ "sram=sram:0x80000000:128K" ];
         # No PLIC: this board has no routed interrupt sources and the unused
         # 32-source arbiter costs ~900 cells of the up5k. The CLINT covers the
         # timer.
