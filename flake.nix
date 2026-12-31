@@ -16,7 +16,19 @@
     };
     openxc7.url = "github:openXC7/toolchain-nix";
     finix.url = "github:finix-community/finix";
-    puredarwin.url = "git+https://github.com/PureDarwin/PureDarwin?shallow=1&submodules=1";
+    puredarwin = {
+      url = "git+https://github.com/PureDarwin/PureDarwin?shallow=1&submodules=1";
+      # PureDarwin gives these two as paths in its own tree, and a lock
+      # resolves them in this tree, so CI cannot find them.
+      inputs.corecrypto-src = {
+        url = "github:Vali0004/corecrypto/4188956490b8a85cf5163ffc22c0e58b12f519b5";
+        flake = false;
+      };
+      inputs.pd-sb-key = {
+        url = "github:PureDarwin/PureDarwin/88ed6a6069b28f8f06aabf3e61f2d757389d65d1?dir=nix/secureboot/no-key";
+        flake = false;
+      };
+    };
     weir = {
       url = "git+https://git.lilithsemi.com/LilithSemi/weir";
       inputs = {

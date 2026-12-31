@@ -24,16 +24,19 @@
     "corecrypto-src": {
       "flake": false,
       "locked": {
-        "path": "./external/corecrypto",
-        "type": "path"
+        "lastModified": 1797056497,
+        "narHash": "sha256-GLi78Hbx875fr/WaSmThD7ohOXIigOLI4TjC4pwx8Qo=",
+        "owner": "Vali0004",
+        "repo": "corecrypto",
+        "rev": "4188956490b8a85cf5163ffc22c0e58b12f519b5",
+        "type": "github"
       },
       "original": {
-        "path": "./external/corecrypto",
-        "type": "path"
-      },
-      "parent": [
-        "puredarwin"
-      ]
+        "owner": "Vali0004",
+        "repo": "corecrypto",
+        "rev": "4188956490b8a85cf5163ffc22c0e58b12f519b5",
+        "type": "github"
+      }
     },
     "finix": {
       "locked": {
@@ -328,16 +331,21 @@
     "pd-sb-key": {
       "flake": false,
       "locked": {
-        "path": "./nix/secureboot/no-key",
-        "type": "path"
+        "dir": "nix/secureboot/no-key",
+        "lastModified": 1798399834,
+        "narHash": "sha256-3lau6JeZ7aImSa2IQ52okWvD/2dhJCGIxKj48iz0i9k=",
+        "owner": "PureDarwin",
+        "repo": "PureDarwin",
+        "rev": "88ed6a6069b28f8f06aabf3e61f2d757389d65d1",
+        "type": "github"
       },
       "original": {
-        "path": "./nix/secureboot/no-key",
-        "type": "path"
-      },
-      "parent": [
-        "puredarwin"
-      ]
+        "dir": "nix/secureboot/no-key",
+        "owner": "PureDarwin",
+        "repo": "PureDarwin",
+        "rev": "88ed6a6069b28f8f06aabf3e61f2d757389d65d1",
+        "type": "github"
+      }
     },
     "puredarwin": {
       "inputs": {
