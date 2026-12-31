@@ -9,11 +9,44 @@ const log = std.log.scoped(.mpsse);
 pub const vendor_id = 0x0403;
 pub const product_id = 0x6010;
 
-const interface = 0;
-const ep_out = 0x02;
-const ep_in = 0x81;
-// FTDI vendor requests address channel A as index 1.
-const channel_index = 1;
+/// The FT2232H channel that carries JTAG. The Nexys Video adapter uses B.
+pub const Port = enum {
+    a,
+    b,
+
+    fn interface(port: Port) u8 {
+        return @backingInt(port);
+    }
+
+    // FTDI vendor requests address channel A as index 1.
+    fn index(port: Port) u16 {
+        return @as(u16, @backingInt(port)) + 1;
+    }
+
+    fn epOut(port: Port) u8 {
+        return 0x02 + 2 * @as(u8, @backingInt(port));
+    }
+
+    fn epIn(port: Port) u8 {
+        return 0x81 + 2 * @as(u8, @backingInt(port));
+    }
+
+    // Channel B on Digilent adapters also drives bits 5 and 6 high, as
+    // openFPGALoader digilent_b.
+    fn lowValue(port: Port) u8 {
+        return switch (port) {
+            .a => low_value,
+            .b => 0xe8,
+        };
+    }
+
+    fn lowDir(port: Port) u8 {
+        return switch (port) {
+            .a => low_dir,
+            .b => 0xeb,
+        };
+    }
+};
 
 const request_out = 0x40;
 const sio_reset = 0x00;
@@ -184,16 +217,18 @@ pub fn timeoutFor(cmds_len: usize, tck_hz: u32) u32 {
 
 pub const Mpsse = struct {
     dev: usbdevfs.Device,
+    port: Port,
     packet_size: usize,
     tck_hz: u32,
 
-    /// Opens the FT2232H with this serial string and sets channel A to JTAG
-    /// at `tck_khz` or the next lower rate.
-    pub fn open(serial: []const u8, tck_khz: u32) Error!Mpsse {
+    /// Opens the FT2232H with this serial string and sets `port` to JTAG at
+    /// `tck_khz` or the next lower rate.
+    pub fn open(serial: []const u8, port: Port, tck_khz: u32) Error!Mpsse {
         const divisor = try divisorFor(tck_khz);
         const found = try usbdevfs.find(vendor_id, product_id, serial);
         var self: Mpsse = .{
-            .dev = try usbdevfs.Device.open(found.path(), interface),
+            .dev = try usbdevfs.Device.open(found.path(), port.interface()),
+            .port = port,
             .packet_size = if (found.high_speed) 512 else 64,
             .tck_hz = max_tck_khz * 1000 / (@as(u32, divisor) + 1),
         };
@@ -216,7 +251,7 @@ pub const Mpsse = struct {
             cmds.opcode(value);
         }
         cmds.setDivisor(divisor);
-        cmds.setLow(low_value, low_dir);
+        cmds.setLow(port.lowValue(), port.lowDir());
         cmds.setHigh(0, 0);
         try self.transfer(cmds.bytes(), &.{});
         return self;
@@ -229,14 +264,14 @@ pub const Mpsse = struct {
     }
 
     fn vendor(self: *Mpsse, request: u8, value: u16) Error!void {
-        _ = try self.dev.control(request_out, request, value, channel_index, &.{}, usb_timeout_ms);
+        _ = try self.dev.control(request_out, request, value, self.port.index(), &.{}, usb_timeout_ms);
     }
 
     fn write(self: *Mpsse, cmds: []const u8, timeout_ms: u32) Error!void {
         var sent: usize = 0;
         for (0..16) |_| {
             if (sent == cmds.len) return;
-            sent += try self.dev.bulkOut(ep_out, cmds[sent..], timeout_ms);
+            sent += try self.dev.bulkOut(self.port.epOut(), cmds[sent..], timeout_ms);
         }
         return error.Timeout;
     }
@@ -245,7 +280,7 @@ pub const Mpsse = struct {
     fn readSome(self: *Mpsse, raw: *[4096]u8, timeout_ms: u32) Error!?[]u8 {
         // An empty read comes back after one latency period.
         for (0..timeout_ms / latency_ms + 1) |_| {
-            const n = try self.dev.bulkIn(ep_in, raw, timeout_ms);
+            const n = try self.dev.bulkIn(self.port.epIn(), raw, timeout_ms);
             const data = try stripStatus(raw[0..n], self.packet_size);
             if (data.len != 0) return data;
         }

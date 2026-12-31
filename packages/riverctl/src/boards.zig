@@ -4,6 +4,7 @@
 //!
 //! `jtag-ir=N` puts the RCP on instruction N of the River ASIC TAP, and
 //! `bus-khz=N` gives the SoC bus clock that the TAP samples TCK on.
+//! `channel=b` puts JTAG on FTDI channel B, as on the Nexys Video.
 
 const std = @import("std");
 const rcp_link = @import("rcp_link");
@@ -12,6 +13,7 @@ pub const Entry = struct {
     serial: []const u8,
     jtag_ir: ?u5 = null,
     bus_khz: ?u32 = null,
+    port: ?rcp_link.Port = null,
 };
 
 /// The entry for `name`, or null. The result points into `text`.
@@ -29,6 +31,8 @@ pub fn lookup(text: []const u8, name: []const u8) error{BadEntry}!?Entry {
             const value = field[eq + 1 ..];
             if (std.mem.eql(u8, key, "jtag-ir")) {
                 entry.jtag_ir = std.fmt.parseInt(u5, value, 0) catch return error.BadEntry;
+            } else if (std.mem.eql(u8, key, "channel")) {
+                entry.port = std.meta.stringToEnum(rcp_link.Port, value) orelse return error.BadEntry;
             } else if (std.mem.eql(u8, key, "bus-khz")) {
                 const khz = std.fmt.parseInt(u32, value, 10) catch return error.BadEntry;
                 if (khz < rcp_link.min_bus_khz) return error.BadEntry;
@@ -102,4 +106,10 @@ test "tablePath prefers XDG_CONFIG_HOME then HOME" {
     defer testing.allocator.free(c);
     try testing.expectEqualStrings("/h/.config/riverctl/boards", c);
     try testing.expectError(error.NoConfigDir, tablePath(testing.allocator, null, null));
+}
+
+test "lookup reads the ftdi channel" {
+    const entry = (try lookup("nexys SERIAL-N channel=b\n", "nexys")).?;
+    try testing.expectEqual(@as(?rcp_link.Port, .b), entry.port);
+    try testing.expectError(error.BadEntry, lookup("b S channel=c\n", "b"));
 }

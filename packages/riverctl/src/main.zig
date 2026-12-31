@@ -37,6 +37,7 @@ pub const usage =
     \\                  (0x18 on Stream), not a BSCANE2 user chain
     \\  --bus-khz N     SoC bus clock in kHz. The ASIC TAP needs TCK at most
     \\                  1/8 of it. Without it the limit is 1500 kHz
+    \\  --channel a|b  FTDI channel of the JTAG adapter (default a, b on the Nexys Video)
     \\  --dtb FILE      take the TAP from the river,ctrl-proto node in FILE
     \\  --timeout-scale X  multiply every reply timeout by X (default 1), for slow boards
     \\  --net           start Ethernet over JTAG, then run the command over TCP
@@ -80,6 +81,7 @@ const Options = struct {
     tck_khz: ?u32 = null,
     jtag_ir: ?u5 = null,
     bus_khz: ?u32 = null,
+    port: ?rcp_link.Port = null,
     dtb: ?[]const u8 = null,
     timeout_scale: f64 = 1,
     /// Run the command over TCP after a NET_UP over JTAG.
@@ -141,6 +143,10 @@ fn parseArgs(args: []const []const u8) ParseError!Options {
             const khz = std.fmt.parseInt(u32, args[i], 10) catch return error.BadNumber;
             if (khz < rcp_link.min_bus_khz) return error.BadNumber;
             options.bus_khz = khz;
+        } else if (std.mem.eql(u8, arg, "--channel")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            options.port = std.meta.stringToEnum(rcp_link.Port, args[i]) orelse return error.BadNumber;
         } else if (std.mem.eql(u8, arg, "--dtb")) {
             i += 1;
             options.dtb = if (i < args.len) args[i] else return error.MissingValue;
@@ -325,7 +331,10 @@ fn run(init: std.process.Init, options: Options, out: *std.Io.Writer) !bool {
         return e;
     };
 
-    var link = try rcp_link.Link.open(gpa, board.serial, chain, .{ .tck_khz = tck_khz });
+    var link = try rcp_link.Link.open(gpa, board.serial, chain, .{
+        .tck_khz = tck_khz,
+        .port = options.port orelse board.port orelse .a,
+    });
     defer link.close();
     var client: client_mod.Client(rcp_link.Link) = try .init(gpa, &link);
     defer client.deinit();

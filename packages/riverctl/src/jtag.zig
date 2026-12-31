@@ -168,8 +168,8 @@ pub const Tap = struct {
     // A recovery that failed leaves the TAP state unknown until reopen.
     failed: bool = false,
 
-    pub fn open(alloc: std.mem.Allocator, serial: []const u8, tck_khz: u32, ir_len: u3) Error!Tap {
-        var dev: mpsse.Mpsse = try .open(serial, tck_khz);
+    pub fn open(alloc: std.mem.Allocator, serial: []const u8, port: mpsse.Port, tck_khz: u32, ir_len: u3) Error!Tap {
+        var dev: mpsse.Mpsse = try .open(serial, port, tck_khz);
         errdefer dev.close();
         const cmd_len = Commands.capacityFor(max_scans * dr32_cmd_len + 1, dev.packet_size);
         const cmd_buf = try alloc.alloc(u8, cmd_len);

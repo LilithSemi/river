@@ -223,6 +223,8 @@ pub fn Channel(comptime Scanner: type) type {
 pub const Chain = jtag.Chain;
 
 /// A bus clock below this gives no TCK rate on the ASIC TAP.
+pub const Port = mpsse.Port;
+
 pub const min_bus_khz = 8;
 
 /// The bus clock that the limit assumes when none is known.
@@ -237,6 +239,7 @@ pub fn asicMaxTckKhz(bus_khz: ?u32) u32 {
 
 pub const Options = struct {
     tck_khz: u32 = mpsse.max_tck_khz,
+    port: mpsse.Port = .a,
 };
 
 pub const Link = struct {
@@ -253,7 +256,7 @@ pub const Link = struct {
         const rx_buf = try alloc.alloc(u8, rx_capacity);
         errdefer alloc.free(rx_buf);
 
-        var tap: jtag.Tap = try .open(alloc, serial, options.tck_khz, chain.irLen());
+        var tap: jtag.Tap = try .open(alloc, serial, options.port, options.tck_khz, chain.irLen());
         errdefer tap.close();
         const idcode = try tap.readIdcode(chain.idcodeIr());
         switch (chain) {
