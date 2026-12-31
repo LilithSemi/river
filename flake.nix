@@ -180,10 +180,7 @@
             ];
           };
 
-          treefmt.programs = {
-            dart-format.enable = true;
-            nixfmt.enable = true;
-          };
+          treefmt.imports = [ ./treefmt.nix ];
 
           # PDKs (sky130-pdk, gf180mcu-pdk) come from asix's overlay, applied
           # above in _module.args.pkgs.
