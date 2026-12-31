@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -583,6 +584,14 @@ class RiverGenIpConfig {
   /// ID word. Null gives revision 0 and no chip ID word.
   final int? revision;
 
+  /// The build version that the boot ROM records after its program, see
+  /// [withBuildVersion]. The nix builds give the flakever version.
+  final String buildVersion;
+
+  /// The store path of the generated IP, recorded after [buildVersion]. Empty
+  /// outside nix.
+  final String buildPath;
+
   const RiverGenIpConfig({
     required this.name,
     required this.cores,
@@ -607,6 +616,8 @@ class RiverGenIpConfig {
     this.addressWidthOverride,
     this.fabricPipeline,
     this.revision,
+    this.buildVersion = 'unknown',
+    this.buildPath = '',
   });
 
   /// A program image for the boot ROM, in place of a built-in boot program.
@@ -1879,12 +1890,13 @@ class RiverGenIpConfig {
       final bootBin = bootImage != null
           ? Uint8List.fromList(bootImage!)
           : await _buildBootProgram(primaryConfig);
+      final romBin = withBuildVersion(bootBin, buildVersion, path: buildPath);
       soc.addPeripheral(
         HarborMaskRom(
           fabricKind: fabricKind,
           baseAddress: primaryConfig.resetVector,
           initialData: _padToPowerOfTwo(
-            _bytesToWords(bootBin, busConfig.dataWidth ~/ 8),
+            _bytesToWords(romBin, busConfig.dataWidth ~/ 8),
             busConfig.dataWidth ~/ 8,
           ),
           dataWidth: busConfig.dataWidth,
@@ -1902,12 +1914,17 @@ class RiverGenIpConfig {
       // into the boot ROM.
       final primaryConfig = coreConfigs.first;
       final maskromBin = await _buildMaskrom(primaryConfig, busConfig);
+      final romBin = withBuildVersion(
+        maskromBin,
+        buildVersion,
+        path: buildPath,
+      );
       soc.addPeripheral(
         HarborMaskRom(
           fabricKind: fabricKind,
           baseAddress: primaryConfig.resetVector,
           initialData: _padToPowerOfTwo(
-            _bytesToWords(maskromBin, busConfig.dataWidth ~/ 8),
+            _bytesToWords(romBin, busConfig.dataWidth ~/ 8),
             busConfig.dataWidth ~/ 8,
           ),
           dataWidth: busConfig.dataWidth,
@@ -3012,23 +3029,7 @@ class RiverGenIpConfig {
           (m) => m.type != 'flash',
           orElse: () => flash,
         );
-        // Boot banner, e.g. "River maskrom (RC1.f, Delta V1), jumping to FSBL
-        // in flash". The core id "rc1-f" reads as "RC1.f" (uppercase the RC1
-        // stem, keep the variant suffix) and the SoC name "delta_v1" reads as
-        // "Delta V1" (title-case each underscore-word).
-        final coreParts = cores.first.split('-');
-        final coreName = [
-          coreParts.first.toUpperCase(),
-          ...coreParts.skip(1),
-        ].join('.');
-        final socDisplay = name
-            .split('_')
-            .map(
-              (w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1)}',
-            )
-            .join(' ');
-        final banner =
-            'River maskrom ($coreName, $socDisplay), jumping to FSBL in flash\r\n';
+        final banner = bootBanner(['Jumping to FSBL in flash...']);
         program = RiverMaskrom(
           RiverMaskromConfig(
             isa: coreConfig.isa,
@@ -3053,6 +3054,58 @@ class RiverGenIpConfig {
     }
     await program.build();
     return Uint8List.fromList(program.generateBinary());
+  }
+
+  /// The boot ROM banner: "River maskrom (RC1.f, Delta V1)", the build
+  /// version, the store path when there is one, then [steps], one line each.
+  /// The core id "rc1-f" reads as "RC1.f" and the SoC name "delta_v1" as
+  /// "Delta V1".
+  String bootBanner(List<String> steps) {
+    final coreParts = cores.first.split('-');
+    final coreName = [
+      coreParts.first.toUpperCase(),
+      ...coreParts.skip(1),
+    ].join('.');
+    final socDisplay = name
+        .split('_')
+        .map((w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1)}')
+        .join(' ');
+    return [
+      'River maskrom ($coreName, $socDisplay)',
+      'Version: $buildVersion',
+      if (buildPath.isNotEmpty) 'Path: $buildPath',
+      ...steps,
+    ].map((l) => '$l\r\n').join();
+  }
+
+  /// The magic in front of the build version record.
+  static const buildVersionMagic = 'RIVERVER';
+
+  /// Gives [image] with the build version record after it, on an 8 byte
+  /// boundary: [buildVersionMagic], then [version] and [path], each as a
+  /// length byte, the ASCII text and a zero byte, padded to 8 bytes. An empty
+  /// [path] has length 0. A reader finds the record by its magic.
+  static Uint8List withBuildVersion(
+    Uint8List image,
+    String version, {
+    String path = '',
+  }) {
+    final out = BytesBuilder()
+      ..add(image)
+      ..add(List.filled(-image.length % 8, 0))
+      ..add(ascii.encode(buildVersionMagic));
+    for (final (name, value) in [('version', version), ('path', path)]) {
+      final text = ascii.encode(value);
+      if (text.length > 255) {
+        throw ArgumentError.value(value, name, 'is longer than 255 bytes');
+      }
+      out
+        ..addByte(text.length)
+        ..add(text)
+        ..addByte(0);
+    }
+    out.add(List.filled(-out.length % 8, 0));
+    return out.toBytes();
   }
 
   /// Pads [words] so the ROM window is a power of two. The fabric rejects a

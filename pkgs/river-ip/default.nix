@@ -33,6 +33,7 @@ lib.extendMkDerivation {
     finalAttrs:
     {
       name ? "river-ip-${socName}",
+      version ? river-hdl.version,
       socName ? "river_soc",
       cores ? [ "rc1-s" ],
       interconnect ? "wishbone",
@@ -150,7 +151,7 @@ lib.extendMkDerivation {
       "bootProgram"
     ]
     // {
-      inherit name;
+      inherit name version;
 
       dontUnpack = true;
       dontConfigure = true;
@@ -161,7 +162,7 @@ lib.extendMkDerivation {
 
       buildPhase = ''
         runHook preBuild
-        river-genip ${cliArgs} ${coreFlags} ${clockFlags} ${memoryFlags} ${deviceFlags} ${targetFlag} ${boardFlag} ${pdkRootFlag} ${pinFlags} ${padFlags} ${padIoPairFlag} ${fabSlotFlag} ${revisionFlag} ${bootProgramFlag} --output "$out"
+        river-genip ${cliArgs} ${coreFlags} ${clockFlags} ${memoryFlags} ${deviceFlags} ${targetFlag} ${boardFlag} ${pdkRootFlag} ${pinFlags} ${padFlags} ${padIoPairFlag} ${fabSlotFlag} ${revisionFlag} ${bootProgramFlag} --build-version ${lib.escapeShellArg version} --build-path "$out" --output "$out"
         runHook postBuild
       '';
 

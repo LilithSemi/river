@@ -164,6 +164,20 @@ Future<void> main(List<String> arguments) async {
           'word',
     )
     ..addOption(
+      'build-version',
+      help:
+          'Build version that the boot ROM records after its program. The '
+          'nix builds pass the flakever version',
+      defaultsTo: 'unknown',
+    )
+    ..addOption(
+      'build-path',
+      help:
+          'Store path of the generated IP, recorded in the boot ROM after the '
+          'build version. The nix builds pass \$out',
+      defaultsTo: '',
+    )
+    ..addOption(
       'output',
       abbr: 'o',
       help: 'Output directory',
@@ -286,6 +300,8 @@ Future<void> main(List<String> arguments) async {
     revision: args.option('revision') == null
         ? null
         : int.parse(args.option('revision')!),
+    buildVersion: args.option('build-version')!,
+    buildPath: args.option('build-path')!,
   );
 
   print('Generating SoC: ${config.name}');
