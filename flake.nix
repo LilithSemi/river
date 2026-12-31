@@ -364,6 +364,8 @@
 
               mkAsic = import ./pkgs/river-asic { inherit (pkgs) asix; };
 
+              mkDatasheet = pkgs.callPackage ./nix/datasheet.nix { };
+
               mkDevicePackages =
                 name: cfg:
                 let
@@ -371,6 +373,7 @@
                 in
                 {
                   "${name}" = ip;
+                  "${name}-datasheet" = mkDatasheet name ip;
                 }
                 // lib.optionalAttrs (isFpga ip && !lib.hasSuffix "-vivado" name) {
                   "${name}-bitstream" = pkgs.river-hdl.mkFpga {
