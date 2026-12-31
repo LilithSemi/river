@@ -47,7 +47,7 @@ let
   delta-v1-base = {
     socName = "delta_v1";
     cores = [ "rc1-f" ];
-    interconnect = "wishbone";
+    interconnect = "axi";
     clockFreq = 48000000;
     memories = [
       "flash_0=flash:0x20000000:16M"
