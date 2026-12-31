@@ -295,6 +295,13 @@ class CompressedFetchBuffer extends Module {
         (mux(c0, aligner.size0.zeroExtend(4), Const(0, width: 4)) +
                 mux(c1, aligner.size1.zeroExtend(4), Const(0, width: 4)))
             .named('consumed_halves');
+    // The adds do not wait for c0 and c1, which come late from the stall.
+    final headPcNext = mux<Logic>(
+      c1,
+      headPc +
+          ((aligner.size0.zeroExtend(w) + aligner.size1.zeroExtend(w)) << 1),
+      mux<Logic>(c0, pc1, headPc),
+    ).named('head_pc_next');
     // New absolute halfword index = headOff + consumed; split into word-advance
     // (>> log2 wordHalves) and new offset (& wordHalves-1). wordHalves is 2^k.
     final log2WH = (wordHalves - 1).bitLength;
@@ -427,12 +434,8 @@ class CompressedFetchBuffer extends Module {
                     .slice(offW - 1, 0),
             headPc <
                 (cutPop == null
-                    ? headPc + (consumed.zeroExtend(w) << 1)
-                    : mux(
-                        cutPop,
-                        atHead(wTarget!),
-                        headPc + (consumed.zeroExtend(w) << 1),
-                      )),
+                    ? headPcNext
+                    : mux(cutPop, atHead(wTarget!), headPcNext)),
             If(
               response,
               then: [
@@ -551,7 +554,7 @@ class CompressedFetchBuffer extends Module {
                   ),
                   head < head + wordsPopped.zeroExtend(ptrBits + 1),
                   headOff < newHeadOff.slice(offW - 1, 0),
-                  headPc < headPc + (consumed.zeroExtend(w) << 1),
+                  headPc < headPcNext,
                   fetchPc < nFetchPc,
                   reading < 1,
                   // Latch a head-word fetch fault; held until a redirect flushes.
