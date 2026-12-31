@@ -1,4 +1,4 @@
-import 'dart:io' show Platform, Directory, File;
+import 'dart:io' show Platform, Directory, File, exit, stderr;
 
 import 'package:args/args.dart';
 import 'package:harbor/harbor.dart' show HarborBoard, HarborFabricPipeline;
@@ -186,6 +186,13 @@ Future<void> main(List<String> arguments) async {
     print('Options:');
     print(parser.usage);
     return;
+  }
+
+  // An unquoted `--pin 'x=G4 LVCMOS15'` splits in two, and the IO standard
+  // would be lost.
+  if (args.rest.isNotEmpty) {
+    stderr.writeln('Error: unknown arguments: ${args.rest.join(' ')}');
+    exit(64);
   }
 
   Logger.root.onRecord.listen((record) {
