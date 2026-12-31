@@ -208,7 +208,7 @@ in
           # Arty S7 RESET button (ck_rst, active-low, shared with the FTDI SRST).
           # Adds an external reset ORed into the power-on reset so a press (or an
           # FTDI reset) restarts the SoC without a full FPGA reconfig.
-          "reset_n=C18"
+          "reset_n=C18 LVCMOS33"
         ];
       }
     );
@@ -252,16 +252,16 @@ in
           "clk=R2 SSTL135"
           "uart_tx=uart@tx:R12"
           "uart_rx=uart@rx:V12"
-          "reset_n=C18"
+          "reset_n=C18 LVCMOS33"
           # Native SDIO on the Arty S7 PmodSD header (iface= is spi-only, so the SD
           # pads bind by explicit pin). LVCMOS33 is the default I/O standard.
-          "sdio_sd_clk=N14"
-          "sdio_sd_cmd=L18"
-          "sdio_sd_dat0=M14"
-          "sdio_sd_dat1=M16"
-          "sdio_sd_dat2=M17"
-          "sdio_sd_dat3=L17"
-          "sdio_sd_cd=M18"
+          "sdio_sd_clk=N14 LVCMOS33"
+          "sdio_sd_cmd=L18 LVCMOS33"
+          "sdio_sd_dat0=M14 LVCMOS33"
+          "sdio_sd_dat1=M16 LVCMOS33"
+          "sdio_sd_dat2=M17 LVCMOS33"
+          "sdio_sd_dat3=L17 LVCMOS33"
+          "sdio_sd_cd=M18 LVCMOS33"
         ];
       }
     );
