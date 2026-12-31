@@ -7,7 +7,10 @@ void main() {
 
   test('sends the value as hex lines', () async {
     final clk = SimpleClockGenerator(10).clk;
-    final data = Const(BigInt.parse('00123456789ABCDEF0FEDCBA987', radix: 16), width: 100);
+    final data = Const(
+      BigInt.parse('00123456789ABCDEF0FEDCBA987', radix: 16),
+      width: 100,
+    );
     final reset = Logic();
     final u = StatusUart(clk, reset, Const(1), data, divisor: 16);
     await u.build();
@@ -15,7 +18,9 @@ void main() {
     reset.put(1);
     Simulator.registerAction(1, () => reset.put(1));
     Simulator.registerAction(61, () => reset.put(0));
-    clk.posedge.listen((_) => samples.add(u.tx.value.isValid ? u.tx.value.toInt() : 1));
+    clk.posedge.listen(
+      (_) => samples.add(u.tx.value.isValid ? u.tx.value.toInt() : 1),
+    );
     Simulator.setMaxSimTime(10 * 16 * 10 * 60);
     await Simulator.run();
 
@@ -34,18 +39,32 @@ void main() {
         i++;
       }
     }
-    expect(out.toString(), contains('123456789ABCDEF0FEDCBA987\r\n123456789ABCDEF0FEDCBA987\r\n'));
+    expect(
+      out.toString(),
+      contains('123456789ABCDEF0FEDCBA987\r\n123456789ABCDEF0FEDCBA987\r\n'),
+    );
   });
 
   test('the gate sends a set number of lines after done', () async {
     final clk = SimpleClockGenerator(10).clk;
     final done = Logic();
-    final u = StatusUartGate(clk, done, Const(0), Const(1), Const(0x2b, width: 8), divisor: 16, idle: 8, lines: 2);
+    final u = StatusUartGate(
+      clk,
+      done,
+      Const(0),
+      Const(1),
+      Const(0x2b, width: 8),
+      divisor: 16,
+      idle: 8,
+      lines: 2,
+    );
     await u.build();
     final samples = <int>[];
     done.put(0);
     Simulator.registerAction(101, () => done.put(1));
-    clk.posedge.listen((_) => samples.add(u.tx.value.isValid ? u.tx.value.toInt() : 1));
+    clk.posedge.listen(
+      (_) => samples.add(u.tx.value.isValid ? u.tx.value.toInt() : 1),
+    );
     Simulator.setMaxSimTime(10 * 16 * 10 * 40);
     await Simulator.run();
     final out = StringBuffer();

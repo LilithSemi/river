@@ -168,7 +168,9 @@ in
 
   etc."hostname".source = pkgs.writeText "hostname" "${name}\n";
 
-  packages = import ./benchmarks.nix { inherit pkgs; } ++ [ (import ./fastfetch.nix { inherit pkgs; }) ];
+  packages = import ./benchmarks.nix { inherit pkgs; } ++ [
+    (import ./fastfetch.nix { inherit pkgs; })
+  ];
 
   groups.root.id = 0;
   users.root = {

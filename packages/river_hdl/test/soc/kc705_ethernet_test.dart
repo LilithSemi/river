@@ -176,7 +176,10 @@ void main() {
     test('the 125 MHz and 200 MHz clocks exist', () {
       expect(xdc, contains('create_clock -period 8.000 [get_nets eth_tx_clk]'));
       // The SoC IDELAYCTRL takes its reference from the DDR3 clock tree.
-      expect(xdc, contains('create_clock -period 5.000 [get_nets sysclk_diff]'));
+      expect(
+        xdc,
+        contains('create_clock -period 5.000 [get_nets sysclk_diff]'),
+      );
       expect(rtl, contains('.clk125(eth_tx_clk)'));
       expect(rtl, contains('.idelayctrl_rdy(idelayctrl_rdy_r)'));
       expect(rtl, contains(RegExp(r'^\s*IDELAYCTRL\s', multiLine: true)));

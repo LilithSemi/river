@@ -87,9 +87,11 @@
       };
       # The Dart pin and the kernel source pin of Geyser must be one revision.
       geyserPin =
-        (builtins.fromJSON (builtins.readFile ./pubspec.lock.json)).packages.geyser.description.resolved-ref;
+        (builtins.fromJSON (builtins.readFile ./pubspec.lock.json))
+        .packages.geyser.description.resolved-ref;
     in
-    assert inputs.geyser.rev == geyserPin
+    assert
+      inputs.geyser.rev == geyserPin
       || throw "the geyser input is ${inputs.geyser.rev} and pubspec.lock.json pins ${geyserPin}";
     flake-parts.lib.mkFlake { inherit inputs; } {
       imports = [

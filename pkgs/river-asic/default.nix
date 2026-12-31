@@ -10,7 +10,17 @@
   ...
 }@args:
 let
-  tapeout = asix.mkTapeout (args // { inherit ip name topCell clockPeriodNs; });
+  tapeout = asix.mkTapeout (
+    args
+    // {
+      inherit
+        ip
+        name
+        topCell
+        clockPeriodNs
+        ;
+    }
+  );
 in
 tapeout.overrideAttrs (prev: {
   passthru = (prev.passthru or { }) // {

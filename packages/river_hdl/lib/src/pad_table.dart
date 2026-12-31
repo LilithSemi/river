@@ -28,22 +28,42 @@ class RiverPad {
   factory RiverPad.parse(String spec) {
     final parts = spec.split(':');
     if (parts.length < 4 || parts.length > 5 || parts[0].isEmpty) {
-      throw FormatException('Pad must be name:kind:edge:position[:width]', spec);
+      throw FormatException(
+        'Pad must be name:kind:edge:position[:width]',
+        spec,
+      );
     }
     final kind = _kinds[parts[1]];
     if (kind == null) {
-      throw FormatException('Pad kind must be one of ${_kinds.keys.join(', ')}', spec);
+      throw FormatException(
+        'Pad kind must be one of ${_kinds.keys.join(', ')}',
+        spec,
+      );
     }
-    final edge = HarborIoPadEdge.values.where((e) => e.name == parts[2]).firstOrNull;
+    final edge = HarborIoPadEdge.values
+        .where((e) => e.name == parts[2])
+        .firstOrNull;
     if (edge == null) {
-      throw FormatException('Pad edge must be north, east, south or west', spec);
+      throw FormatException(
+        'Pad edge must be north, east, south or west',
+        spec,
+      );
     }
     final position = int.tryParse(parts[3]);
     final width = parts.length == 5 ? int.tryParse(parts[4]) : 1;
     if (position == null || position < 0 || width == null || width < 1) {
-      throw FormatException('Pad position must be 0 or more and width 1 or more', spec);
+      throw FormatException(
+        'Pad position must be 0 or more and width 1 or more',
+        spec,
+      );
     }
-    return RiverPad(name: parts[0], kind: kind, edge: edge, position: position, width: width);
+    return RiverPad(
+      name: parts[0],
+      kind: kind,
+      edge: edge,
+      position: position,
+      width: width,
+    );
   }
 
   /// Core port names this pad connects to.
@@ -72,21 +92,28 @@ class RiverPadTable {
         final site = (p.edge, p.position + bit);
         final other = sites[site];
         if (other != null) {
-          issues.add('${p.name} and $other both use ${p.edge.name} position ${p.position + bit}');
+          issues.add(
+            '${p.name} and $other both use ${p.edge.name} position ${p.position + bit}',
+          );
         }
         sites[site] = p.name;
       }
     }
     // Strong drivers next to the clock input put noise on the clock.
     for (final clk in pads.where((p) => p.kind == HarborPadKind.clockInput)) {
-      for (final p in pads.where((p) =>
-          p.edge == clk.edge &&
-          (p.kind == HarborPadKind.output || p.kind == HarborPadKind.bidir))) {
+      for (final p in pads.where(
+        (p) =>
+            p.edge == clk.edge &&
+            (p.kind == HarborPadKind.output || p.kind == HarborPadKind.bidir),
+      )) {
         final distance = [
-          for (var bit = 0; bit < p.width; bit++) (p.position + bit - clk.position).abs(),
+          for (var bit = 0; bit < p.width; bit++)
+            (p.position + bit - clk.position).abs(),
         ].reduce((a, b) => a < b ? a : b);
         if (distance <= 2) {
-          issues.add('${p.name} is $distance positions from the clock pad ${clk.name}');
+          issues.add(
+            '${p.name} is $distance positions from the clock pad ${clk.name}',
+          );
         }
       }
     }
@@ -107,9 +134,12 @@ class RiverPadTable {
           : HarborPadPort(name: p.name, width: p.width, kind: p.kind),
   ];
 
-  HarborIoRing ring() => HarborIoRing(pads: [
-    for (final p in pads) HarborIoPad(signalName: p.name, edge: p.edge, position: p.position),
-  ]);
+  HarborIoRing ring() => HarborIoRing(
+    pads: [
+      for (final p in pads)
+        HarborIoPad(signalName: p.name, edge: p.edge, position: p.position),
+    ],
+  );
 
   /// Issues between the table and the core top ports.
   List<String> checkTop(Iterable<String> topPortNames) {
@@ -119,7 +149,8 @@ class RiverPadTable {
       for (final n in top.difference(covered)) '$n has no pad',
       for (final p in pads)
         for (final n in p.corePorts)
-          if (!top.contains(n)) '${p.kind == HarborPadKind.bidir ? n : p.name} is not a top port',
+          if (!top.contains(n))
+            '${p.kind == HarborPadKind.bidir ? n : p.name} is not a top port',
     ];
   }
 }

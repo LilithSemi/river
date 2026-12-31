@@ -131,7 +131,9 @@ void main() {
         },
       );
 
-      expect(dataOnlyFlushPcs, [8], reason: 'plain FENCE at PC 4 redirects fetch to PC 8');
+      expect(dataOnlyFlushPcs, [
+        8,
+      ], reason: 'plain FENCE at PC 4 redirects fetch to PC 8');
       expect(fullFlushPcs, [12], reason: 'FENCE.I empties the caches');
       // The translation caches of RC1.f have identifier tags, so the satp
       // write at PC 16 pulses no flush.

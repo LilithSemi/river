@@ -184,10 +184,7 @@ void main() {
   }
 
   test('a chip ID above 24 bits throws', () async {
-    await expectLater(
-      _Harness.start(chipId: 0x01000000),
-      throwsArgumentError,
-    );
+    await expectLater(_Harness.start(chipId: 0x01000000), throwsArgumentError);
     await _Harness.start(chipId: 0xFFFFFF);
   });
 

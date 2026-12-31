@@ -225,25 +225,27 @@ void main() {
 
   for (final latency in [1, 2, 6]) {
     for (final hold in [0, 1, 4, 12]) {
-      test('an instruction across a page edge, latency $latency hold $hold',
-          () async {
-        final rig = _Rig(latency);
-        final prog = rig.program(0x4ff4, [4, 4, 2, 4, 2, 4, 4]);
-        expect(prog[3].pc, 0x4ffe);
-        await rig.start();
-        try {
-          for (var pass = 0; pass < 3; pass++) {
-            for (final want in prog) {
-              final got = await rig.step(want.pc, hold: hold);
-              expect(got.pc, want.pc);
-              expect(got.instr, want.instr, reason: 'pc ${want.pc}');
-              expect(got.fault, isFalse);
+      test(
+        'an instruction across a page edge, latency $latency hold $hold',
+        () async {
+          final rig = _Rig(latency);
+          final prog = rig.program(0x4ff4, [4, 4, 2, 4, 2, 4, 4]);
+          expect(prog[3].pc, 0x4ffe);
+          await rig.start();
+          try {
+            for (var pass = 0; pass < 3; pass++) {
+              for (final want in prog) {
+                final got = await rig.step(want.pc, hold: hold);
+                expect(got.pc, want.pc);
+                expect(got.instr, want.instr, reason: 'pc ${want.pc}');
+                expect(got.fault, isFalse);
+              }
             }
+          } finally {
+            await rig.stop();
           }
-        } finally {
-          await rig.stop();
-        }
-      });
+        },
+      );
     }
   }
 
@@ -258,7 +260,11 @@ void main() {
         try {
           await rig.step(prog[0].pc, hold: hold);
           await rig.step(prog[1].pc, hold: hold);
-          final across = await rig.step(prog[2].pc, hold: hold, flushAtEnd: true);
+          final across = await rig.step(
+            prog[2].pc,
+            hold: hold,
+            flushAtEnd: true,
+          );
           expect(across.instr, prog[2].instr);
           for (final want in prog.skip(3)) {
             final got = await rig.step(want.pc, hold: hold);
