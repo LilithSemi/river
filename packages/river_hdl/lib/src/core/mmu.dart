@@ -149,6 +149,9 @@ class RiverMmu extends Module {
     // caches read their RAMs at it, so a hit can answer in its request cycle.
     Logic? earlyLoadValid,
     Logic? earlyLoadAddr,
+    // High while the stage of the data request holds a load, also when the
+    // store buffer answers it. It selects the data cache address.
+    Logic? memLoad,
     super.name = 'river_mmu',
   }) {
     final xlen = mmuConfig.mxlen.size;
@@ -942,6 +945,9 @@ class RiverMmu extends Module {
     final earlyAddrIn = fastLoadOn
         ? addInput('early_load_addr', earlyLoadAddr!, width: xlen)
         : null;
+    final memLoadIn = fastLoadOn && memLoad != null
+        ? addInput('mem_load', memLoad)
+        : dportEn;
     final fastLoadCacheable = Logic(name: 'fastLoadCacheable');
     final fastLoadAck = Logic(name: 'fastLoadAck');
     final fastLoadErr = Logic(name: 'fastLoadErr');
@@ -954,7 +960,7 @@ class RiverMmu extends Module {
       fastLoadPa = dportAddr;
       if (hasPaging) {
         xlate = mux(dataPagingOn, dtlbHit & ~dtlbPermFault, Const(1));
-        fastLoadPa = mux(dataPagingOn & dtlbHit, dtlbPa, dportAddr);
+        fastLoadPa = mux(dataPagingOn, dtlbPa, dportAddr);
       }
       if (narrow) xlate = xlate & ~highOf(fastLoadPa);
       // Only the address sets the flop. Thus a busy bus does not send the
@@ -981,6 +987,7 @@ class RiverMmu extends Module {
               ~dportWe &
               ~dpDoneR &
               ~busActive &
+              ~cycR &
               ~privStale &
               ~slowRead &
               fastLoadOk);
@@ -1831,7 +1838,7 @@ class RiverMmu extends Module {
         l1Addr = mux(
           cycR,
           adrR,
-          mux(dportEn & ~dpDoneR, dataNext, idleNext),
+          mux(memLoadIn & ~dpDoneR, dataNext, idleNext),
         ).named('l1Addr');
       }
       final physical = RiverPhysicalL1(
@@ -1865,6 +1872,7 @@ class RiverMmu extends Module {
         retryAddr: fastFetch && lateLaunch ? lowOf(walkAddr) : null,
         loadValid: fastLoadTry,
         loadAddr: fastLoadOn ? lowOf(fastLoadPa!) : null,
+        loadSelect: fastLoadOn ? ~cycR & memLoadIn & ~dpDoneR : null,
         storeDrain: storeDrain == null
             ? null
             : addInput('store_drain', storeDrain),

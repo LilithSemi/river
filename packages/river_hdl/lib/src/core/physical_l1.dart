@@ -107,6 +107,10 @@ class RiverPhysicalL1 extends Module {
     // uses it only while the main port is idle.
     Logic? loadValid,
     Logic? loadAddr,
+    // High while the main port has no request and a load waits. It selects
+    // the load address, so the address does not wait for loadValid.
+    // loadValid implies it.
+    Logic? loadSelect,
   }) {
     // The address can be narrower than a data word. The caches have ports
     // of the data width, so an address is extended for them.
@@ -213,6 +217,9 @@ class RiverPhysicalL1 extends Module {
     final loadA = loadValid == null
         ? null
         : addInput('load_addr', loadAddr!, width: aw);
+    final loadS = loadValid == null
+        ? null
+        : addInput('load_select', loadSelect ?? loadValid);
     if (loadA != null) {
       addOutput('load_cacheable') <=
           cacheableLine(config.d!.lineSize, executable: false, at: loadA);
@@ -307,14 +314,14 @@ class RiverPhysicalL1 extends Module {
     dcache.input('clk').srcConnection! <= clk;
     dcache.input('reset').srcConnection! <= reset;
     dcache.input('req_addr').srcConnection! <=
-        (loadV == null ? addr : mux<Logic>(loadV, loadA!, addr));
+        (loadV == null ? addr : mux<Logic>(loadS!, loadA!, addr));
     dcache.input('req_valid').srcConnection! <=
         (loadV == null ? valid & selectD : loadV | (valid & selectD));
     dcache.input('req_write').srcConnection! <=
         (loadV == null ? write : write & ~loadV);
     dcache.input('req_data').srcConnection! <= data;
     dcache.input('req_size').srcConnection! <=
-        (loadV == null ? size : mux<Logic>(loadV, Const(3, width: 3), size));
+        (loadV == null ? size : mux<Logic>(loadS!, Const(3, width: 3), size));
     // An exclusive store does not go through the data cache, so its line must
     // leave the cache. With no snoop port the bypass store flushes the cache.
     // With the snoop port the stage sends the line as an invalidate in a

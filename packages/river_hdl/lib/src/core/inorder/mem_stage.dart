@@ -318,6 +318,7 @@ class InOrderMemStage extends Module {
     addOutput('mem_access_fault') <= access;
     addOutput('trap_cause', width: 6) <= trapCause;
     addOutput('trap_tval', width: w) <= a;
+    addOutput('load_op') <= loadOp;
     addOutput('store_check') <= storeOp;
     addOutput('read_size', width: 3) <= size.zeroExtend(3);
     addOutput('sb_empty') <= sb.empty;

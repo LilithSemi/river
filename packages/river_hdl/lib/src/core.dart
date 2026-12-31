@@ -847,6 +847,7 @@ class RiverCore extends BridgeModule {
     final dportSizeFinal = useDCache ? dcache!.memSize : dportSize;
 
     final fiveEarlyLoadValid = five ? Logic(name: 'fiveEarlyLoadValid') : null;
+    final fiveMemLoad = five ? Logic(name: 'fiveMemLoad') : null;
     final fiveEarlyLoadAddr = five
         ? Logic(name: 'fiveEarlyLoadAddr', width: config.mxlen.size)
         : null;
@@ -909,6 +910,7 @@ class RiverCore extends BridgeModule {
       dportProbe: memProbe,
       earlyLoadValid: fiveEarlyLoadValid,
       earlyLoadAddr: fiveEarlyLoadAddr,
+      memLoad: fiveMemLoad,
     );
     if (hasDataSnoop) {
       addOutput('inval_busy') <= mmu.output('inval_busy');
@@ -2478,6 +2480,7 @@ class RiverCore extends BridgeModule {
       memProbe! <= pipeline.output('memProbe');
       fiveEarlyLoadValid! <= pipeline.output('early_load_valid');
       fiveEarlyLoadAddr! <= pipeline.output('early_load_addr');
+      fiveMemLoad! <= pipeline.output('mem_load');
       fiveIdPc! <= pipeline.output('id_pc');
       if (fiveTrigger != null) {
         fiveTrigger <= triggerMatch! & pipeline.output('id_valid');

@@ -716,5 +716,7 @@ class InOrderPipeline extends RiverCommitPipeline {
     // The address of the load in EX, for an early read of the data cache.
     addOutput('early_load_valid') <= ex.isLoad;
     addOutput('early_load_addr', width: w) <= ex.memAddr;
+    // A load in MEM before the store buffer check, for the data cache address.
+    addOutput('mem_load') <= mem.output('load_op');
   }
 }
