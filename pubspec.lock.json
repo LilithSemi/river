@@ -165,8 +165,8 @@
       "dependency": "direct overridden",
       "description": {
         "path": "packages/harbor",
-        "ref": "6402400f4a17479c434c42894a97555015acc14a",
-        "resolved-ref": "6402400f4a17479c434c42894a97555015acc14a",
+        "ref": "e8a260704d0f1b701f0a10548bf6d502355ea4f4",
+        "resolved-ref": "e8a260704d0f1b701f0a10548bf6d502355ea4f4",
         "url": "https://git.lilithsemi.com/LilithSemi/harbor"
       },
       "source": "git",
@@ -176,8 +176,8 @@
       "dependency": "transitive",
       "description": {
         "path": "packages/harbor_formal",
-        "ref": "6402400f4a17479c434c42894a97555015acc14a",
-        "resolved-ref": "6402400f4a17479c434c42894a97555015acc14a",
+        "ref": "e8a260704d0f1b701f0a10548bf6d502355ea4f4",
+        "resolved-ref": "e8a260704d0f1b701f0a10548bf6d502355ea4f4",
         "url": "https://git.lilithsemi.com/LilithSemi/harbor"
       },
       "source": "git",
