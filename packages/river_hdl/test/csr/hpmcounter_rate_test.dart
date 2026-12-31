@@ -149,6 +149,8 @@ void main() {
       h.fill.inject(0);
       await h.clk.nextPosedge;
     }
+    // An event reaches its counter two clocks after the pulse.
+    await h.clk.nextPosedge;
 
     expect(read(h.csrs, mhpmcounter3) - hits, 5, reason: 'accesses');
     expect(read(h.csrs, mhpmcounter4) - fills, 2, reason: 'misses');
@@ -237,6 +239,7 @@ void main() {
     }
     accesses.inject(0);
     await clk.nextPosedge;
+    await clk.nextPosedge;
 
     expect(
       read(csrs, mhpmcounter3) - start,
@@ -271,6 +274,7 @@ void main() {
       h.hit.inject(0);
       await h.clk.nextPosedge;
     }
+    await h.clk.nextPosedge;
     expect(read(h.csrs, mhpmcounter3) - held, 4, reason: 'resumed');
 
     await Simulator.endSimulation();

@@ -17,6 +17,32 @@ final _latency =
 
 final _trace = Platform.environment['RIVER_BUS_TRACE']?.isNotEmpty ?? false;
 
+// The AXI memory takes this many writes before it stops taking more, as the
+// DDR3 slave does.
+const _writeDepth = 8;
+
+const _okay = 0;
+const _exOkay = 1;
+
+/// How the AXI memory answers an access with ARLOCK or AWLOCK.
+enum _Exclusive {
+  /// No exclusive support. Each access is a plain access with OKAY.
+  none,
+
+  /// One reserved doubleword. An ARLOCK read sets it. An AWLOCK write gets
+  /// EXOKAY and lands only while it holds the reservation. Each write to
+  /// the doubleword clears the reservation.
+  monitor,
+
+  /// An ARLOCK read gets EXOKAY. An AWLOCK write gets OKAY and is dropped.
+  lost,
+
+  /// As [monitor], but before the first AWLOCK write lands, another master
+  /// adds 0x11 to the reserved doubleword. That write gets OKAY and is
+  /// dropped.
+  failOnce,
+}
+
 RiverCoreConfig _rc1f() => RiverCoreConfigV1.full(
   interrupts: [],
   mmu: HarborMmuConfig(
@@ -41,7 +67,24 @@ class _Run {
   var readRequests = 0;
   var readBeats = 0;
   var writeRequests = 0;
+  // The most writes that had their request but not yet their response.
+  var writesInFlight = 0;
+  // Bus cycles, also after the end of the program, and the bus cycle of
+  // each write request and each write response.
+  var busCycles = 0;
+  final writeRequestCycles = <int>[];
+  final writeRequestAddrs = <int>[];
+  final writeResponseCycles = <int>[];
+  // The bus cycle in which each fence starts.
+  final fenceCycles = <int>[];
+  var inFence = false;
   final readLens = <int>{};
+  // The address and length of each read with ARLOCK, and the bus cycle of
+  // its request.
+  final lockedReads = <({int addr, int len, int cycle})>[];
+  // The address and strobes of each write with AWLOCK, and the bus cycle of
+  // its request.
+  final lockedWrites = <({int addr, int strobes, int cycle})>[];
   final memory = <int, int>{};
 
   int byteAt(int a) => memory[a] ?? 0;
@@ -114,7 +157,14 @@ void _wishboneMemory(RiverCore core, Logic clk, Logic reset, _Run run) {
 }
 
 /// An AXI4 or AXI4-Lite memory with one read and one write in flight.
-void _axiMemory(RiverCore core, Logic clk, Logic reset, _Run run) {
+void _axiMemory(
+  RiverCore core,
+  Logic clk,
+  Logic reset,
+  _Run run, {
+  required int writeLatency,
+  _Exclusive exclusive = _Exclusive.none,
+}) {
   Logic drive(String name, [int width = 1]) {
     final l = Logic(name: 'tb_$name', width: width)..inject(0);
     core.input('dataBus_$name').srcConnection! <= l;
@@ -145,19 +195,41 @@ void _axiMemory(RiverCore core, Logic clk, Logic reset, _Run run) {
   var readLen = 0;
   var readBeat = 0;
   var readWait = 0;
-  int? writeAddr;
-  ({BigInt data, int strobes})? writeData;
-  var responding = false;
-  var writeWait = 0;
+  var readLock = false;
+  int? reserved;
+  var failed = false;
+  // Writes are taken up to [_writeDepth] at a time. Each one waits
+  // [_latency] cycles, lands in memory when its response goes out, and the
+  // responses keep the request order.
+  final writeAddrs = <({int addr, bool lock})>[];
+  final writeBeats = <({BigInt data, int strobes})>[];
+  final writes =
+      <({int addr, bool lock, BigInt data, int strobes, int wait})>[];
+  bool lands(int addr, bool lock) => switch (exclusive) {
+    _Exclusive.none => true,
+    _Exclusive.monitor => !lock || reserved == addr >> 3,
+    _Exclusive.lost => !lock,
+    _Exclusive.failOnce => !lock || failed && reserved == addr >> 3,
+  };
 
   clk.posedge.listen((_) {
     if (reset.value.toBool()) return;
+    run.busCycles++;
     if (high('ARVALID') && arReady.value.toBool()) {
       readAddr = value('ARADDR');
       final len = core.tryOutput('dataBus_ARLEN');
       readLen = len == null ? 0 : before(len).toInt();
       readBeat = 0;
       readWait = _latency;
+      readLock = high('ARLOCK');
+      if (readLock) {
+        run.lockedReads.add((
+          addr: readAddr!,
+          len: readLen,
+          cycle: run.busCycles,
+        ));
+        if (exclusive != _Exclusive.none) reserved = readAddr! >> 3;
+      }
       run.readRequests++;
       run.readLens.add(readLen);
       if (_trace) {
@@ -171,41 +243,84 @@ void _axiMemory(RiverCore core, Logic clk, Logic reset, _Run run) {
       readBeat++;
     }
     if (high('AWVALID') && awReady.value.toBool()) {
-      writeAddr = value('AWADDR');
+      writeAddrs.add((addr: value('AWADDR'), lock: high('AWLOCK')));
+      run.writeRequestCycles.add(run.busCycles);
+      run.writeRequestAddrs.add(value('AWADDR'));
     }
     if (high('WVALID') && wReady.value.toBool()) {
-      writeData = (
+      writeBeats.add((
         data: before(core.output('dataBus_WDATA')).toBigInt(),
-
         strobes: value('WSTRB'),
-      );
+      ));
     }
     if (bValid.value.toBool() && high('BREADY')) {
-      responding = false;
-      writeAddr = null;
-      writeData = null;
+      final done = writes.removeAt(0);
+      if (exclusive == _Exclusive.failOnce && done.lock && !failed) {
+        failed = true;
+        reserved = null;
+        final a = done.addr & ~7;
+        run.store(a, run.word(a) + BigInt.from(0x11), 0xff);
+      } else if (lands(done.addr, done.lock)) {
+        run.store(done.addr, done.data, done.strobes);
+        if (reserved == done.addr >> 3) reserved = null;
+      }
+      run.writeResponseCycles.add(run.busCycles);
     }
-    if (!responding && writeAddr != null && writeData != null) {
-      run.store(writeAddr!, writeData!.data, writeData!.strobes);
+    while (writeAddrs.isNotEmpty && writeBeats.isNotEmpty) {
+      final beat = writeBeats.removeAt(0);
+      final head = writeAddrs.removeAt(0);
+      if (head.lock) {
+        run.lockedWrites.add((
+          addr: head.addr,
+          strobes: beat.strobes,
+          cycle: run.writeRequestCycles[run.writeRequests],
+        ));
+      }
+      writes.add((
+        addr: head.addr,
+        lock: head.lock,
+        data: beat.data,
+        strobes: beat.strobes,
+        wait: writeLatency,
+      ));
       run.writeRequests++;
-      responding = true;
-      writeWait = _latency;
+      if (writes.length > run.writesInFlight) {
+        run.writesInFlight = writes.length;
+      }
     }
   });
   clk.negedge.listen((_) {
     final idle = !reset.value.toBool();
     arReady.inject(idle && readAddr == null);
-    awReady.inject(idle && writeAddr == null);
-    wReady.inject(idle && writeData == null);
+    final writeRoom = writes.length + writeAddrs.length < _writeDepth;
+    awReady.inject(idle && writeRoom);
+    wReady.inject(idle && writes.length + writeBeats.length < _writeDepth);
     if (readAddr != null && readWait > 0) readWait--;
     final beat = readAddr != null && readWait == 0;
     rValid.inject(beat);
     if (beat) rData.inject(run.word(readAddr! + 8 * readBeat));
     rLast?.inject(beat && readBeat == readLen);
-    rResp.inject(0);
-    if (responding && writeWait > 0) writeWait--;
-    bValid.inject(responding && writeWait == 0);
-    bResp.inject(0);
+    rResp.inject(readLock && exclusive != _Exclusive.none ? _exOkay : _okay);
+    for (final (i, w) in writes.indexed) {
+      if (w.wait == 0) continue;
+      writes[i] = (
+        addr: w.addr,
+        lock: w.lock,
+        data: w.data,
+        strobes: w.strobes,
+        wait: w.wait - 1,
+      );
+    }
+    final respond = writes.isNotEmpty && writes.first.wait == 0;
+    bValid.inject(respond);
+    bResp.inject(
+      respond &&
+              writes.first.lock &&
+              exclusive != _Exclusive.none &&
+              lands(writes.first.addr, true)
+          ? _exOkay
+          : _okay,
+    );
   });
 }
 
@@ -215,27 +330,62 @@ Future<_Run> _run(
   int endPc, {
   void Function(_Run run)? setup,
   bool snoop = false,
+  int? writeLatency,
+  _Exclusive exclusive = _Exclusive.none,
+  // Bus cycles after the first ARLOCK read to send one snoop invalidate of
+  // its line, as a write of another master does.
+  int? invalAfterLock,
+  // The bus cycle of one snoop invalidate of physical line 0.
+  int? invalLineZeroAt,
+  // The core shares memory with another hart, so its atomics are exclusive.
+  bool sharedMemory = false,
+  int maxCycles = 400000,
 }) async {
   final clk = SimpleClockGenerator(20).clk;
   final reset = Logic(name: 'tbReset')..inject(1);
+  final invalValid = Logic(name: 'tbInvalValid')..inject(0);
+  final invalAddr = Logic(name: 'tbInvalAddr', width: 64)..inject(0);
   final core = RiverCore(
     _rc1f(),
     busConfig: WishboneConfig(addressWidth: 64, dataWidth: 64, selWidth: 8),
     fabricKind: kind,
-    // Tied off invalidates still give the data cache its snoop port and the
-    // flush rule that goes with it.
-    invalValid: snoop ? Const(0) : null,
-    invalAddr: snoop ? Const(0, width: 64) : null,
+    // The invalidates give the data cache its snoop port and the flush rule
+    // that goes with it. They stay low unless [invalAfterLock] is set.
+    invalValid: snoop ? invalValid : null,
+    invalAddr: snoop ? invalAddr : null,
     invalHold: snoop ? Const(0) : null,
+    sharedMemory: sharedMemory,
   );
   core.input('clk').srcConnection! <= clk;
   core.input('reset').srcConnection! <= reset;
   final run = _Run()..loadWords(0, program);
   setup?.call(run);
+  var invalSent = false;
+  clk.negedge.listen((_) {
+    invalValid.inject(0);
+    if (run.busCycles == invalLineZeroAt) {
+      invalValid.inject(1);
+      invalAddr.inject(0);
+      return;
+    }
+    if (invalAfterLock == null || invalSent || run.lockedReads.isEmpty) return;
+    final read = run.lockedReads.first;
+    if (run.busCycles - read.cycle < invalAfterLock) return;
+    invalValid.inject(1);
+    invalAddr.inject(read.addr);
+    invalSent = true;
+  });
   if (kind == HarborFabricKind.wishbone) {
     _wishboneMemory(core, clk, reset, run);
   } else {
-    _axiMemory(core, clk, reset, run);
+    _axiMemory(
+      core,
+      clk,
+      reset,
+      run,
+      writeLatency: writeLatency ?? _latency,
+      exclusive: exclusive,
+    );
   }
   await core.build();
   Simulator.setMaxSimTime(40000000);
@@ -246,17 +396,26 @@ Future<_Run> _run(
   await clk.nextNegedge;
   reset.inject(0);
   var reached = false;
-  for (var i = 0; i < 400000; i++) {
+  for (var i = 0; i < maxCycles; i++) {
     await clk.nextPosedge;
     run.cycles++;
     // The next PC also takes other values inside an instruction, so it only
     // counts when an instruction ends.
+    final fence = core.pipeline.output('fenceWait').value;
+    final fenceNow = fence.isValid && fence.toBool();
+    if (fenceNow && !run.inFence) run.fenceCycles.add(run.busCycles);
+    run.inFence = fenceNow;
     final pc = core.pipeline.nextPc.value;
     final done = core.pipeline.done.value;
     if (done.isValid && done.toBool() && pc.isValid && pc.toInt() == endPc) {
       reached = true;
       break;
     }
+  }
+  // A store can wait in the store slot for 63 cycles and then for its
+  // write response, so let the bus go idle. These cycles are not counted.
+  for (var i = 0; i < 160; i++) {
+    await clk.nextPosedge;
   }
   await Simulator.endSimulation();
   await Simulator.simulationEnded;
@@ -394,4 +553,428 @@ void main() {
       );
     }, timeout: Timeout(Duration(minutes: 20)));
   }
+
+  // 256 bytes stored to memory one byte at a time and one doubleword at a
+  // time. The cases print the cycle and write request counts.
+  for (final (name, count, step, store) in [
+    ('sb', 256, 0x00158593, 0x00558023),
+    ('sd', 32, 0x00858593, 0x0055b023),
+  ]) {
+    test('axi4 snoop: store 256 bytes with $name', () async {
+      const dst = 0x6000;
+      final program = [
+        0x000065b7, // lui x11, 6
+        0x00000613 | (count << 20), // addi x12, x0, count
+        0x05a00293, // addi x5, x0, 0x5a
+        store, // sb or sd x5, 0(x11)
+        step, // addi x11, x11, 1 or 8
+        0xfff60613, // addi x12, x12, -1
+        0xfe061ae3, // bne x12, x0, -12
+        // The core stays here, so it makes no more stores after the end.
+        0x0000006f, // jal x0, 0
+      ];
+      final run = await _run(
+        HarborFabricKind.axi4,
+        program,
+        4 * 7,
+        snoop: true,
+      );
+      // ignore: avoid_print
+      print(
+        'RESULT store $name latency=$_latency: ${run.cycles} cycles, '
+        '${run.writeRequests} write requests',
+      );
+      // Byte stores to one doubleword merge while the store before them is
+      // on the bus, so each request carries about seven of them.
+      expect(run.writeRequests, name == 'sb' ? lessThanOrEqualTo(48) : count);
+      for (var i = 0; i < 256; i++) {
+        expect(
+          run.byteAt(dst + i),
+          name == 'sb' || i % 8 == 0 ? 0x5a : 0,
+          reason: 'byte $i',
+        );
+      }
+    }, timeout: Timeout(Duration(minutes: 30)));
+  }
+
+  // Stores of three sizes to one doubleword, then a load of it. The load
+  // must see every byte, also while the stores wait to merge. The last load
+  // waits for the store before it, so that store is in memory at the end.
+  test('axi4 snoop: a load sees the stores to its doubleword', () async {
+    final program = [
+      0x000065b7, // lui x11, 6
+      0x01100293, // addi x5, x0, 0x11
+      0x00558023, // sb x5, 0(x11)
+      0x02200293, // addi x5, x0, 0x22
+      0x005580a3, // sb x5, 1(x11)
+      0x34400293, // addi x5, x0, 0x344
+      0x00559123, // sh x5, 2(x11)
+      0x05500293, // addi x5, x0, 0x55
+      0x0055a223, // sw x5, 4(x11)
+      0x0005b303, // ld x6, 0(x11)
+      0x0065b423, // sd x6, 8(x11)
+      0x0085b383, // ld x7, 8(x11)
+      0x00000013,
+      0x00000013,
+      0x00000013,
+    ];
+    final run = await _run(HarborFabricKind.axi4, program, 4 * 12, snoop: true);
+    final want = BigInt.parse('0000005503442211', radix: 16);
+    expect(run.word(0x6000), want);
+    expect(run.word(0x6008), want);
+  }, timeout: Timeout(Duration(minutes: 30)));
+
+  // Doubleword stores to memory that answers a write 48 cycles after it
+  // takes it. The next store must go on the bus before that answer.
+  test('axi4 snoop: stores to memory do not wait for the answer', () async {
+    final program = [
+      0x000065b7, // lui x11, 6
+      0x01000613, // addi x12, x0, 16
+      0x05a00293, // addi x5, x0, 0x5a
+      0x0055b023, // sd x5, 0(x11)
+      0x00858593, // addi x11, x11, 8
+      0xfff60613, // addi x12, x12, -1
+      0xfe061ae3, // bne x12, x0, -12
+      0x0005b303, // ld x6, 0(x11)
+      0x00000013,
+      0x00000013,
+      0x00000013,
+    ];
+    final run = await _run(
+      HarborFabricKind.axi4,
+      program,
+      4 * 8,
+      snoop: true,
+      writeLatency: 48,
+    );
+    // ignore: avoid_print
+    print(
+      'RESULT posted sd: ${run.cycles} cycles, '
+      '${run.writesInFlight} writes in flight',
+    );
+    expect(run.writesInFlight, greaterThan(1));
+    for (var i = 0; i < 16; i++) {
+      expect(
+        run.word(0x6000 + 8 * i),
+        BigInt.from(0x5a),
+        reason: 'doubleword $i',
+      );
+    }
+  }, timeout: Timeout(Duration(minutes: 30)));
+
+  // A store, a fence for stores, then a store of mcycle, two times. Each
+  // fence ends only when the store before it has its write response, so the
+  // store after it goes on the bus after that response. In the second pass
+  // the fetches hit, so only the fence sends the slot to the bus.
+  test('axi4 snoop: a fence waits for posted writes', () async {
+    final program = [
+      0x000065b7, // lui x11, 6
+      0x00200613, // addi x12, x0, 2
+      0x05a00293, // addi x5, x0, 0x5a
+      0x0055b023, // sd x5, 0(x11)
+      0x0110000f, // fence w, w
+      0xb00023f3, // csrr x7, mcycle
+      0x0075b823, // sd x7, 16(x11)
+      0xfff60613, // addi x12, x12, -1
+      0xfe0616e3, // bne x12, x0, -20
+      0x0000006f, // jal x0, 0
+    ];
+    final run = await _run(
+      HarborFabricKind.axi4,
+      program,
+      4 * 9,
+      snoop: true,
+      writeLatency: 48,
+    );
+    expect(run.writeRequestAddrs, [0x6000, 0x6010, 0x6000, 0x6010]);
+    expect(run.fenceCycles, hasLength(2));
+    for (final i in [0, 2]) {
+      expect(
+        run.writeRequestCycles[i + 1],
+        greaterThan(run.writeResponseCycles[i]),
+        reason: 'store $i: the next store did not wait for its answer',
+      );
+    }
+    // With no push from the fence the store waits in the slot until it is
+    // 63 cycles old.
+    expect(
+      run.writeRequestCycles[2] - run.fenceCycles[1],
+      lessThan(16),
+      reason: 'the second fence did not send the slot to the bus',
+    );
+    expect(run.word(0x6000), BigInt.from(0x5a));
+  }, timeout: Timeout(Duration(minutes: 30)));
+
+  // A store and a load put 0x6000 in the store slot and in the data cache,
+  // then lr.d and sc.d. The lr.d reads memory with ARLOCK after the store,
+  // and the sc.d writes with AWLOCK. The sc.d result and the load after it
+  // follow the answer of memory. A memory with no exclusive support answers
+  // OKAY to the read, so the sc.d is a plain write that succeeds.
+  for (final exclusive in [
+    _Exclusive.none,
+    _Exclusive.monitor,
+    _Exclusive.lost,
+  ]) {
+    test('axi4 snoop: lr and sc with ${exclusive.name} exclusive', () async {
+      final program = [
+        0x000065b7, // lui x11, 6
+        0x01100413, // addi x8, x0, 0x11
+        0x0085b023, // sd x8, 0(x11)
+        0x0005b483, // ld x9, 0(x11)
+        0x05a00293, // addi x5, x0, 0x5a
+        0x1005b32f, // lr.d x6, (x11)
+        0x1855b3af, // sc.d x7, x5, (x11)
+        0x0005b503, // ld x10, 0(x11)
+        0x0075b423, // sd x7, 8(x11)
+        0x0065b823, // sd x6, 16(x11)
+        0x00a5bc23, // sd x10, 24(x11)
+        0x0000006f, // jal x0, 0
+      ];
+      final run = await _run(
+        HarborFabricKind.axi4,
+        program,
+        4 * 11,
+        snoop: true,
+        exclusive: exclusive,
+        sharedMemory: true,
+      );
+      final passed = exclusive != _Exclusive.lost;
+      final value = BigInt.from(passed ? 0x5a : 0x11);
+      expect(run.lockedReads, hasLength(1));
+      expect(run.lockedReads.single.addr, 0x6000);
+      expect(run.lockedReads.single.len, 0);
+      expect(run.word(0x6010), BigInt.from(0x11), reason: 'lr.d value');
+      expect(run.word(0x6008), passed ? BigInt.zero : BigInt.one);
+      expect(run.word(0x6000), value, reason: 'memory after sc.d');
+      expect(run.word(0x6018), value, reason: 'load after sc.d');
+      if (exclusive == _Exclusive.none) {
+        expect(run.lockedWrites, isEmpty);
+      } else {
+        expect(run.lockedWrites, hasLength(1));
+        final write = run.lockedWrites.single;
+        expect(write.addr, 0x6000);
+        expect(write.strobes, 0xff);
+        expect(write.cycle, greaterThan(run.lockedReads.single.cycle));
+      }
+    }, timeout: Timeout(Duration(minutes: 30)));
+  }
+
+  // A store, then lr.d with no load between them, and a snoop invalidate of
+  // the line while the lr.d read is on the bus. The store must reach the bus
+  // before the lr.d read. The sc.d fails in the core: no write, rd = 1.
+  for (final exclusive in [_Exclusive.none, _Exclusive.monitor]) {
+    test('axi4 snoop: lr and sc lose the reservation with '
+        '${exclusive.name} exclusive', () async {
+      final program = [
+        0x000065b7, // lui x11, 6
+        0x01100413, // addi x8, x0, 0x11
+        0x0085b023, // sd x8, 0(x11)
+        0x05a00293, // addi x5, x0, 0x5a
+        0x1005b32f, // lr.d x6, (x11)
+        0x1855b3af, // sc.d x7, x5, (x11)
+        0x0005b503, // ld x10, 0(x11)
+        0x0075b423, // sd x7, 8(x11)
+        0x0065b823, // sd x6, 16(x11)
+        0x00a5bc23, // sd x10, 24(x11)
+        0x0000006f, // jal x0, 0
+      ];
+      final run = await _run(
+        HarborFabricKind.axi4,
+        program,
+        4 * 10,
+        snoop: true,
+        exclusive: exclusive,
+        sharedMemory: true,
+        invalAfterLock: 2,
+      );
+      expect(run.lockedReads, hasLength(1));
+      expect(run.writeRequestAddrs.first, 0x6000);
+      expect(
+        run.writeRequestCycles.first,
+        lessThan(run.lockedReads.single.cycle),
+        reason: 'the store was not on the bus before the lr.d read',
+      );
+      expect(run.word(0x6010), BigInt.from(0x11), reason: 'lr.d value');
+      expect(run.lockedWrites, isEmpty);
+      expect(run.word(0x6008), BigInt.one, reason: 'sc.d result');
+      expect(run.word(0x6000), BigInt.from(0x11), reason: 'memory after sc.d');
+      expect(run.word(0x6018), BigInt.from(0x11), reason: 'load after sc.d');
+    }, timeout: Timeout(Duration(minutes: 30)));
+  }
+
+  // amoadd.d on a doubleword of 0x11, on a core that shares memory with
+  // another hart. With failOnce the first exclusive write gets OKAY after
+  // another master changed the doubleword to 0x22, so the core reads and
+  // writes again, and rd gets the second read. With no exclusive support the
+  // write is a plain write and is not sent again.
+  for (final exclusive in [
+    _Exclusive.none,
+    _Exclusive.monitor,
+    _Exclusive.failOnce,
+  ]) {
+    test('axi4 snoop: amo with ${exclusive.name} exclusive', () async {
+      final program = [
+        0x000065b7, // lui x11, 6
+        0x00500293, // addi x5, x0, 5
+        0x0055b32f, // amoadd.d x6, x5, (x11)
+        0x0005b503, // ld x10, 0(x11)
+        0x0065b823, // sd x6, 16(x11)
+        0x00a5bc23, // sd x10, 24(x11)
+        0x0000006f, // jal x0, 0
+      ];
+      final run = await _run(
+        HarborFabricKind.axi4,
+        program,
+        4 * 6,
+        setup: (run) => run.store(0x6000, BigInt.from(0x11), 0xff),
+        snoop: true,
+        exclusive: exclusive,
+        sharedMemory: true,
+      );
+      final retry = exclusive == _Exclusive.failOnce;
+      final old = BigInt.from(retry ? 0x22 : 0x11);
+      final passes = retry ? 2 : 1;
+      expect(run.lockedReads, hasLength(passes));
+      for (final read in run.lockedReads) {
+        expect(read.addr, 0x6000);
+        expect(read.len, 0);
+      }
+      expect(
+        run.lockedWrites,
+        hasLength(exclusive == _Exclusive.none ? 0 : passes),
+      );
+      for (final (i, write) in run.lockedWrites.indexed) {
+        expect(write.addr, 0x6000);
+        expect(write.strobes, 0xff);
+        expect(write.cycle, greaterThan(run.lockedReads[i].cycle));
+      }
+      if (retry) {
+        expect(
+          run.lockedReads[1].cycle,
+          greaterThan(run.lockedWrites[0].cycle),
+        );
+      }
+      expect(run.word(0x6010), old, reason: 'amoadd.d rd');
+      expect(run.word(0x6000), old + BigInt.from(5), reason: 'memory');
+      expect(run.word(0x6018), old + BigInt.from(5), reason: 'load after');
+    }, timeout: Timeout(Duration(minutes: 30)));
+  }
+
+  // amoadd.w with rd = x0 retries on failOnce: the second pass ends with no
+  // register write.
+  test('axi4 snoop: amoadd.w to x0 with failOnce exclusive', () async {
+    final program = [
+      0x000065b7, // lui x11, 6
+      0x00500293, // addi x5, x0, 5
+      0x0055a02f, // amoadd.w x0, x5, (x11)
+      0x0005b503, // ld x10, 0(x11)
+      0x00a5bc23, // sd x10, 24(x11)
+      0x0000006f, // jal x0, 0
+    ];
+    final run = await _run(
+      HarborFabricKind.axi4,
+      program,
+      4 * 5,
+      setup: (run) => run.store(0x6000, BigInt.from(0x11), 0xff),
+      snoop: true,
+      exclusive: _Exclusive.failOnce,
+      sharedMemory: true,
+    );
+    expect(run.lockedReads, hasLength(2));
+    expect(run.lockedWrites, hasLength(2));
+    for (final write in run.lockedWrites) {
+      expect(write.addr, 0x6000);
+      expect(write.strobes, 0x0f);
+    }
+    expect(run.word(0x6000), BigInt.from(0x27), reason: 'memory');
+    expect(run.word(0x6018), BigInt.from(0x27), reason: 'load after');
+  }, timeout: Timeout(Duration(minutes: 30)));
+
+  // A single-core core sends no exclusive access, so LR/SC and an AMO use the
+  // data cache and the store slot. The memory has a monitor, but no ARLOCK or
+  // AWLOCK reaches it.
+  test('axi4 snoop single core: lr and sc are plain accesses', () async {
+    final program = [
+      0x000065b7, // lui x11, 6
+      0x01100413, // addi x8, x0, 0x11
+      0x0085b023, // sd x8, 0(x11)
+      0x0005b483, // ld x9, 0(x11)
+      0x05a00293, // addi x5, x0, 0x5a
+      0x1005b32f, // lr.d x6, (x11)
+      0x1855b3af, // sc.d x7, x5, (x11)
+      0x0005b503, // ld x10, 0(x11)
+      0x0075b423, // sd x7, 8(x11)
+      0x0065b823, // sd x6, 16(x11)
+      0x00a5bc23, // sd x10, 24(x11)
+      0x0000006f, // jal x0, 0
+    ];
+    final run = await _run(
+      HarborFabricKind.axi4,
+      program,
+      4 * 11,
+      snoop: true,
+      exclusive: _Exclusive.monitor,
+    );
+    expect(run.lockedReads, isEmpty);
+    expect(run.lockedWrites, isEmpty);
+    expect(run.word(0x6010), BigInt.from(0x11), reason: 'lr.d value');
+    expect(run.word(0x6008), BigInt.zero, reason: 'sc.d result');
+    expect(run.word(0x6000), BigInt.from(0x5a), reason: 'memory after sc.d');
+    expect(run.word(0x6018), BigInt.from(0x5a), reason: 'load after sc.d');
+  }, timeout: Timeout(Duration(minutes: 30)));
+
+  test('axi4 snoop single core: amo is a plain access', () async {
+    final program = [
+      0x000065b7, // lui x11, 6
+      0x00500293, // addi x5, x0, 5
+      0x0055b32f, // amoadd.d x6, x5, (x11)
+      0x0005b503, // ld x10, 0(x11)
+      0x0065b823, // sd x6, 16(x11)
+      0x00a5bc23, // sd x10, 24(x11)
+      0x0000006f, // jal x0, 0
+    ];
+    final run = await _run(
+      HarborFabricKind.axi4,
+      program,
+      4 * 6,
+      setup: (run) => run.store(0x6000, BigInt.from(0x11), 0xff),
+      snoop: true,
+      exclusive: _Exclusive.monitor,
+    );
+    expect(run.lockedReads, isEmpty);
+    expect(run.lockedWrites, isEmpty);
+    expect(run.word(0x6010), BigInt.from(0x11), reason: 'amoadd.d rd');
+    expect(run.word(0x6000), BigInt.from(0x16), reason: 'memory');
+    expect(run.word(0x6018), BigInt.from(0x16), reason: 'load after');
+  }, timeout: Timeout(Duration(minutes: 30)));
+
+  // A snoop invalidate of physical line 0 must not make a later SC fail. The
+  // LR/SC loop runs again while the SC fails, so it must reach its end.
+  test(
+    'axi4 snoop single core: lr and sc after an invalidate of line 0',
+    () async {
+      final program = [
+        0x000065b7, // lui x11, 6
+        0x05a00293, // addi x5, x0, 0x5a
+        0x1005b32f, // loop: lr.d x6, (x11)
+        0x1855b3af, // sc.d x7, x5, (x11)
+        0xfe039ce3, // bne x7, x0, loop
+        0x0075b423, // sd x7, 8(x11)
+        0x0000006f, // jal x0, 0
+      ];
+      final run = await _run(
+        HarborFabricKind.axi4,
+        program,
+        4 * 6,
+        setup: (run) => run.store(0x6000, BigInt.from(0x11), 0xff),
+        snoop: true,
+        invalLineZeroAt: 2,
+        maxCycles: 3000,
+      );
+      expect(run.lockedReads, isEmpty);
+      expect(run.word(0x6000), BigInt.from(0x5a), reason: 'memory after sc.d');
+      expect(run.word(0x6008), BigInt.zero, reason: 'sc.d result');
+    },
+    timeout: Timeout(Duration(minutes: 30)),
+  );
 }

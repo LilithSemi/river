@@ -430,12 +430,18 @@ class RiscVCsrFile extends Module {
       for (final entry in hpmEvents.entries) {
         if (entry.key == RiscVHpmEvent.none) continue;
         // An event can be a count, not only a pulse. A dual-port cache answers
-        // two lookups in one cycle, so its access event is 2 bits.
-        _hpmEventIn[entry.key] = addInput(
-          'hpmEvent_${entry.key.name}',
-          entry.value,
-          width: entry.value.width,
-        );
+        // two lookups in one cycle, so its access event is 2 bits. Each event
+        // is held in a flop first, so the fetch and cache logic that makes it
+        // does not extend through the event select into the counter.
+        _hpmEventIn[entry.key] = flop(
+          this.clk,
+          addInput(
+            'hpmEvent_${entry.key.name}',
+            entry.value,
+            width: entry.value.width,
+          ),
+          reset: this.reset,
+        ).named('hpmEvent_${entry.key.name}Held');
       }
     }
 
@@ -2290,8 +2296,8 @@ class RiscVCsrFile extends Module {
           step,
         );
       }
-      // The event is counted one clock late. This keeps the event sources,
-      // such as a cache hit, out of the counter carry chain.
+      // The event is counted two clocks late. This keeps the event select out
+      // of the counter carry chain.
       final stepHeld = flop(clk, step, reset: reset);
       wireOne(
         _hpmCounterBd[i],

@@ -245,6 +245,7 @@ Future<Map<String, int>> runAmoIrq({
   var atLoop = false;
   var loopEntry = -1;
   var iterLen = 0;
+  var loopEntries = 0;
 
   for (var i = 0; i < maxCycles; i++) {
     await clk.nextPosedge;
@@ -253,10 +254,12 @@ Future<Map<String, int>> runAmoIrq({
     if (!pc.isValid) continue;
     final p = pc.toInt();
 
-    // Time the first iteration undisturbed, then start raising.
+    // Time the second iteration undisturbed, then start raising. The first
+    // iteration is cold because it fetches the loop body.
     final onLoop = p == loopPc;
     if (onLoop && !atLoop) {
-      if (loopEntry >= 0 && iterLen == 0) {
+      loopEntries++;
+      if (loopEntries == 3) {
         iterLen = i - loopEntry;
         nextRaise = i;
       }

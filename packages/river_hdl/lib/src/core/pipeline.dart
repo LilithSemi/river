@@ -704,6 +704,8 @@ class RiverPipeline extends RiverCommitPipeline {
       // Outputs of the execute unit, for logic that is in front of it.
       Logic? execDoneEarly;
       Logic? execNextPcEarly;
+      Logic? execFirstCycle;
+      Logic? execStartLength;
       Logic? execStopEarly;
       Logic? execJumpedEarly;
       Logic? doneEarly;
@@ -716,6 +718,11 @@ class RiverPipeline extends RiverCommitPipeline {
         final execNextPcW = execNextPcEarly = Logic(
           name: 'execNextPcEarly',
           width: mxlen.size,
+        );
+        final execFirstW = execFirstCycle = Logic(name: 'execFirstCycle');
+        final execLengthW = execStartLength = Logic(
+          name: 'execStartLength',
+          width: 3,
         );
         final execStopW = execStopEarly = Logic(name: 'execStopEarly');
         final doneW = doneEarly = Logic(name: 'doneEarly');
@@ -920,6 +927,31 @@ class RiverPipeline extends RiverCommitPipeline {
         }
         addOutput('seqOk') <=
             (valid & ~illegal & nextOk & frontGo & ~execStopW) | chainedW;
+        // The pc compare for a chain is a register. The fetch pc does not
+        // change in the cycle before a chain. In the first cycle of an
+        // instruction the next pc becomes its pc plus its length. The front
+        // end does not go into a new page, so a carry out of the page stops
+        // the chain and the add needs only the page offset.
+        Logic lowWork(Logic pc) => pc.slice(11, 0).eq(workPc.slice(11, 0));
+        Logic highWork(Logic pc) =>
+            pc.slice(mxlen.size - 1, 12).eq(workPc.slice(mxlen.size - 1, 12));
+        Logic seqWork(Logic pc, Logic high) {
+          final sum =
+              pc.slice(11, 0).zeroExtend(13) + execLengthW.zeroExtend(13);
+          return high & ~sum[12] & sum.slice(11, 0).eq(workPc.slice(11, 0));
+        }
+
+        final highNext = highWork(execNextPcW);
+        final firstMatch = mux(
+          chainedW,
+          seqWork(execNextPcW, highNext),
+          seqWork(currentPc, highWork(currentPc)),
+        );
+        final chainMatch = flop(
+          clk,
+          mux(execFirstW, firstMatch, highNext & lowWork(execNextPcW)),
+          reset: reset,
+        ).named('chainMatch');
         // The checks of a commit that keeps the next instruction, from the
         // values in the last row of the current one.
         chainOk <=
@@ -930,7 +962,7 @@ class RiverPipeline extends RiverCommitPipeline {
                 ~fetchFaultSig &
                 ~fetchAccessFaultSig &
                 frontGo &
-                execNextPcW.eq(workPc) &
+                chainMatch &
                 ~execStopW &
                 ~jumpedW &
                 keepAllowIn &
@@ -1002,8 +1034,7 @@ class RiverPipeline extends RiverCommitPipeline {
             );
 
       addOutput('perf_execute') <= readyExecution;
-      addOutput('perf_decode') <=
-          fetchOutValid & fetchOutDone & ~decodeDone;
+      addOutput('perf_decode') <= fetchOutValid & fetchOutDone & ~decodeDone;
 
       final exec = microcodeExecRead != null
           ? DynamicExecutionUnit(
@@ -1171,6 +1202,9 @@ class RiverPipeline extends RiverCommitPipeline {
         execChainEarly! <= (chains ? exec.output('chain') : Const(0));
         execChainedEarly! <= (chains ? exec.output('chained') : Const(0));
         execNextPcEarly! <= exec.nextPc;
+        execFirstCycle! <= (chains ? exec.output('firstCycle') : Const(0));
+        execStartLength! <=
+            (chains ? exec.output('startLength') : Const(0, width: 3));
         doneEarly! <= done;
         execJumpedEarly! <= exec.output('jumped');
         execStopEarly! <=

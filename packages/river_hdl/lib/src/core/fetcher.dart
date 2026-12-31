@@ -424,6 +424,24 @@ class FetchUnit extends Module {
       ]);
     }
 
+    // The fault address follows the read in flight and holds while a fault
+    // waits. A fault in the second read is in the upper halfword, but EPC
+    // still uses pcLatch.
+    Sequential(clk, [
+      If(
+        reset,
+        then: [fetchFaultTval < 0],
+        orElse: [
+          If(
+            ~faulted,
+            then: [
+              fetchFaultTval <
+                  mux(phase2, pcLatch + Const(2, width: pc.width), pcLatch),
+            ],
+          ),
+        ],
+      ),
+    ]);
     Sequential(clk, [
       if (reuseSequentialWord) reusePending < 0,
       If(
@@ -445,7 +463,6 @@ class FetchUnit extends Module {
           readData < 0,
           secondData < 0,
           faulted < 0,
-          fetchFaultTval < 0,
           if (hasCompressed) compressed < 0,
         ],
         orElse: [
@@ -598,7 +615,6 @@ class FetchUnit extends Module {
                   then: [
                     complete < 1,
                     faulted < 1,
-                    fetchFaultTval < pcLatch,
                     if (!pcOutIsLatch) pcOut < pcLatch,
                     enableRead < 0,
                     readAddr < (pcLatch & alignment),
@@ -628,8 +644,6 @@ class FetchUnit extends Module {
                 then: [
                   complete < 1,
                   faulted < 1,
-                  // Only the upper halfword failed; EPC still uses pcLatch.
-                  fetchFaultTval < pcLatch + Const(2, width: pc.width),
                   phase2 < 0,
                   if (!pcOutIsLatch) pcOut < pcLatch,
                   enableRead < 0,

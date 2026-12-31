@@ -124,4 +124,25 @@ void main() {
       );
     }, timeout: Timeout(Duration(minutes: 30)));
   }
+
+  // The pc compare of the chain is a register. A compare of the next pc
+  // from the cycle before the first cycle of an instruction stops most
+  // chains, and this count finds that.
+  test('each chain that the program can take comes', () async {
+    Logic? chain;
+    var chains = 0;
+    await coreTest(
+      _mem(program),
+      {Register.x13: 161, Register.x14: 322},
+      _rc1f(null),
+      nextPc: program.length * 4,
+      onCycle: (core, _) {
+        chain ??= core.pipeline.subModules
+            .firstWhere((m) => m.outputs.containsKey('chain'))
+            .output('chain');
+        if (chain!.value.toBool()) chains++;
+      },
+    );
+    expect(chains, 15);
+  }, timeout: Timeout(Duration(minutes: 30)));
 }

@@ -1400,6 +1400,8 @@ abstract class ExecutionUnit extends Module {
         _chainNow = addOutput('chain');
         _chained = addOutput('chained');
         _chained! <= flop(clk, _chainNow!, reset: reset);
+        addOutput('firstCycle');
+        addOutput('startLength', width: 3);
         enable = (enable & (~done | _chained!)).named('execRun');
       } else {
         enable = (enable & ~done).named('execRun');
@@ -4253,6 +4255,10 @@ class DynamicExecutionUnit extends ExecutionUnit {
                   ~busy &
                   _chainOk!)
               .named('chainNow');
+      // The first cycle writes the pc plus the length in nextPc. The front
+      // end uses the two for its compare of the next pc.
+      output('firstCycle') <= atStart!;
+      output('startLength') <= startLength!.slice(2, 0);
     }
 
     // A load whose row came with a chained start sends its read in the
