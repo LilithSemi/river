@@ -59,6 +59,11 @@
       ...
     }@inputs:
     let
+      pubspecVersion =
+        let
+          matched = builtins.match ".*\nversion: ([^\n]+)\n.*" (builtins.readFile ./pubspec.yaml);
+        in
+        if matched == null then throw "pubspec.yaml has no version" else builtins.head matched;
       flakeverConfig = flakever.lib.mkFlakever {
         inherit inputs;
 
@@ -81,7 +86,13 @@
       ];
 
       flake = {
-        versionTemplate = "1.1pre-<lastModifiedDate>-<rev>";
+        # Only a version that ends in -unstable gets the date and revision. A
+        # release version comes out as written.
+        versionTemplate =
+          if builtins.match ".*-unstable" pubspecVersion != null then
+            "${pubspecVersion}-<lastModifiedDate>-<rev>"
+          else
+            pubspecVersion;
         nixosModules.default = ./nix/module.nix;
       };
 

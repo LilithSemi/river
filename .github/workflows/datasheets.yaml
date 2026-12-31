@@ -28,16 +28,22 @@ jobs:
               (builtins.filter (n: builtins.match ".*-datasheet" n != null) (builtins.attrNames p))')
           echo "presets=$presets" >> "$GITHUB_OUTPUT"
       # A push to master gets a prerelease named by its flakever version. A
-      # tag that a person pushes gets a full release. The release stays a
-      # draft until every PDF is on it.
+      # tag that a person pushes must match the pubspec version, and it gets a
+      # full release unless the version has a pre-release part. The release
+      # stays a draft until every PDF is on it.
       - id: release
         if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
+          version=$(nix eval --raw .#packages.aarch64-linux.default.version)
           if [ "$GITHUB_REF" = refs/heads/master ]; then
-            tag=$(nix eval --raw .#packages.aarch64-linux.default.version)
+            case "$version" in
+              *-unstable-*) ;;
+              *) echo "::error::master has the release version $version, so only a tag publishes it" >&2; exit 1 ;;
+            esac
+            tag=$version
             remote=$(git ls-remote --tags origin "refs/tags/$tag" | awk '{ print $1 }')
             if [ -n "$remote" ] && [ "$remote" != "$GITHUB_SHA" ]; then
               echo "::error::the tag $tag points at $remote, not $GITHUB_SHA" >&2
@@ -47,14 +53,21 @@ jobs:
               git tag "$tag" "$GITHUB_SHA"
               git push origin "refs/tags/$tag"
             fi
-            flags="--prerelease"
+            flags=(--prerelease)
           else
             tag=$GITHUB_REF_NAME
-            flags="--verify-tag"
+            if [ "$tag" != "v$version" ]; then
+              echo "::error::the tag $tag does not agree with the pubspec version $version" >&2
+              exit 1
+            fi
+            flags=(--verify-tag)
+            case "$version" in
+              *-*) flags+=(--prerelease) ;;
+            esac
           fi
           draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
           case "$draft" in
-            "") gh release create "$tag" --draft $flags --title "$tag" --notes "" ;;
+            "") gh release create "$tag" --draft "${flags[@]}" --title "$tag" --notes "" ;;
             true) echo "the draft release of $tag exists" ;;
             false) echo "the release of $tag is published, so it stays as it is"; exit 0 ;;
           esac
