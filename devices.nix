@@ -355,6 +355,10 @@ in
       creek-v1-base
       // {
         target = "sky130:hd";
+        # HarborSram does not tile macros yet, so the ASIC has no RAM.
+        memories = [ "flash_0=flash:0x20000000:16M" ];
+        # No PLL on an ASIC, so the clock pad takes the core rate.
+        oscFreq = creek-v1-base.clockFreq;
         pdkRoot = "${sky130-pdk}/${sky130-pdk.pdkPath}";
       }
     );
@@ -370,6 +374,8 @@ in
       creek-v1-base
       // {
         target = "gf180mcu:3v3";
+        oscFreq = creek-v1-base.clockFreq;
+        memories = [ "flash_0=flash:0x20000000:16M" ];
         pdkRoot = "${gf180mcu-pdk}/${gf180mcu-pdk.pdkPath}";
       }
     );
