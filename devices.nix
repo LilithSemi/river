@@ -279,7 +279,7 @@ in
         clockFreq = 50000000;
         oscFreq = 100000000;
         memories = [
-          "flash=flash:0x20000000:32M"
+          "flash=flash:0x20000000:32M:part=s25fl256"
           "sram=sram:0x08000000:64K"
           "dram=dram:0x80000000:512M:train=hw"
         ];
