@@ -113,6 +113,22 @@ void main() {
     });
   }, timeout: const Timeout(Duration(minutes: 30)));
 
+  test('the ethernet mac takes rgmii with the phy delays', () async {
+    final dir = Directory.systemTemp.createTempSync('river_nexys_eth_');
+    final soc = await _nexys(
+      'display=display:0x10006000:out=dvi,memory=sram_2',
+      extra: ['eth0=ethernet:0x10002000:phy=rgmii,tx-clock=eth_tx'],
+    ).buildSoC();
+    await soc.generateAll(dir);
+    final dts = File('${dir.path}/delta_v1.dts').readAsStringSync();
+    final xdc = File('${dir.path}/delta_v1.xdc').readAsStringSync();
+    dir.deleteSync(recursive: true);
+    expect(dts, contains('phy-mode = "rgmii-id";'));
+    for (final site in const ['AA14', 'V13', 'Y12', 'AB16']) {
+      expect(xdc, contains('PACKAGE_PIN $site'), reason: site);
+    }
+  }, timeout: const Timeout(Duration(minutes: 30)));
+
   test('out=dvi on a fabric memory runs at 640x480 only', () {
     expect(
       () => _nexys(

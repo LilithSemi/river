@@ -290,6 +290,8 @@ in
           "display=display:0x10006000:out=dvi,memory=dram"
           # The PIC24 USB HID bridge gives a PS/2 keyboard or mouse.
           "ps2=ps2:0x10005000"
+          # RTL8211E on RGMII. The PHY adds the clock delays.
+          "eth0=ethernet:0x10002000:phy=rgmii,tx-clock=eth_tx"
         ];
         bootProgram = "xipboot";
         pins = [
