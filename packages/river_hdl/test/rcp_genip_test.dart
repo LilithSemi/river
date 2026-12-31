@@ -105,17 +105,36 @@ void main() {
     );
   });
 
-  test('rcp=true on an ecp5 target throws a clear error', () async {
+  test('an ecp5 SoC puts the rcp on the JTAGG ER2', () async {
+    final soc = await _kc705(
+      'debug-jtag:rcp=true',
+      target: Target.parse('ecp5:lfe5u-85f:CABGA381:speed=8'),
+      board: null,
+    ).buildSoC();
+    final node = _node(soc.generateDts(), 'ctrl-proto@10010000');
+    expect(node, contains('"river,ctrl-proto"'));
+    expect(
+      node,
+      contains('river,jtag-ir = <${RiverDebugSubsystem.ecp5RcpIr}>'),
+    );
+    await soc.build();
+    final sv = soc.dumpSystemVerilog();
+    expect(sv, contains('RiverEcp5UserChain'));
+    expect(sv, isNot(contains('BSCANE2')));
+  }, timeout: const Timeout(Duration(minutes: 30)));
+
+  test('rcp=true on an ice40 target throws a clear error', () async {
     await expectLater(
       _kc705(
         'debug-jtag:rcp=true',
-        target: Target.parse('ecp5:lfe5u-85f:CABGA381:speed=8'),
+        target: Target.parse('ice40:up5k:sg48'),
+        board: null,
       ).buildSoC(),
       throwsA(
         isA<Error>().having(
           (e) => e.toString(),
           'message',
-          allOf(contains('rcp'), contains('Xilinx')),
+          allOf(contains('rcp'), contains('user chain')),
         ),
       ),
     );

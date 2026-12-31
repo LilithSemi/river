@@ -2148,7 +2148,7 @@ class RiverGenIpConfig {
         busConfig,
         target,
         rcpResetRequest,
-        jtag: target is HarborAsicTarget ? dbg : null,
+        jtag: _rcpOnDebugTap(target) ? dbg : null,
         chipId: revision == null ? null : coreConfigs.first.impId,
       );
     }
@@ -2372,7 +2372,7 @@ class RiverGenIpConfig {
       fabricKind: fabricKind,
       target: target,
       regError: core.tryOutput('debug_reg_error') != null,
-      rcpChain: enableRcp && target is HarborAsicTarget,
+      rcpChain: enableRcp && _rcpOnDebugTap(target),
       resetHaltReq: enableResetHalt,
     );
     soc.addMaster(dbg, busInterfaceName: 'bus');
@@ -2430,6 +2430,12 @@ class RiverGenIpConfig {
     return dbg;
   }
 
+  /// True when the RCP chain rides the debug TAP: the ASIC TAP or the ECP5
+  /// JTAGG ER2. A Xilinx target gives the RCP its own BSCANE2.
+  static bool _rcpOnDebugTap(HarborDeviceTarget? target) =>
+      target is HarborAsicTarget ||
+      (target is HarborFpgaTarget && target.vendor == HarborFpgaVendor.ecp5);
+
   /// Adds the [RiverCtrlProto] device on the bus clock. Its `reset_req`
   /// drives [resetRequest], the reset request of the SoC.
   void _integrateRcp(
@@ -2454,7 +2460,7 @@ class RiverGenIpConfig {
       busDataWidth: busConfig.dataWidth,
       chipId: chipId,
       fifoDepth: rcpDepth,
-      jtagIr: jtag == null ? null : RiverDebugSubsystem.rcpIr,
+      jtagIr: jtag?.rcpChainIr,
       target: target,
     );
     addRiverCtrlProto(soc, rcp, resetRequest, jtag: jtag);

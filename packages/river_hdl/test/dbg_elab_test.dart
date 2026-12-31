@@ -53,6 +53,54 @@ void main() {
     expect(sv.contains('BSCANE2'), isFalse);
   });
 
+  test('an ECP5 RCP chain rides the JTAGG ER2', () async {
+    final sub = RiverDebugSubsystem(
+      cfg,
+      xlen: 64,
+      target: const HarborFpgaTarget.ecp5(
+        device: 'lfe5u-25f',
+        package: 'CSFBGA285',
+      ),
+      rcpChain: true,
+    );
+    await sub.build();
+    expect(sub.rcpChainIr, RiverDebugSubsystem.ecp5RcpIr);
+    for (final p in ['tck', 'tdi', 'sel', 'shift', 'capture', 'update']) {
+      expect(sub.tryOutput('rcp_$p'), isNotNull, reason: 'rcp_$p');
+    }
+    final sv = sub.dumpSystemVerilog();
+    expect(sv.contains('RiverEcp5UserChain'), isTrue);
+    expect(RegExp(r'\.JTDO2\(\s*rcp_tdo\s*\)').hasMatch(sv), isTrue);
+  });
+
+  test('the ASIC RCP chain keeps its TAP instruction', () {
+    final sub = RiverDebugSubsystem(
+      cfg,
+      xlen: 64,
+      target: HarborAsicTarget(
+        provider: Gf180mcuProvider(pdkRoot: '/pdk/gf180mcuD'),
+        topCell: 'top',
+      ),
+      rcpChain: true,
+    );
+    expect(sub.rcpChainIr, RiverDebugSubsystem.rcpIr);
+  });
+
+  test('a Xilinx target has no RCP chain on the debug TAP', () {
+    expect(
+      () => RiverDebugSubsystem(
+        cfg,
+        xlen: 64,
+        target: const HarborFpgaTarget.spartan7(
+          device: 'xc7s50',
+          package: 'csga324',
+        ),
+        rcpChain: true,
+      ),
+      throwsArgumentError,
+    );
+  });
+
   test(
     'Verilator target exposes a raw TAP, no vendor primitive, no tunnel',
     () async {

@@ -281,7 +281,13 @@ void main() {
       expect(check(['debug-jtag:rcp=true,rcp-addr=0x10020010']), isNotEmpty);
     });
 
-    test('rcp needs a Xilinx target', () {
+    test('rcp needs a target with a user chain', () {
+      expect(
+        check([
+          'debug-jtag:rcp=true',
+        ], t: const HarborFpgaTarget.ice40(device: 'up5k', package: 'sg48')),
+        isNotEmpty,
+      );
       expect(
         check(
           ['debug-jtag:rcp=true'],
@@ -290,7 +296,7 @@ void main() {
             package: 'CSFBGA285',
           ),
         ),
-        isNotEmpty,
+        isEmpty,
       );
       expect(check(['debug-jtag:rcp=true']), isEmpty);
     });

@@ -92,10 +92,11 @@ class RiverDebugJtagDevice extends HarborDevice {
       if (rcp &&
           target is HarborFpgaTarget &&
           target.vendor != HarborFpgaVendor.openXc7 &&
-          target.vendor != HarborFpgaVendor.vivado)
+          target.vendor != HarborFpgaVendor.vivado &&
+          target.vendor != HarborFpgaVendor.ecp5)
         spec.issue(
-          'needs a Xilinx target, which has the BSCANE2 for JTAG user chain '
-          '3. Got ${target.name}.',
+          'needs a target with a JTAG user chain, the Xilinx BSCANE2 or the '
+          'ECP5 JTAGG. Got ${target.name}.',
           key: 'rcp',
         ),
     ];

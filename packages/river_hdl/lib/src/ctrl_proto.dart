@@ -141,7 +141,12 @@ class RiverCtrlProto extends BridgeModule
         target is HarborFpgaTarget &&
         (target.vendor == HarborFpgaVendor.openXc7 ||
             target.vendor == HarborFpgaVendor.vivado);
-    if (target is HarborFpgaTarget && !useBscane2) {
+    // On ECP5 the chain is the JTAGG ER2 of the debug TAP.
+    final ecp5Chain =
+        target is HarborFpgaTarget &&
+        target.vendor == HarborFpgaVendor.ecp5 &&
+        jtagIr != null;
+    if (target is HarborFpgaTarget && !useBscane2 && !ecp5Chain) {
       throw ArgumentError.value(
         target.name,
         'target',
@@ -636,11 +641,11 @@ RiverCtrlProtoReset addRiverCtrlProto(
     if (!jtag.rcpChain) {
       throw ArgumentError.value(jtag, 'jtag', 'has no RCP chain');
     }
-    if (rcp.jtagIr != RiverDebugSubsystem.rcpIr) {
+    if (rcp.jtagIr != jtag.rcpChainIr) {
       throw ArgumentError.value(
         rcp.jtagIr,
         'jtagIr',
-        'must be ${RiverDebugSubsystem.rcpIr} to match the TAP',
+        'must be ${jtag.rcpChainIr} to match the TAP',
       );
     }
   }

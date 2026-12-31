@@ -6,6 +6,7 @@ export 'src/data_port.dart';
 export 'src/core/csr.dart';
 export 'src/core/debug.dart';
 export 'src/core/debug_subsystem.dart';
+export 'src/core/ecp5_user_chain.dart';
 export 'src/core/sba_waist.dart';
 export 'src/core/debug_pump.dart';
 export 'src/core/decoder.dart';

@@ -3,6 +3,7 @@ import 'package:rohd_bridge/rohd_bridge.dart';
 import 'package:river/river.dart';
 
 import 'debug.dart';
+import 'ecp5_user_chain.dart';
 import 'sba_waist.dart';
 
 /// SoC-level JTAG debug subsystem. On ECP5 it reaches the debugger over the FPGA
@@ -29,11 +30,18 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
   /// The instruction of the RCP chain on the ASIC TAP.
   static const rcpIr = 0x18;
 
+  /// The ECP5 JTAGG instruction of ER2, which carries the RCP chain.
+  static const ecp5RcpIr = 0x38;
+
   /// The debug module's JTAG IDCODE, advertised over the BSCAN tunnel.
   final int idcode;
 
-  /// Puts the RCP chain on the ASIC TAP as `rcp_*` ports.
+  /// Puts the RCP chain on the ASIC TAP or the ECP5 JTAGG ER2 as `rcp_*`
+  /// ports.
   final bool rcpChain;
+
+  /// The instruction that selects the RCP chain. Null without [rcpChain].
+  late final int? rcpChainIr;
 
   RiverDebugSubsystem(
     WishboneConfig config, {
@@ -60,14 +68,20 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
     // plain RISC-V TAP, WITHOUT `riscv use_bscan_tunnel`.
     final rawJtag = target is HarborSimTarget;
     final asicJtag = target is HarborAsicTarget;
-    if (rcpChain && !asicJtag) {
+    final pinJtag = rawJtag || asicJtag;
+    final useJtagg = !pinJtag && !useBscane2;
+    if (rcpChain && !asicJtag && !useJtagg) {
       throw ArgumentError.value(
         target?.name,
         'target',
-        'has no ASIC TAP for the RCP chain',
+        'has no ASIC TAP or ECP5 JTAGG for the RCP chain',
       );
     }
-    final pinJtag = rawJtag || asicJtag;
+    rcpChainIr = !rcpChain
+        ? null
+        : asicJtag
+        ? rcpIr
+        : ecp5RcpIr;
     createPort('clk', PortDirection.input);
     createPort('reset', PortDirection.input);
     if (pinJtag) {
@@ -162,7 +176,23 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
       t.input('jce1').srcConnection! <= jtagg.output('JCE1');
       t.input('jrstn').srcConnection! <= jtagg.output('JRSTN');
       jtagg.input('JTDO1').srcConnection! <= t.output('jtdo1');
-      jtagg.input('JTDO2').srcConnection! <= Const(0);
+      if (rcpChain) {
+        final chain = RiverEcp5UserChain(
+          jtagg.output('JTCK'),
+          jtagg.output('JCE2'),
+          jtagg.output('JSHIFT'),
+          jtagg.output('JUPDATE'),
+        );
+        output('rcp_tck') <= jtagg.output('JTCK');
+        output('rcp_tdi') <= jtagg.output('JTDI');
+        output('rcp_sel') <= chain.sel;
+        output('rcp_shift') <= chain.shift;
+        output('rcp_capture') <= chain.capture;
+        output('rcp_update') <= chain.update;
+        jtagg.input('JTDO2').srcConnection! <= input('rcp_tdo');
+      } else {
+        jtagg.input('JTDO2').srcConnection! <= Const(0);
+      }
     }
 
     // Nets feeding the DM's SBA response, driven by the adapter below.
@@ -201,8 +231,8 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
       sbaAck: sbaAck,
       xlen: xlen,
       idcode: idcode,
-      userIr: rcpChain ? rcpIr : null,
-      userTdo: rcpChain ? input('rcp_tdo') : null,
+      userIr: rcpChain && asicJtag ? rcpIr : null,
+      userTdo: rcpChain && asicJtag ? input('rcp_tdo') : null,
       resetHaltReq: resetHaltReq,
       hartInReset: resetHaltReq ? input('hart_in_reset') : null,
     );
@@ -211,7 +241,7 @@ class RiverDebugSubsystem extends BridgeModule implements HarborJtagDebug {
     } else {
       tunnel!.input('inner_tdo').srcConnection! <= dm.tdo;
     }
-    if (rcpChain) {
+    if (rcpChain && asicJtag) {
       // The RCP takes clk as its TCK and the strobes as clock enables.
       output('rcp_tck') <= input('clk');
       output('rcp_tdi') <= dm.userTdi;
