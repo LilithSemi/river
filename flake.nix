@@ -372,7 +372,7 @@
                 {
                   "${name}" = ip;
                 }
-                // lib.optionalAttrs (isFpga ip) {
+                // lib.optionalAttrs (isFpga ip && !lib.hasSuffix "-vivado" name) {
                   "${name}-bitstream" = pkgs.river-hdl.mkFpga {
                     inherit ip;
                     placer = cfg.placer or "heap";

@@ -70,6 +70,43 @@ let
       "watchdog=watchdog:0x10004000"
     ];
   };
+
+  # Xilinx KC705 (xc7k325t-2 ffg900, 200 MHz differential oscillator). The
+  # 1 GB SODIMM reads its SPD over I2C. The bitstream loads over JTAG only.
+  estuary-v1-kc705-soc = estuary-v1-base // {
+    target = "spartan7:xc7k325t:ffg900:speed=2";
+    board = "kc705";
+    clockFreq = 100000000;
+    oscFreq = 200000000;
+    memories = [
+      "flash_0=flash:0x20000000:16M:ctrl=0x10009000"
+      "sram_1=sram:0x08000000:64K"
+      "dram_2=dram:0x80000000:1G:train=hw"
+    ];
+    devices = estuary-v1-base.devices ++ [
+      "sdio=sdio:0x10001000:dma=true,samplefall=false"
+      "debug-jtag:triggers=4,rcp=true"
+      "eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx"
+      "display=display:0x10006000:out=adv7511"
+      # led[0] shows the adv7511 ready bit. 0x10008000 overlaps the flash
+      # write port at 0x10009000, so the window is the next 8 KiB slot.
+      "geyser=geyser:0x1000a000:leds=led[1-7]"
+    ];
+    bootProgram = "xipboot";
+    pins = [
+      "clk=AD12 DIFF_SSTL15"
+      "clk_n=AD11 DIFF_SSTL15"
+      "uart_tx=uart@tx:K24 LVCMOS25"
+      "uart_rx=uart@rx:M19 LVCMOS25"
+      "sdio_sd_clk=AB23 LVCMOS25"
+      "sdio_sd_cmd=AB22 LVCMOS25 PULLTYPE=PULLUP"
+      "sdio_sd_dat0=AC20 LVCMOS25 PULLTYPE=PULLUP"
+      "sdio_sd_dat1=AA23 LVCMOS25 PULLTYPE=PULLUP"
+      "sdio_sd_dat2=AA22 LVCMOS25 PULLTYPE=PULLUP"
+      "sdio_sd_dat3=AC21 LVCMOS25 PULLTYPE=PULLUP"
+      "sdio_sd_cd=AA21 LVCMOS25 PULLTYPE=PULLUP"
+    ];
+  };
 in
 {
   creek-v1-orangecrab = {
@@ -293,8 +330,7 @@ in
     );
   };
 
-  # Xilinx KC705 (xc7k325t-2 ffg900, 200 MHz differential oscillator). The
-  # 1 GB SODIMM reads its SPD over I2C. The bitstream loads over JTAG only.
+  # The KC705 SoC for an openXC7 build.
   estuary-v1-kc705 = {
     placer = "static";
     seed = 2;
@@ -304,43 +340,14 @@ in
       "router2/initCurrCongWeight" = "5.000000";
       "router2/currCongWeightMult" = "0.000000";
     };
-    ip = river-hdl.mkSoC (
-      estuary-v1-base
-      // {
-        target = "spartan7:xc7k325t:ffg900:speed=2";
-        board = "kc705";
-        clockFreq = 100000000;
-        oscFreq = 200000000;
-        memories = [
-          "flash_0=flash:0x20000000:16M:ctrl=0x10009000"
-          "sram_1=sram:0x08000000:64K"
-          "dram_2=dram:0x80000000:1G:train=hw"
-        ];
-        devices = estuary-v1-base.devices ++ [
-          "sdio=sdio:0x10001000:dma=true,samplefall=false"
-          "debug-jtag:triggers=4,rcp=true"
-          "eth0=ethernet:0x10002000:phy=gmii,tx-clock=eth_tx"
-          "display=display:0x10006000:out=adv7511"
-          # led[0] shows the adv7511 ready bit. 0x10008000 overlaps the flash
-          # write port at 0x10009000, so the window is the next 8 KiB slot.
-          "geyser=geyser:0x1000a000:leds=led[1-7]"
-        ];
-        bootProgram = "xipboot";
-        pins = [
-          "clk=AD12 DIFF_SSTL15"
-          "clk_n=AD11 DIFF_SSTL15"
-          "uart_tx=uart@tx:K24 LVCMOS25"
-          "uart_rx=uart@rx:M19 LVCMOS25"
-          "sdio_sd_clk=AB23 LVCMOS25"
-          "sdio_sd_cmd=AB22 LVCMOS25 PULLTYPE=PULLUP"
-          "sdio_sd_dat0=AC20 LVCMOS25 PULLTYPE=PULLUP"
-          "sdio_sd_dat1=AA23 LVCMOS25 PULLTYPE=PULLUP"
-          "sdio_sd_dat2=AA22 LVCMOS25 PULLTYPE=PULLUP"
-          "sdio_sd_dat3=AC21 LVCMOS25 PULLTYPE=PULLUP"
-          "sdio_sd_cd=AA21 LVCMOS25 PULLTYPE=PULLUP"
-        ];
-      }
-    );
+    ip = river-hdl.mkSoC estuary-v1-kc705-soc;
+  };
+
+  # The KC705 SoC at 100 MHz for a Vivado build. Vivado runs outside Nix, so
+  # a preset whose name ends in -vivado gives the IP tree and no
+  # bitstream.
+  estuary-v1-kc705-vivado = {
+    ip = river-hdl.mkSoC (estuary-v1-kc705-soc // { board = "kc705:2:toolchain=vivado"; });
   };
 
   creek-v1-sky130 = {
