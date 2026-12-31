@@ -24,7 +24,9 @@ lib.extendMkDerivation {
     "pdkRoot"
     "pins"
     "pads"
+    "padIoPairSignals"
     "fabSlot"
+    "revision"
   ];
 
   extendDrvArgs =
@@ -50,6 +52,10 @@ lib.extendMkDerivation {
       # ASIC pad table entries (name:kind:edge:position[:width]) and the fab slot.
       pads ? [ ],
       fabSlot ? null,
+      # Signal pads on a pad ring side for each more I/O supply pair.
+      padIoPairSignals ? null,
+      # Chip revision in the rc1-n impId and the RCP chip ID word.
+      revision ? null,
       bootProgram ? null,
       ...
     }@args:
@@ -118,6 +124,10 @@ lib.extendMkDerivation {
       pinFlags = lib.concatMapStringsSep " " (p: "--pin '${p}'") pins;
       padFlags = lib.concatMapStringsSep " " (p: "--pad ${lib.escapeShellArg p}") pads;
       fabSlotFlag = lib.optionalString (fabSlot != null) "--fab-slot ${lib.escapeShellArg fabSlot}";
+      padIoPairFlag = lib.optionalString (
+        padIoPairSignals != null
+      ) "--pad-io-pair-signals ${toString padIoPairSignals}";
+      revisionFlag = lib.optionalString (revision != null) "--revision ${toString revision}";
       bootProgramFlag = lib.optionalString (bootProgram != null) "--boot-program ${bootProgram}";
     in
     builtins.removeAttrs args [
@@ -134,7 +144,9 @@ lib.extendMkDerivation {
       "pdkRoot"
       "pins"
       "pads"
+      "padIoPairSignals"
       "fabSlot"
+      "revision"
       "bootProgram"
     ]
     // {
@@ -149,7 +161,7 @@ lib.extendMkDerivation {
 
       buildPhase = ''
         runHook preBuild
-        river-genip ${cliArgs} ${coreFlags} ${clockFlags} ${memoryFlags} ${deviceFlags} ${targetFlag} ${boardFlag} ${pdkRootFlag} ${pinFlags} ${padFlags} ${fabSlotFlag} ${bootProgramFlag} --output "$out"
+        river-genip ${cliArgs} ${coreFlags} ${clockFlags} ${memoryFlags} ${deviceFlags} ${targetFlag} ${boardFlag} ${pdkRootFlag} ${pinFlags} ${padFlags} ${padIoPairFlag} ${fabSlotFlag} ${revisionFlag} ${bootProgramFlag} --output "$out"
         runHook postBuild
       '';
 

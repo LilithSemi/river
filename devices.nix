@@ -28,14 +28,22 @@ let
     cores = [ "rc1-n" ];
     interconnect = "wishbone";
     clockFreq = 12000000;
+    revision = 1;
     memories = [
-      "flash_0=flash:0x20000000:16M"
-      "sram_1=sram:0x80000000:1M"
+      "flash_0=flash:0x20000000:16M:ctrl=0x10009000"
+      "sram_1=sram:0x80000000:16K"
     ];
     devices = [
       "clint=clint:0x02000000"
       "plic=plic:0x04000000"
       "uart=uart:0x10000000"
+      "gpio=gpio:0x10001000:pins=32"
+      "spi1=spi:0x10002000"
+      "reset=reset:0x10003000"
+      "watchdog=watchdog:0x10004000"
+      "i2c=i2c:0x10005000"
+      "trng=trng:0x10006000"
+      "debug-jtag:rcp=true"
     ];
   };
 
@@ -389,10 +397,13 @@ in
   # iCESugar v1.5 (iCE40UP5K-SG48, 12MHz). The up5k holds only ~128KB on-chip,
   # so the shared 16M-flash/1M-sram base map does not fit. Override it with a
   # single 64KB on-chip data SRAM and drop the external regions.
-  stream-v1-ice40 = {
+  # The full Stream V1 map is about 2x the LUTs of the up5k, so this is a
+  # cut down core for bring up and not the Stream V1 map.
+  stream-v1-lite-ice40 = {
     ip = river-hdl.mkSoC (
       stream-v1-base
       // {
+        socName = "stream_v1_lite";
         target = "ice40:up5k:sg48";
         memories = [
           "flash_0=flash:0x20000000:16M"
@@ -400,7 +411,7 @@ in
         ];
         # No PLIC: this board has no routed interrupt sources and the unused
         # 32-source arbiter costs ~900 cells of the up5k. The CLINT covers the
-        # timer. External IRQs can return with a slimmer controller if needed.
+        # timer.
         devices = [
           "clint=clint:0x02000000"
           "uart=uart:0x10000000"
@@ -444,6 +455,13 @@ in
           "sram_1=sram:0x80000000:64K"
           "dram_2=dram:0x90000000:128M"
         ];
+        # The full Stream V1 map waits on header pins and the TRNG and RCP
+        # on ECP5.
+        devices = [
+          "clint=clint:0x02000000"
+          "plic=plic:0x04000000"
+          "uart=uart:0x10000000"
+        ];
         bootProgram = "monitor";
         pins = [
           "clk=A9"
@@ -462,17 +480,37 @@ in
       stream-v1-base
       // {
         target = "gf180mcu:3v3";
-        # HarborSram does not tile macros yet, so the canary has no RAM.
-        memories = [ "flash_0=flash:0x20000000:16M" ];
         pdkRoot = "${gf180mcu-pdk}/${gf180mcu-pdk.pdkPath}";
+        bootProgram = "flashboot";
+        # Each side has two supply pairs. The gaps at about 1/3 and 2/3 of a
+        # side are where the pad plan puts them.
+        padIoPairSignals = 16;
         pads = [
-          "clk:clock:west:8"
-          "reset:input:west:10"
-          "uart_tx:output:south:0"
-          "uart_rx:input:south:1"
+          "i2c_scl:bidir:west:0"
+          "i2c_sda:bidir:west:1"
+          "jtag_tdo:output:west:2"
+          "jtag_tdi:input:west:3"
+          "jtag_tms:input:west:4"
+          "jtag_tck:input:west:5"
+          "reset:input:west:8"
+          "clk:clock:west:9"
+          "gpio_gpio[29]:bidir:west:14:3:dir"
+          "gpio_gpio[0]:bidir:east:0:5:dir"
+          "gpio_gpio[5]:bidir:east:7:5:dir"
+          "gpio_gpio[10]:bidir:east:14:5:dir"
           "spi_clk:output:north:0"
           "spi_cs_n:output:north:1"
           "spi_io:bidir:north:2:4"
+          "gpio_gpio[15]:bidir:north:8:4:dir"
+          "gpio_gpio[19]:bidir:north:14:3:dir"
+          "uart_tx:output:south:0"
+          "uart_rx:input:south:1"
+          "spi1_sck:output:south:2"
+          "spi1_mosi:output:south:3"
+          "spi1_miso:input:south:4"
+          "spi1_cs:output:south:5"
+          "gpio_gpio[22]:bidir:south:8:4:dir"
+          "gpio_gpio[26]:bidir:south:14:3:dir"
         ];
         fabSlot = "1x1";
       }
