@@ -27,6 +27,7 @@ let
     withBootloader = true;
   };
   sdbootEfi = "${sdboot}/lib/systemd/boot/efi/systemd-bootriscv64.efi";
+  fwupdEfi = "${pkgs.fwupd-efi}/libexec/fwupd/efi/fwupdriscv64.efi";
 
   kernel = config.boot.kernelPackages.kernel;
   kernelPath = "${kernel}/${kernel.target or pkgs.stdenv.hostPlatform.linux-kernel.target}";
@@ -200,6 +201,7 @@ let
         mmd -i $esp ::/EFI ::/EFI/BOOT ::/EFI/finix ::/loader ::/loader/entries
         mcopy -i $esp ${sdbootEfi} ::/EFI/BOOT/BOOTRISCV64.EFI
         mcopy -i $esp ${kernelPath} ::/EFI/finix/kernel.efi
+        mcopy -i $esp ${fwupdEfi} ::/EFI/finix/fwupdriscv64.efi
         mcopy -i $esp ${loaderConf} ::/loader/loader.conf
         mcopy -i $esp ${loaderEntry} ::/loader/entries/finix.conf
 
